@@ -56,6 +56,16 @@ const templates = [
     mark: "O",
   },
   {
+    id: "opencode-go",
+    label: "OpenCode Go",
+    types: ["chat"],
+    protocol: "openai-compatible",
+    base_url: "https://opencode.ai/inference/go/openai/v1",
+    example: "deepseek-v4.1-flash",
+    note: "需要 OpenCode Go 套餐。Key 取自 OpenCode Console；主干会按服务要求发送对话会话与客户端标识。",
+    mark: "OC",
+  },
+  {
     id: "local",
     label: "本地服务 · OpenAI 兼容",
     types: ["chat", "embedding"],
@@ -111,14 +121,17 @@ function inferTemplate(provider, type) {
   if (!["openai-compatible", "dashscope"].includes(provider.protocol)) return "plugin";
   if (provider.protocol === "dashscope") return "dashscope";
   try {
-    const h = new URL(provider.base_url).hostname;
+    const h = new URL(provider.base_url).hostname.toLowerCase().replace(/\.$/, "");
     if (h === "api.deepseek.com" && type === "chat") return "deepseek";
     if (h === "api.openai.com") return "openai";
     if (h.includes("dashscope") && type === "chat") return "bailian-chat";
+    if ((h === "opencode.ai" || h.endsWith(".opencode.ai")) && type === "chat")
+      return "opencode-go";
     if (["localhost", "127.0.0.1", "::1"].includes(h)) return "local";
   } catch {}
   return "custom";
 }
+export { inferTemplate };
 function draftFor(app, model, repair = false) {
   const p =
     app.state.config.providers.find((p) => p.id === model.provider) || {};

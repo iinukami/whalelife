@@ -214,6 +214,7 @@ export class LLM {
         opts.signal,
         this.diagnostics,
         privateImages,
+        typeof opts.session_id === "string" && opts.session_id ? opts.session_id : undefined,
       );
     } catch (error) {
       this.logger.error("LLM 请求失败", { error: privateImages ? "渠道图片请求失败，原始错误不记录"
