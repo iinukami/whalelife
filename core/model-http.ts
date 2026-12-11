@@ -4,7 +4,32 @@
  */
 import { ProxyAgent } from "undici";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { Diagnostics } from "./diagnostics.ts";
+
+/** OpenCode Go requires client traffic to identify itself instead of using a generic SDK name. */
+const opencodeUserAgent = (() => {
+  try {
+    const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))?.version;
+    return typeof version === "string" && version ? "whalelife/" + version : "whalelife";
+  } catch {
+    // Header identity must never turn a working request into a failed one.
+    return "whalelife";
+  }
+})();
+/**
+ * Conversation calls forward their own session id. Probes and maintenance calls
+ * have no conversation to name, so they share this process-stable id: routing
+ * stays stable without widening their signatures, at the cost of sharing one id
+ * between unrelated probe requests.
+ */
+const opencodeSessionFallback = randomUUID();
+
+/** OpenCode Go is served from opencode.ai and its subdomains only. */
+function isOpencodeHost(url: URL) {
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  return host === "opencode.ai" || host.endsWith(".opencode.ai");
+}
 
 export type ModelResponseTrace = {
   emit(kind: string, data: any): void;
@@ -274,6 +299,7 @@ export async function withModelResponse<T>(
   externalSignal?: AbortSignal,
   diagnostics?: Diagnostics,
   privateChannelImages = false,
+  sessionId?: string,
 ): Promise<T> {
   let capture: ReturnType<typeof requestCapture>;
   try { capture = requestCapture(diagnostics, provider, endpoint, privateChannelImages); } catch { /* Optional observer setup is best effort. */ }
@@ -301,6 +327,7 @@ export async function withModelResponse<T>(
   const dispatcher = proxy
     ? new ProxyAgent({ uri: proxy, proxyTunnel: true })
     : undefined;
+  const requestURL = provider.base_url.replace(/\/+$/, "") + endpoint;
   const timeout = AbortSignal.timeout(seconds * 1000);
   const signal = externalSignal
     ? AbortSignal.any([externalSignal, timeout])
@@ -318,6 +345,13 @@ export async function withModelResponse<T>(
     "Content-Type": "application/json",
   };
   if (provider.api_key) headers.Authorization = `Bearer ${provider.api_key}`;
+  if (isOpencodeHost(url)) {
+    headers["User-Agent"] = opencodeUserAgent;
+    // OpenCode Go does not require the session header for embeddings (or decisions).
+    // Resolve the path actually requested so version-prefixed routes like /v1/embeddings are excluded too.
+    const path = URL.canParse(requestURL) ? new URL(requestURL).pathname.replace(/\/+$/, "") : "";
+    if (!path.endsWith("/embeddings")) headers["x-opencode-session"] = sessionId || opencodeSessionFallback;
+  }
   try {
     let response: Response;
     try {
@@ -329,12 +363,9 @@ export async function withModelResponse<T>(
         signal,
         ...(dispatcher ? { dispatcher } : {}),
       };
-      capture?.prepared(provider.base_url.replace(/\/+$/, "") + endpoint, init);
+      capture?.prepared(requestURL, init);
       capture?.transport();
-      response = await fetch(
-        provider.base_url.replace(/\/+$/, "") + endpoint,
-        init,
-      );
+      response = await fetch(requestURL, init);
       capture?.received(response);
     } catch {
       checkAbort();
