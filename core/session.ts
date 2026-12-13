@@ -759,6 +759,7 @@ export class Sessions {
         try {
           reply = await llm.chat({
             provider: p.provider, messages, tools: activeTools,
+            session_id: id,
             onChunk: channelPictures.length ? undefined : stream?.push ?? onChunk, signal: requestSignal,
             ...(showReasoning && route?.onReasoning && {
               onReasoning: (text: string, replace?: boolean) => route.onReasoning!(text, round + 1, replace),
