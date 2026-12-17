@@ -834,9 +834,10 @@ export async function startWeb(config: any, services: any, runtime: any) {
       busy = true;
       const stop = new AbortController();
       activeStop = stop;
-      // 这一轮有没有交给会话：交出去之后历史可能已经写入、模型也可能已经跑过工具，
-      // 界面就不能再把它当成“没发出去”退回输入框。勘 2026-12-08
+      // 界面的恢复依据只能是持久化回执，不是“已经调用过渠道”。
+      // 排队中的轮次尚未写入历史，取消后必须允许界面退回原文与附件。
       let entered = false;
+      let inbox: TurnInput | undefined;
       try {
         if (data.expectedSession !== undefined &&
           (data.session !== data.expectedSession || data.expectedSession !== await sessions.current({}, lifetime.signal)))
@@ -851,7 +852,6 @@ export async function startWeb(config: any, services: any, runtime: any) {
             })),
           );
         };
-        let inbox: TurnInput | undefined;
         let turnId: string | undefined;
         try {
           const typed = String(data.text ?? "");
@@ -872,7 +872,6 @@ export async function startWeb(config: any, services: any, runtime: any) {
           turnId = "t_" + randomBytes(8).toString("hex");
           webInboxes.set(turnId, inbox);
           send({ type: "started", turn: turnId });
-          entered = true;
           await channels.web(
             data.session,
             marked,
@@ -898,6 +897,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
         }
         send({ type: "done", messageId: inbox.assistantMessageId, clientMessageId: inbox.messageId });
       } catch (error: any) {
+        entered = Boolean(inbox && (inbox.persisted(inbox.messageId) || inbox.uploadsKept));
         logger.error("聊天失败", { error, entered });
         send({
           type: "error",
@@ -910,6 +910,11 @@ export async function startWeb(config: any, services: any, runtime: any) {
         activeStop = undefined;
         busy = false;
       }
+    });
+    ws.on("close", () => {
+      // 每个窗口的断线只取消它自己正在等待或生成的回合。其他窗口、后台任务和
+      // 已写入历史的用户消息不受影响；排队工作由 SessionQueue 自行清理。
+      activeStop?.abort(Error("连接已断开，本轮生成已取消"));
     });
     ws.on("error", (error) => logger.warn("WebSocket 错误", { error }));
   });

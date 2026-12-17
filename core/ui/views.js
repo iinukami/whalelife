@@ -293,7 +293,7 @@ export function bindChat(app) {
   app.renderMessages();
   const input = document.querySelector("#chat-input");
   input.value = app.state.chatDraft || "";
-  input.oninput = () => (app.state.chatDraft = input.value);
+  input.oninput = () => app.onDraftInput(input.value);
   app.bindImageComposer();
   document.querySelector("#stop").onclick = () => app.stopGeneration();
   input.onkeydown = (event) => {

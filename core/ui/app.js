@@ -535,6 +535,7 @@ class ConsoleApp {
       .map((message) => message.external_message_id));
     for (const entry of [...(this.state.pendingAttachmentsBySession?.[id] || [])])
       if (entry.clientId && landed.has(entry.clientId)) this.clearPendingAttachments(id, entry.clientId);
+    this.restoreUnsentText(id);
     this.renderPendingImages();
 
 
@@ -1380,7 +1381,8 @@ class ConsoleApp {
           // 服务端说 entered 的这轮已经交给会话了：历史里可能已经有这一条、工具也可能
           // 已经跑过。这时再撤气泡回填，等于让用户顺手把同一条再发一遍。勘 2026-12-08
           const sid = pending?.session || this.state.session;
-          this.rememberPendingAttachments(pending);
+          // 未落盘的纯文字也要保存；已交给会话的图片仍留着核对是否落盘。
+          if (pending && (!data.entered || pending.images?.length)) this.rememberPendingAttachments(pending);
           // 输入框里已经有字的话，"文字请从上面复制"这句就是废话；
           // 纯图消息根本没有文字可复制，两种情况都不提。勘 2026-12-09
           const textNote =
@@ -1505,8 +1507,9 @@ class ConsoleApp {
     return [...(this.state.pendingImages || [])];
   }
   rememberPendingAttachments(pending) {
-    if (!pending?.images.length) return;
-    const { session, text, images, clientId } = pending;
+    if (!pending || (!pending.images?.length && !String(pending.text || "").trim())) return;
+    const { session, text, clientId } = pending;
+    const images = pending.images || [];
     const list = (this.state.pendingAttachmentsBySession[session] ||= []);
     const entry = { text, images, at: Date.now(), clientId: clientId || null };
     // 同一轮会回调两次（先 error 再 onclose），按 clientId 认成同一条；
@@ -1575,6 +1578,43 @@ class ConsoleApp {
     }
     this.savePendingAttachments();
   }
+  // 确定没有落盘、又没有图片占位的文字，重开或回到会话时直接还原成草稿。
+  restoreUnsentText(session) {
+    const list = this.state.pendingAttachmentsBySession[session] || [];
+    const ready = list.filter((entry) => entry.text && !entry.images?.length && !entry.imagesDegraded);
+    if (!ready.length) return;
+    const input = $("chat-input");
+    let draft = input?.value || this.state.chatDraft || "";
+    for (const entry of ready)
+      if (!draft.includes(entry.text)) draft = draft.trim() ? draft + "\n" + entry.text : entry.text;
+    if (input) input.value = draft;
+    if (session === this.state.session) this.state.chatDraft = draft;
+    // 作为当前草稿保存，后续输入同步更新它；发送时才清除。不能恢复后立刻删存储，
+    // 否则同一页面里的下一次 syncView 一清，刷新就丢了。
+    const primary = ready[0];
+    primary.text = draft;
+    primary.autoDraft = true;
+    const left = list.filter((entry) => !ready.includes(entry));
+    left.push(primary);
+    if (left.length) this.state.pendingAttachmentsBySession[session] = left;
+    else delete this.state.pendingAttachmentsBySession[session];
+    this.savePendingAttachments();
+  }
+  onDraftInput(value) {
+    const session = this.state.session;
+    this.state.chatDraft = value;
+    const list = this.state.pendingAttachmentsBySession[session] || [];
+    const automatic = list.filter((entry) => entry.autoDraft);
+    if (!automatic.length) return;
+    if (!value.trim()) {
+      this.state.pendingAttachmentsBySession[session] = list.filter((entry) => !entry.autoDraft);
+      if (!this.state.pendingAttachmentsBySession[session].length) delete this.state.pendingAttachmentsBySession[session];
+    } else {
+      automatic[0].text = value;
+      this.state.pendingAttachmentsBySession[session] = list.filter((entry) => !entry.autoDraft || entry === automatic[0]);
+    }
+    this.savePendingAttachments();
+  }
   // 把某一轮待确认的图放回待发区，放不下的留在原处。勘 2026-12-11
   restorePendingRound(session, key) {
     const list = this.state.pendingAttachmentsBySession[session] || [];
@@ -1610,7 +1650,8 @@ class ConsoleApp {
   }
   renderPendingAttachments() {
     const session = this.state.session;
-    const list = this.state.pendingAttachmentsBySession[session] || [];
+    // 已自动还原为当前草稿的条目不重复显示“恢复/丢弃”横幅。
+    const list = (this.state.pendingAttachmentsBySession[session] || []).filter((entry) => !entry.autoDraft);
     let banner = $("pending-attachments");
     if (!list.length) {
       banner?.remove?.();
@@ -1671,6 +1712,13 @@ class ConsoleApp {
     if (this.state.decodingBySession?.[session] > 0) return this.toast("图片还在处理，转完再发", true);
     const images = this.composerImages();
     if ((!text && !images.length) || !this.chatConnected || $("send").disabled) return;
+    const restored = this.state.pendingAttachmentsBySession[session] || [];
+    if (restored.some((entry) => entry.autoDraft)) {
+      const left = restored.filter((entry) => !entry.autoDraft);
+      if (left.length) this.state.pendingAttachmentsBySession[session] = left;
+      else delete this.state.pendingAttachmentsBySession[session];
+      this.savePendingAttachments();
+    }
     if (images.length && !this.state.chatBusy &&
         (this.state.pendingAttachmentsBySession[session]?.length || 0) >= pendingAttachmentsPerSession)
       return this.toast("已有 5 轮附件待确认，请先恢复或丢弃其中一轮再发送图片", true);
