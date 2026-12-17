@@ -117,6 +117,19 @@ test("only repeated, recent low hits in long inputs from one conversation sugges
   }
 });
 
+test("five or more long low-hit first requests across sessions also suggest the optional paid test", async () => {
+  const root = await fixture(), key = target(root);
+  for (let i = 1; i <= 4; i++) await run(root, now - i * 35 * minute, usage(8192, 0), { session: "session-" + (i % 2) });
+  const four = await readCacheAdvice(key);
+  assert.equal(four.observed.measured_long_turns, 4);
+  assert.equal(four.advice.code, "insufficient");
+  await run(root, now - 5 * 35 * minute, usage(8192, 0), { session: "session-3" });
+  const report = await readCacheAdvice(key);
+  assert.equal(report.advice.code, "test");
+  assert.equal(report.observed.cached_input_percent, 0);
+  assert.match(report.advice.message, /如果实际输入费用/);
+});
+
 test("the sample covers seven days and at most the twelve latest matching turns across sessions", async () => {
   const root = await fixture(), key = { ...target(root), configMtimeMs: now - 10 * day };
   await run(root, now - 8 * day, usage(6000, 0));
