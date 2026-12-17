@@ -777,12 +777,18 @@ export async function startWeb(config: any, services: any, runtime: any) {
       return;
     }
     let busy = false;
+    let activeStop: AbortController | undefined;
     ws.on("message", async (raw) => {
       let data: any;
       try {
         data = JSON.parse(raw.toString());
       } catch {
         send({ type: "error", error: "请求不是合法 JSON" });
+        return;
+      }
+      if (data.stop === true) {
+        // 停止只作用于这条连接自己正在生成的回合，不碰其他窗口或同一会话的排队工作。
+        activeStop?.abort(Error("用户停止了本轮生成"));
         return;
       }
       // 中途插话：本轮还在跑时并进当前回合，改方向不必等下一轮。
@@ -826,6 +832,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
         return;
       }
       busy = true;
+      const stop = new AbortController();
+      activeStop = stop;
       // 这一轮有没有交给会话：交出去之后历史可能已经写入、模型也可能已经跑过工具，
       // 界面就不能再把它当成“没发出去”退回输入框。勘 2026-12-08
       let entered = false;
@@ -858,7 +866,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
             text: marked,
             receivedAt: new Date().toISOString(),
             timezone: timezone(config.timezone),
-          }, lifetime.signal, randomUUID());
+          }, AbortSignal.any([lifetime.signal, stop.signal]), randomUUID());
           // 被丢弃的那段回复要能从界面上撤掉
           inbox.setResetHandler(() => send({ type: "reset" }));
           turnId = "t_" + randomBytes(8).toString("hex");
@@ -899,6 +907,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
           entered,
         });
       } finally {
+        activeStop = undefined;
         busy = false;
       }
     });

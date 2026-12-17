@@ -1494,6 +1494,11 @@ class ConsoleApp {
       button.innerHTML =
         (this.state.chatBusy ? "补充" : "发送") + " " + icon("send");
     }
+    const stop = $("stop");
+    if (stop) {
+      stop.hidden = !this.state.chatBusy;
+      stop.disabled = !this.state.chatBusy || !this.chatConnected;
+    }
     if ($("new-session")) $("new-session").disabled = this.state.chatBusy || this.sessionChanging;
   }
   composerImages() {
@@ -1654,6 +1659,10 @@ class ConsoleApp {
       if (button.dataset.pendingAction === "restore") this.restorePendingRound(session, key);
       else this.discardPendingRound(session, key);
     };
+  }
+  stopGeneration() {
+    if (!this.state.chatBusy || !this.chatConnected) return;
+    this.chatWS.send(JSON.stringify({ stop: true }));
   }
   sendMessage() {
     const text = ($("chat-input")?.value || "").trim();
