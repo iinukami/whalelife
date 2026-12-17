@@ -55,6 +55,21 @@ export function checkPublicTypes(ctx: Context) {
   });
   void result;
   ctx.on("memory/updated", ({ session }) => { const id: string = session; void id; });
+  if (typeof ctx.sessions.registerPromptGate === "function") {
+    const dispose = ctx.sessions.registerPromptGate((input) => {
+      const first: string = input.messages[0]?.content ?? "";
+      const allow: boolean = !first;
+      return { allow, reason: "test" };
+    });
+    dispose();
+  }
+  if (typeof ctx.sessions.registerPromptObserver === "function") {
+    const dispose = ctx.sessions.registerPromptObserver((event) => {
+      if (event.type === "request") { const first: string = event.messages[0]?.content ?? ""; void first; }
+      else if (event.type === "response") { const text = String(event.reply.text ?? ""); void text; }
+    });
+    dispose();
+  }
   const tools: PluginServices["tools"] = ctx.get("tools");
   void tools;
   const custom = ctx.get<{ greet(name: string): string }>("custom");

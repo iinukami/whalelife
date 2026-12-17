@@ -74,6 +74,14 @@ export function pluginServices(config: any, modelConfig: ModelConfig, sessions: 
         current() { check(); return sessions.current({}, signal); },
         appendContext(input) { check(); return sessions.appendContext(owner, input, signal); },
         registerContextProvider(provider) { check(); return sessions.contextProviders.register(owner, signal, provider); },
+        registerPromptGate(gate) { check(); return sessions.promptGates.register(owner, signal, gate); },
+        registerPromptObserver(observer) { check(); return sessions.promptObservers.register(owner, signal, observer); },
+        requestPromptConfirmation(preview, options) {
+          check();
+          const extra = options && options.signal instanceof AbortSignal ? options.signal : undefined;
+          const combined = extra ? AbortSignal.any([signal, extra]) : signal;
+          return sessions.promptConfirmations.request(preview, { signal: combined, timeoutMs: options?.timeoutMs });
+        },
         async currentPersona() {
           check();
           const persona = config.channels.web.persona;

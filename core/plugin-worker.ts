@@ -11,7 +11,8 @@ import { PluginRPC } from "./plugin-rpc.ts";
 import { createPluginHttpServer } from "./plugin-http-bridge.ts";
 import { inspectDeliveryBatch } from "./channel-inspection.ts";
 import { guardContextRun, readContextProvider } from "./session-context-provider.ts";
-import type { DeliveryReference, SessionContextInput, SessionContextProvider } from "./plugin-api.ts";
+import { readPromptGateHandler } from "./prompt-gate.ts";
+import type { DeliveryReference, PromptGateHandler, SessionContextInput, SessionContextProvider } from "./plugin-api.ts";
 
 const { port, wake } = workerData;
 const send = (packet: any) => port.postMessage(packet);
@@ -44,6 +45,25 @@ peer.bind("entry", {
         if (typeof provide !== "function") throw Error("请提供上下文回调函数");
         return service.registerContextProvider((input: SessionContextInput) => readContextProvider(provide, input));
       };
+      const registerPromptGate = (gate: PromptGateHandler) => {
+        if (typeof gate !== "function") throw Error("请提供提示词把关回调函数");
+        return service.registerPromptGate((input: any) => readPromptGateHandler(gate, input));
+      };
+      const registerPromptObserver = (observer: any) => {
+        if (typeof observer !== "function") throw Error("请提供提示词观察回调函数");
+        return service.registerPromptObserver((event: any) => {
+          // 观察回调只读旁路：插件回调整体异常不能把宿主 RPC 拖成失败/超时。
+          try {
+            const result = observer(event);
+            if (result && typeof result.then === "function") {
+              return Promise.resolve(result).then(() => undefined, () => undefined);
+            }
+          } catch {
+            // 忽略观察回调异常，不影响提示词发送与插件生命周期。
+          }
+          return undefined;
+        });
+      };
       const runs = new Map<string, (...args: any[]) => Promise<unknown>>();
       const chat = (options: any) => service.chat(imageCallback.getStore()
         ? { ...options, privateChannelImages: true } : options);
@@ -64,6 +84,8 @@ peer.bind("entry", {
       };
       const facade = new Proxy(service, { get(target, key) {
         if (name === "sessions" && key === "registerContextProvider") return registerContextProvider;
+        if (name === "sessions" && key === "registerPromptGate") return registerPromptGate;
+        if (name === "sessions" && key === "registerPromptObserver") return registerPromptObserver;
         if (name === "sessions" && typeof key === "string" && ["run", "enqueue", "runTransient", "enqueueTransient"].includes(key)) {
           if (!runs.has(key)) runs.set(key, guardContextRun(service[key]));
           return runs.get(key);

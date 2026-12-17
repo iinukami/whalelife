@@ -2855,3 +2855,136 @@ dialog::backdrop {
     display: none;
   }
 }
+
+/* 发送前提示词确认弹窗（提示词预览插件） */
+.prompt-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(20, 22, 34, 0.48);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.prompt-confirm-dialog {
+  width: min(920px, 100%);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 24px 80px rgba(20, 22, 34, 0.28);
+  overflow: hidden;
+}
+.prompt-confirm-head {
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.prompt-confirm-head h2 {
+  margin: 0 0 2px;
+  font-size: 17px;
+}
+.prompt-confirm-meta {
+  font-size: 12px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.prompt-confirm-body {
+  padding: 14px 20px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.prompt-confirm-message {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  flex: none;
+}
+.prompt-confirm-role {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  background: #f5f6fa;
+}
+.prompt-confirm-role.role-system {
+  background: #f0edfc;
+  color: var(--accent);
+}
+.prompt-confirm-role.role-user {
+  background: #e8f1ff;
+  color: #2563eb;
+}
+.prompt-confirm-role.role-assistant {
+  background: #e8f7ef;
+  color: #218a61;
+}
+.prompt-confirm-role.role-tool {
+  background: #fff4e0;
+  color: #b45309;
+}
+.prompt-confirm-message pre {
+  margin: 0;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+  max-height: 300px;
+  overflow: auto;
+}
+.prompt-confirm-message pre + pre {
+  border-top: 1px solid var(--line);
+}
+.prompt-confirm-reasoning {
+  color: var(--muted);
+}
+.prompt-confirm-tools {
+  font-size: 12px;
+  color: var(--muted);
+  flex: none;
+}
+.prompt-confirm-tools summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+.prompt-confirm-foot {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: #fbfbfe;
+  flex-wrap: wrap;
+}
+.prompt-confirm-foot .hint {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+.prompt-confirm-error {
+  color: #cf222e;
+  font-size: 12px;
+}
+.prompt-confirm-textarea {
+  width: 100%;
+  min-height: 360px;
+  flex: 1;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  background: #fbfbfe;
+  color: var(--text);
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow: auto;
+}
+.prompt-confirm-body:has(.prompt-confirm-textarea) {
+  min-height: 360px;
+}

@@ -833,6 +833,29 @@ export class Memory {
       this.logger.info("记忆写入", { file, count: 1 });
       this.notify("memory/recorded", saved);
       if (saved.type === "message") this.notify(saved.role === "user" ? "channel/message" : "channel/reply", saved);
+      return saved;
+    });
+  }
+  /** 撤销尚未发出的对话轮次：从会话 JSONL 中移除指定事件 ID（按原顺序保留其他记录）。 */
+  removeEvents(sessionId: string, eventIds: string[]) {
+    const drop = new Set(Array.isArray(eventIds) ? eventIds.filter((id) => typeof id === "string" && id) : []);
+    return this.serial(async () => {
+      if (!drop.size) return;
+      for (const file of await this.episodePaths(sessionId)) {
+        let raw: string;
+        try { raw = await readFile(file, "utf8"); } catch (error: any) { if (error.code === "ENOENT") continue; throw error; }
+        const kept: string[] = [];
+        let changed = false;
+        for (const line of raw.split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const row = JSON.parse(line);
+            if (row && typeof row === "object" && drop.has(row.id)) { changed = true; continue; }
+          } catch { /* 保留无法解析的尾行 */ }
+          kept.push(line);
+        }
+        if (changed) await atomic(file, kept.length ? kept.join("\n") + "\n" : "");
+      }
     });
   }
   writeSummary(id: string, md: string, sessionId?: string) {

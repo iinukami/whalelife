@@ -875,6 +875,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
       logger.on("line", listener);
       return;
     }
+    const detachPromptConfirm = services.sessions?.promptConfirmations?.attach?.((message: any) => send(message));
+    ws.once("close", () => detachPromptConfirm?.());
     let busy = false;
     ws.on("message", async (raw) => {
       let data: any;
@@ -882,6 +884,13 @@ export async function startWeb(config: any, services: any, runtime: any) {
         data = JSON.parse(raw.toString());
       } catch {
         send({ type: "error", error: "请求不是合法 JSON" });
+        return;
+      }
+      if (data?.promptDecision && typeof data.promptDecision === "object") {
+        const decision = data.promptDecision;
+        const result = services.sessions?.promptConfirmations?.decide?.(decision.id, decision.action, decision.messages)
+          ?? { ok: false, error: "提示词确认服务不可用" };
+        send({ type: "prompt_confirm_ack", id: decision.id, ...result });
         return;
       }
       // 中途插话：本轮还在跑时并进当前回合，改方向不必等下一轮。
@@ -928,6 +937,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
       // 这一轮有没有交给会话：交出去之后历史可能已经写入、模型也可能已经跑过工具，
       // 界面就不能再把它当成“没发出去”退回输入框。勘 2026-12-08
       let entered = false;
+      let turnInbox: TurnInput | undefined;
+      let discardUploads: (() => Promise<void>) | undefined;
       try {
         if (data.expectedSession !== undefined &&
           (data.session !== data.expectedSession || data.expectedSession !== await sessions.current({}, lifetime.signal)))
@@ -942,6 +953,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
             })),
           );
         };
+        discardUploads = dropUploads;
         let inbox: TurnInput | undefined;
         let turnId: string | undefined;
         try {
@@ -962,6 +974,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
           inbox.setResetHandler(() => send({ type: "reset" }));
           turnId = "t_" + randomBytes(8).toString("hex");
           webInboxes.set(turnId, inbox);
+          turnInbox = inbox;
           send({ type: "started", turn: turnId });
           entered = true;
           await channels.web(
@@ -989,14 +1002,21 @@ export async function startWeb(config: any, services: any, runtime: any) {
         }
         send({ type: "done", messageId: inbox.assistantMessageId, clientMessageId: inbox.messageId });
       } catch (error: any) {
-        logger.error("聊天失败", { error, entered });
-        send({
-          type: "error",
-          // 已经交出去的轮次不再说“没发出去”：历史里可能已经有这一条，
-          // 工具也可能已经跑过。前端按 entered 决定要不要把原文退回输入框。
-          error: (entered ? "回复中断：" : "发送失败：") + error.message + "。请查看日志后再决定是否重发。",
-          entered,
-        });
+        const revoked = error?.code === "PROMPT_REVOKED";
+        if (revoked) {
+          // 用户撤销发送：本轮消息已由会话回滚；删掉本轮上传的图片，并让界面撤掉用户气泡（不显示错误气泡）。
+          if (error?.rolledBack && discardUploads) await discardUploads();
+          send({ type: "prompt_revoked", clientMessageId: turnInbox?.messageId ?? null });
+        } else {
+          logger.error("聊天失败", { error, entered });
+          send({
+            type: "error",
+            // 已经交出去的轮次不再说“没发出去”：历史里可能已经有这一条，
+            // 工具也可能已经跑过。前端按 entered 决定要不要把原文退回输入框。
+            error: (entered ? "回复中断：" : "发送失败：") + error.message + "。请查看日志后再决定是否重发。",
+            entered,
+          });
+        }
       } finally {
         busy = false;
       }

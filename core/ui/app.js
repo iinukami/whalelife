@@ -37,6 +37,38 @@ const pages = {
   logs: { name: "运行日志", render: renderLogs, bind: bindLogs },
 };
 const $ = (id) => document.getElementById(id);
+const PROMPT_ROLE_LABELS = { system: "系统", user: "用户", assistant: "模型", tool: "工具" };
+const PROMPT_ALLOWED_ROLES = new Set(["system", "user", "assistant", "tool"]);
+function promptTranscript(item) {
+  return JSON.stringify(item.messages || [], null, 2);
+}
+function parsePromptTranscript(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("messages 不是合法的 JSON，请检查方括号、引号与逗号");
+  }
+  if (!Array.isArray(parsed) || !parsed.length) throw new Error("messages 必须是一个非空数组");
+  for (const message of parsed) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("messages 里每一项都必须是消息对象");
+    if (!PROMPT_ALLOWED_ROLES.has(message.role)) throw new Error("消息 role 只能是 system / user / assistant / tool");
+    if (typeof message.content !== "string") throw new Error("每条消息的 content 必须是字符串");
+  }
+  return parsed.map((message) => {
+    const out = { role: message.role, content: message.content };
+    if (typeof message.name === "string" && message.name) out.name = message.name;
+    if (typeof message.tool_call_id === "string" && message.tool_call_id) out.tool_call_id = message.tool_call_id;
+    if (typeof message.reasoning_content === "string" && message.reasoning_content) out.reasoning_content = message.reasoning_content;
+    if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+      out.tool_calls = message.tool_calls.map((call) => ({
+        name: String(call && call.name !== undefined ? call.name : ""),
+        arguments: String(call && call.arguments !== undefined ? call.arguments : ""),
+      }));
+    }
+    return out;
+  });
+}
 const pinStorageKey = "whalelife.sidebar.pinnedPlugins";
 const pendingAttachmentsKey = "pending-attachments";
 const pendingAttachmentsLimit = 4 * 1024 * 1024;
@@ -1259,6 +1291,148 @@ class ConsoleApp {
     $("dialog").close();
     $("dialog-content").replaceChildren();
   }
+  promptConfirmRoot() {
+    let root = document.getElementById("prompt-confirm-root");
+    if (!root) {
+      root = document.createElement("div");
+      root.id = "prompt-confirm-root";
+      document.body.appendChild(root);
+    }
+    return root;
+  }
+  renderPromptConfirm() {
+    const root = this.promptConfirmRoot();
+    const pending = [...(this.state.promptConfirms?.values?.() || [])];
+    if (!pending.length) {
+      root.replaceChildren();
+      return;
+    }
+    const item = pending[0];
+    const mk = (tag, cls, text) => {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+    const overlay = mk("div", "prompt-confirm-overlay");
+    const dialog = mk("div", "prompt-confirm-dialog");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", "发送前确认提示词");
+    const head = mk("div", "prompt-confirm-head");
+    head.append(mk("h2", "", "发送前确认 · " + (item.personaName || item.personaId || "人格")));
+    const metaParts = [];
+    if (item.channel) metaParts.push("渠道 " + item.channel);
+    if (Number.isFinite(item.round)) metaParts.push("第 " + item.round + " 轮");
+    if (item.provider?.model) metaParts.push("模型 " + item.provider.model);
+    if (item.sessionId) metaParts.push("会话 " + item.sessionId);
+    if (pending.length > 1) metaParts.push("另有 " + (pending.length - 1) + " 条等待确认");
+    head.append(mk("div", "prompt-confirm-meta", metaParts.join(" · ")));
+    const view = this.promptConfirmView === "text" ? "text" : "cards";
+    const body = mk("div", "prompt-confirm-body");
+    let textarea = null;
+    if (view === "text") {
+      textarea = mk("textarea", "prompt-confirm-textarea");
+      textarea.spellcheck = false;
+      textarea.setAttribute("aria-label", "messages 数组文本预览（可复制、可编辑）");
+      textarea.value = this.promptConfirmDraft?.id === item.id ? this.promptConfirmDraft.text : promptTranscript(item);
+      textarea.oninput = () => { this.promptConfirmDraft = { id: item.id, text: textarea.value }; };
+      body.append(textarea);
+    } else {
+      const labels = PROMPT_ROLE_LABELS;
+      for (const message of item.messages || []) {
+        const box = mk("section", "prompt-confirm-message");
+        const role = message.role || "unknown";
+        box.append(mk("div", "prompt-confirm-role role-" + role, (labels[role] || role) +
+          (message.name ? " · " + message.name : "") + (message.tool_call_id ? " · " + message.tool_call_id : "")));
+        if (message.reasoning_content) box.append(mk("pre", "prompt-confirm-reasoning", message.reasoning_content));
+        box.append(mk("pre", "prompt-confirm-text", message.content || "（空）"));
+        if (Array.isArray(message.tool_calls)) {
+          for (const call of message.tool_calls) box.append(mk("pre", "prompt-confirm-tool", "调用工具 " + call.name + "(" + call.arguments + ")"));
+        }
+        body.append(box);
+      }
+      if (item.tools && item.tools.length) {
+        const details = mk("details", "prompt-confirm-tools");
+        details.append(mk("summary", "", "可用工具（" + item.tools.length + "）"));
+        const ul = mk("ul", "");
+        for (const tool of item.tools) ul.append(mk("li", "", tool.name + (tool.description ? " — " + tool.description : "")));
+        details.append(ul);
+        body.append(details);
+      }
+    }
+    const foot = mk("div", "prompt-confirm-foot");
+    foot.append(mk("span", "hint", view === "text"
+      ? "文本模式直接显示 messages 数组（JSON），可复制、可编辑；点「发送」会按编辑后的数组发给模型（图片占位符不会还原为图片）。"
+      : "点「发送」才会调用模型；点「撤销」不发送，这条消息也不会留下。"));
+    const error = mk("span", "prompt-confirm-error", "");
+    error.id = "prompt-confirm-error";
+    const copy = mk("button", "btn", "复制文本");
+    copy.type = "button";
+    copy.hidden = view !== "text";
+    copy.onclick = async () => {
+      const value = textarea ? textarea.value : "";
+      try {
+        await navigator.clipboard.writeText(value);
+        this.toast("已复制提示词文本");
+      } catch {
+        if (textarea) {
+          textarea.focus();
+          textarea.select();
+          try { document.execCommand("copy"); this.toast("已复制提示词文本"); }
+          catch { if (error) error.textContent = "复制失败，请手动选择文本"; }
+        }
+      }
+    };
+    const preview = mk("button", "btn", view === "text" ? "渲染预览" : "文本预览");
+    preview.type = "button";
+    preview.onclick = () => {
+      this.promptConfirmView = view === "text" ? "cards" : "text";
+      this.renderPromptConfirm();
+    };
+    const cancel = mk("button", "btn", "撤销");
+    cancel.type = "button";
+    const send = mk("button", "btn primary", "发送");
+    send.type = "button";
+    cancel.onclick = () => this.decidePromptConfirm(item.id, "cancel");
+    send.onclick = () => this.decidePromptConfirm(item.id, "send");
+    foot.append(error, copy, preview, cancel, send);
+    dialog.append(head, body, foot);
+    overlay.append(dialog);
+    root.replaceChildren(overlay);
+  }
+  promptConfirmEdited(item) {
+    const draft = this.promptConfirmDraft;
+    if (!draft || draft.id !== item.id || draft.text === promptTranscript(item)) return null;
+    return parsePromptTranscript(draft.text);
+  }
+  decidePromptConfirm(id, action) {
+    const root = document.getElementById("prompt-confirm-root");
+    const error = document.getElementById("prompt-confirm-error");
+    if (!this.chatConnected || !this.chatWS) {
+      if (error) error.textContent = "实时连接已断开，请刷新页面后重试";
+      return;
+    }
+    if (error) error.textContent = "";
+    let messages = null;
+    if (action === "send") {
+      const item = this.state.promptConfirms?.get?.(id);
+      if (item) {
+        try { messages = this.promptConfirmEdited(item); }
+        catch (parseError) {
+          if (error) error.textContent = parseError.message || "文本格式无效";
+          return;
+        }
+      }
+    }
+    for (const button of root?.querySelectorAll("button") || []) button.disabled = true;
+    try {
+      this.chatWS.send(JSON.stringify({ promptDecision: { id, action, ...(messages ? { messages } : {}) } }));
+    } catch {
+      for (const button of root?.querySelectorAll("button") || []) button.disabled = false;
+      if (error) error.textContent = "连接已断开，请刷新页面后重试";
+    }
+  }
   connect(kind, attempt = 0) {
     const generation = this.generation;
     const ws = new WebSocket(
@@ -1283,6 +1457,53 @@ class ConsoleApp {
         this.state.logs.push(data.line);
         if (this.state.logs.length > 1000) this.state.logs.shift();
         if (this.state.page === "logs") this.renderLogs();
+        return;
+      }
+      if (data.type === "prompt_confirm") {
+        (this.state.promptConfirms ||= new Map()).set(data.id, { ...data.preview, id: data.id });
+        this.renderPromptConfirm();
+        return;
+      }
+      if (data.type === "prompt_confirm_closed") {
+        this.state.promptConfirms?.delete(data.id);
+        if (this.promptConfirmDraft?.id === data.id) this.promptConfirmDraft = null;
+        if (!this.state.promptConfirms?.size) this.promptConfirmView = "cards";
+        this.renderPromptConfirm();
+        return;
+      }
+      if (data.type === "prompt_confirm_ack") {
+        if (data.ok === false) {
+          const error = document.getElementById("prompt-confirm-error");
+          if (error) error.textContent = data.error || "处理失败，请重试";
+          const root = document.getElementById("prompt-confirm-root");
+          for (const button of root?.querySelectorAll("button") || []) button.disabled = false;
+        }
+        return;
+      }
+      if (data.type === "prompt_revoked") {
+        const pending = this.pendingSend;
+        this.pendingSend = null;
+        const sid = pending?.session || this.state.session;
+        const clientId = typeof data.clientMessageId === "string" ? data.clientMessageId : pending?.clientId || null;
+        const fallbackTarget = !clientId && pending && typeof pending.index === "number" ? this.state.messages[pending.index] : null;
+        this.state.messages = this.state.messages.filter((message) => {
+          if (message.role !== "user") return true;
+          if (message.nudge) return false;
+          if (clientId && (message.clientId === clientId || message.external_message_id === clientId)) return false;
+          if (fallbackTarget && message === fallbackTarget) return false;
+          return true;
+        });
+        if (clientId) this.clearPendingAttachments?.(sid, clientId);
+        if (this.state.sessionNotice) delete this.state.sessionNotice[sid];
+        this.state.chatBusy = false;
+        this.reply = null;
+        this.turn = null;
+        this.pendingNudge = null;
+        if (this.state.page === "chat") {
+          this.renderMessages();
+          this.renderPendingImages();
+          this.updateChatControls();
+        }
         return;
       }
       if (data.type === "append") {
@@ -1704,7 +1925,7 @@ class ConsoleApp {
       return;
     }
     const clientId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-    this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl) });
+    this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl), clientId });
     // 记下这一条，服务端没接住时好把原文放回输入框
     this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };
     this.state.chatBusy = true;

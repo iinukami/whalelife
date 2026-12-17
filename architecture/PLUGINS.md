@@ -218,6 +218,9 @@ QQ接入只需由QQ插件会话在**父插件**plugin.yaml加入上述声明，Q
 | `ctx.sessions.currentPersona?()` | 可选只读入口，返回当前 Web 默认人格 ID（`Promise<string>`）；先检测方法存在，需要固定身份时将此 ID 显式传给后续会话调用 |
 | `ctx.sessions.context(id,persona)` | 当前指定人格下该会话的上下文与用量状态；兼容新增预计占比及日记状态，读取不改变当前会话 |
 | `ctx.sessions.registerContextProvider?(provide)` | [为普通对话补充当轮资料](#当轮上下文注入)，返回注销函数。不能编辑已有消息 |
+| `ctx.sessions.registerPromptGate?(gate)` | [发送前提示词把关](#发送前提示词把关2026-12兼容新增)，返回注销函数；每次请求模型前等待确认，`allow:false` 则撤销发送；插件停用/异常时跳过（放行） |
+| `ctx.sessions.registerPromptObserver?(observer)` | 静默观察实际发给模型的提示词与模型返回的原始回复（`type: request/response/error`）；异步通知、不等待、不改写、不阻塞；停用自动移除，异常只记跳过 |
+| `ctx.sessions.requestPromptConfirmation?(preview, options?)` | 在主控制台聊天页弹出提示词预览，等待用户点“发送/撤销”后返回 `{allow, reason?}`；`options.timeoutMs` 默认 5 分钟、`options.signal` 可取消；没有聊天页连接时等待重连/超时；插件停用自动撤销 |
 | `ctx.sessions.run({sessionId?,persona?,text,permission?,origin?,signal?,onChunk?})` | 省略sessionId使用当前会话，省略persona使用当前Web人格；走完整人格、记忆、模型、权限、工具及用量统计流程 |
 | `ctx.sessions.runTransient(input)` | 默认参数与返回类型同run；text仅作为本轮插件输入，不保存为user消息，不持久化检索query；支持下述可探测的单次隔离选项 |
 | `ctx.sessions.enqueue(input)` | 与run相同的完整会话，忙时进入主干统一会话队列；返回最终文本Promise<string> |
@@ -368,6 +371,25 @@ export function apply(ctx: Context) {
 - **输出与顺序**　直接或异步返回一段纯文本，最多 1024 个 Unicode 码点。空白、`null`、`undefined` 表示跳过。所有回调并行，共用最多 500 毫秒，若插件 RPC 超时低于 1 秒则取其一半。超时、报错、格式错误或过长只跳过该来源。按插件 ID 升序合并，去掉首尾空白后完全相同的文本只取第一份。主干标注来源，插件不能指定消息角色、插入位置或改写历史。
 - **容量与缓存**　资料作为一条带标记的参考消息放在历史之后、当前输入之前。整块含标记和来源最多约 1024 个估算 token，放不下的条目会跳过。主干按原上下文决定是否写日记，模型容量不够时先撤下参考块。无内容时不增加消息或模型调用。有资料时每次带上它的请求都会计入输入用量，实际缓存命中由服务商决定。
 - **数据边界**　参考块本身不写入聊天历史、事实、检索索引或日记。它会随请求送给模型，模型引用到回复或工具参数中的内容仍按原规则处理。启用完整诊断时也可能看到实际请求。不要返回密钥、未获准发送的隐私或需要严格隔离的原始资料。
+
+### 发送前提示词把关（2026-12兼容新增）
+
+插件可在每次主干会话（Web、渠道、普通 `sessions.run`）真正请求模型前暂停并检查最终提示词；工具续轮会再次触发。适合需要人工确认后再发给模型的场景。
+
+```ts
+if (typeof ctx.sessions.registerPromptGate !== "function") return;
+const dispose = ctx.sessions.registerPromptGate(async ({ personaName, channel, round, messages, tools, signal }) => {
+  // 在这里展示 messages/tools，等待用户选择；signal 取消时及时结束
+  return { allow: true }; // 或 { allow: false, reason: "用户撤销" }
+});
+```
+
+- **预览内容**：`messages` 为实际将发给模型的消息（正文完整；图片以 `[图片]` 占位，不带二进制/密钥），`tools` 只含名称与描述，另带 `sessionId/personaId/personaName/channel/round/provider/receivedAt`。
+- **阻塞与结果**：回调不返回前不会调用模型；`allow:false` 让本轮以 `PROMPT_REVOKED` 失败且不调用模型；`allow:true` 时若带 `messages`（编辑后的消息列表），主干会用它替换本次请求的消息内容（未改动的消息保留原图片/工具调用元数据）。`signal` 触发时回调应尽快结束。
+- **默认放行**：回调抛错、返回值无效、插件停用/重载或宿主关闭时跳过该把关，避免把关插件故障拖垮聊天；停用插件等于不挂钩子，无额外等待。
+- **范围**：主干会话聊天请求（含工具续轮）；直接 `ctx.llm.chat`、日记/压缩等维护请求不经过此钩子。最多每个插件一个回调。
+- **聊天页确认 UI**：插件可在把关回调里调用 `ctx.sessions.requestPromptConfirmation(preview, { timeoutMs?, signal? })`，宿主通过 `/ws/chat` 把预览推给已打开的主控制台聊天页，弹出与聊天同页的确认弹窗（逐条显示消息/工具、预览按钮、发送/撤销按钮）；弹窗内「文本预览」可在渲染卡片与 messages 数组 JSON 文本之间切换，文本形式可复制、可编辑，点“发送”时把编辑后的 messages 数组随决定返回并应用到本次模型请求。用户点“撤销”时会话回滚本轮已写入的用户/工具/补充记录，聊天页收到 `prompt_revoked` 仅撤掉用户气泡，不显示错误气泡；点“发送”后继续调用模型。没有聊天页连接时预览保留到页面重新连接、超时或信号取消。用户确认结果只由宿主返回给该插件回调，插件页面无需重复展示。
+- **静默观察**：同插件可另注册 `ctx.sessions.registerPromptObserver((event) => {...})`。事件 `type:"request"` 只在所有把关通过、真正调用模型前发出（含净化后的完整消息、工具名称/描述、`exchangeId/sessionId/personaId/personaName/channel/round/provider/receivedAt`）；`type:"response"` 带同一 `exchangeId` 与同样的会话/人格/渠道/轮次/模型元信息及模型返回的原始数据快照（`{text, reasoning_content?, toolCalls?, usage?, ...}`）；请求异常发 `type:"error"`（同样的元信息、`error` 字符串、`durationMs`）。通知按插件 ID 顺序异步派发，宿主不等待插件完成，不改写请求/回复；回调挂起、抛错或停用不影响聊天；异常经插件桥接层隔离或宿主记录“已跳过提示词观察”（不含原文）。每个插件一个观察者。
 
 ### 静默会话背景（兼容新增）
 
