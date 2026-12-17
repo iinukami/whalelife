@@ -16,6 +16,7 @@ import { channelImageParts, containsAttachedImageBytes, isUnsupportedChannelImag
 import type { ChannelImage, ChatMessage, TransientContext, SessionBackgroundInput, SessionBackgroundReceipt } from "./plugin-api.ts";
 import { prepareSessionBackground, isContextHistoryRow } from "./session-background.ts";
 import { SessionContextProviders, contextReference } from "./session-context-provider.ts";
+import { PromptConfirmations, PromptGates, PromptObservers, applyPromptEdits, promptGateMessages, promptGateTools, promptReplySnapshot } from "./prompt-gate.ts";
 import { transientContext } from "./session-isolation.ts";
 import { taskReference, type TransientTaskSnapshot } from "./session-task.ts";
 import { timezone, timeContext, timeLabel, messageTime, summaryTime, TIME_GUIDANCE } from "./time.ts";
@@ -58,6 +59,9 @@ function needsDiaryBudget(state: any, enabled?: boolean) {
 export class Sessions {
   readonly contextProviders: SessionContextProviders;
   readonly diaries: DiaryRunner;
+  readonly promptGates: PromptGates;
+  readonly promptObservers: PromptObservers;
+  readonly promptConfirmations: PromptConfirmations;
   memoryMaintenance = false;
   blockedSessions = new Set<string>();
   modelLimits = new Map<string, { value: number | null; until: number }>();
@@ -80,10 +84,14 @@ export class Sessions {
         ...(job.includeTools === undefined ? {} : { permission: job.includeTools ? "ask" : "off" }) }, job.tail);
       return { ...view, total: view.status.context_estimate.total_tokens };
     }, id => this.memoryMaintenance || this.blockedSessions.has(id));
+    this.promptGates = new PromptGates();
+    this.promptObservers = new PromptObservers();
+    this.promptConfirmations = new PromptConfirmations();
   }
   beginClose() {
     this.controller.abort(Error("会话服务已关闭"));
     this.diaries.stop();
+    this.promptConfirmations.cancelAll("会话服务已关闭");
   }
   async close() {
     this.beginClose();
@@ -469,6 +477,12 @@ export class Sessions {
     diagnostics?.event("execution.start", { title: transient ? "technical_task" : "conversation",
       trigger: transient ? "program" : "conversation_input", origin: route?.origin ?? { channel: "web" } });
     let executionStatus: "completed" | "failed" | "cancelled" = "failed";
+    const appendedEventIds: string[] = [];
+    const appendEventTracked = async (line: any) => {
+      const saved = await memory.appendEvent(line);
+      if (saved?.id) appendedEventIds.push(saved.id);
+      return saved;
+    };
     try {
       const channel = route ?? this.config.channels.web;
       const channelId = route?.channel ?? "web";
@@ -590,7 +604,7 @@ export class Sessions {
       };
       if (!transient) {
         try {
-          await memory.appendEvent(userRow);
+          await appendEventTracked(userRow);
           // 落库之后再失败，历史里那行 [[img:]] 还指着图，外面不许擦。
           input?.markPersisted(input.messageId);
         } catch (error) {
@@ -823,7 +837,7 @@ export class Sessions {
         external_message_id: message.messageId,
         ts: message.receivedAt, timezone: message.timezone });
       // 补充在接收时就落盘：模型报错或取消也不能把它弄丢。
-      input?.setPersister(async (message) => { await memory.appendEvent(inputRow(message)); });
+      input?.setPersister(async (message) => { await appendEventTracked(inputRow(message)); });
       const consumeInput = async () => {
         if (!input) return;
         for (const message of await input.take()) {
@@ -831,7 +845,7 @@ export class Sessions {
           literalExample ||= requestsProtocolExample(message.text);
           const row = inputRow(message);
           // 接收时就落过盘的，这里不再写一遍；排队中的轮次还没挂 persister，由这里补
-          if (!input.persisted(message.messageId)) await memory.appendEvent(row);
+          if (!input.persisted(message.messageId)) await appendEventTracked(row);
           const addition: ChatMessage = { role: "user", content: "【本轮用户补充；消息时间 " + messageTime(row, zone) +
             "；来源 " + JSON.stringify(source.origin) + "】\n" + speakerText(speakerOf(row), row.text) };
           diagnostics?.event("context.change", { operation: "append", source: "user_input", after: { ...addition } });
@@ -858,8 +872,6 @@ export class Sessions {
             "本轮内容或工具结果超出模型上下文预算，请减少输入或切换更大上下文模型",
           );
         }
-        const modelStarted = Date.now();
-        await execution?.write("model_start", { round: turn.round });
         // Archival writes can yield to incoming messages; include those before this request.
         if (input?.hasPending()) {
           do {
@@ -875,6 +887,37 @@ export class Sessions {
           }
         }
         diagnostics?.event("context.change", { operation: "refresh", source: "clock", after: requestTime, round: turn.round });
+        if (this.promptGates.size) {
+          const gatePreviewMessages = promptGateMessages(messages);
+          const gateTools = promptGateTools(activeTools);
+          const edited = await this.promptGates.review({
+            sessionId: id, personaId: p.id, personaName: p.name ?? p.id, channel: channelId, round: round + 1,
+            provider: { id: p.provider?.id, name: p.provider?.name, model: p.provider?.model },
+            messages: gatePreviewMessages, tools: gateTools,
+          }, requestSignal, (plugin, reason) => logger.warn("已跳过提示词把关", { plugin, reason }));
+          if (edited?.length) {
+            const next = applyPromptEdits(messages, gatePreviewMessages, edited);
+            messages.splice(0, messages.length, ...next);
+            diagnostics?.event("context.change", { operation: "edit", source: "prompt_gate", after: { messages: edited } });
+          }
+        }
+        const modelStarted = Date.now();
+        await execution?.write("model_start", { round: turn.round });
+        const exchangeId = randomUUID();
+        const monitoring = this.promptObservers.size > 0;
+        const skipObserver = (plugin: string, reason: string) => logger.warn("已跳过提示词观察", { plugin, reason });
+        const exchangeMeta = {
+          exchangeId, sessionId: id, personaId: p.id, personaName: p.name ?? p.id,
+          channel: channelId, round: round + 1,
+          provider: { id: p.provider?.id, name: p.provider?.name, model: p.provider?.model },
+        };
+        if (monitoring) {
+          this.promptObservers.notify({
+            type: "request", ...exchangeMeta,
+            messages: promptGateMessages(messages), tools: promptGateTools(activeTools),
+            receivedAt: new Date().toISOString(),
+          }, skipObserver);
+        }
         const stream = activeTools.length && !literalExample ? new ToolProtocolStream(onChunk) : undefined;
         const showReasoning = !transient && !turn.transient && !isolated && !channelPictures.length;
         // Mark image requests before sending. A provider may reject the first
@@ -893,7 +936,22 @@ export class Sessions {
             ...((task || reference) && { privateTaskData: true }),
           }, this.services.toolOrder);
           frame.markSent(requestTime);
+          if (monitoring) {
+            this.promptObservers.notify({
+              type: "response", ...exchangeMeta,
+              durationMs: Date.now() - modelStarted, reply: promptReplySnapshot(reply),
+              receivedAt: new Date().toISOString(),
+            }, skipObserver);
+          }
         } catch (error) {
+          if (monitoring) {
+            this.promptObservers.notify({
+              type: "error", ...exchangeMeta,
+              durationMs: Date.now() - modelStarted,
+              error: error instanceof Error ? error.message : String(error),
+              receivedAt: new Date().toISOString(),
+            }, skipObserver);
+          }
           requestSignal.throwIfAborted();
           // Retry only this rejected model request. Earlier tool calls and their results stay in the frame.
           if (!describePictures && channelPictures.length && !mediaImages && route?.describeImages && isUnsupportedChannelImage(error)) {
@@ -1025,7 +1083,7 @@ export class Sessions {
           if (channelPictures.length && (echoesPictures(JSON.stringify(storedResult)) ||
             (!media && storedResult !== result && echoesPictures(JSON.stringify(result)))))
             throw Error("工具返回了原始图片数据，已停止本轮");
-          await memory.appendEvent({
+          await appendEventTracked({
             type: "tool",
             ...source,
             origin: toolOrigin ?? { action: "工具调用" },
@@ -1068,7 +1126,7 @@ export class Sessions {
       // Attachments and optional references expire with the request. Carry
       // only a previously validated text baseline across that turn.
       const baseline = temporaryPrompt ? calibration?.sample : sample;
-      await memory.appendEvent({
+      await appendEventTracked({
         type: "message",
         ...source,
         origin: { ...source.origin, action: "生成回复" },
@@ -1095,6 +1153,20 @@ export class Sessions {
       executionStatus = "completed";
       return final;
     } catch (error: any) {
+      // 提示词把关撤销：本轮尚未产生回复，把本轮已写入的用户/工具/补充记录一起回滚，界面与历史都不保留。
+      if (error?.code === "PROMPT_REVOKED") {
+        let rolledBack = false;
+        if (!appendedEventIds.length) rolledBack = true;
+        else {
+          try {
+            await memory.removeEvents(id, appendedEventIds);
+            rolledBack = true;
+          } catch (rollbackError) {
+            logger.error("撤销提示词后回滚会话记录失败", { session: id, error: rollbackError });
+          }
+        }
+        if (rolledBack) error.rolledBack = true;
+      }
       // Host-owned file diagnostics contain no message text, attachment or absolute path.
       // Keep them even when the exception itself must be hidden for a private turn.
       const storage = storageFailureDetails(error);

@@ -243,6 +243,79 @@ export interface SessionContext {
   consumption?: { chat: UsageTotals; memory: UsageTotals };
   usage: RequestUsage | null;
 }
+export type PromptGateMessage = {
+  role: string;
+  /** 完整文本；图片以 `[图片]` 占位，不把二进制/密钥送进插件。 */
+  content: string;
+  name?: string;
+  tool_call_id?: string;
+  reasoning_content?: string;
+  tool_calls?: { name: string; arguments: string }[];
+};
+export type PromptGatePreview = {
+  sessionId: string;
+  personaId: string;
+  personaName: string;
+  channel?: string;
+  /** 从 1 开始的模型请求轮次（工具续轮会再次确认）。 */
+  round: number;
+  provider?: { id?: string; name?: string; model?: string };
+  messages: PromptGateMessage[];
+  tools: { name: string; description?: string }[];
+  receivedAt: string;
+};
+export type PromptGateDecision = {
+  allow: boolean;
+  reason?: string;
+  /** 可选：用户预览时编辑后的消息列表；allow:true 时按此内容发给模型。 */
+  messages?: PromptGateMessage[];
+};
+/** 返回 allow:false 时本轮不调用模型；回调停用/取消时宿主放行。 */
+export type PromptGateHandler = (input: PromptGatePreview & { signal: AbortSignal }) => PromptGateDecision | boolean | undefined | Promise<PromptGateDecision | boolean | undefined>;
+
+/** 静默观察事件：只有实际发给模型的提示词与模型返回的原始回复数据（或请求错误）。通知不阻塞、不改写。 */
+export type PromptExchangeEvent =
+  | {
+      type: "request";
+      exchangeId: string;
+      sessionId: string;
+      personaId: string;
+      personaName: string;
+      channel?: string;
+      round: number;
+      provider?: { id?: string; name?: string; model?: string };
+      messages: PromptGateMessage[];
+      tools: { name: string; description?: string }[];
+      receivedAt: string;
+    }
+  | {
+      type: "response";
+      exchangeId: string;
+      sessionId: string;
+      personaId: string;
+      personaName: string;
+      channel?: string;
+      round: number;
+      provider?: { id?: string; name?: string; model?: string };
+      durationMs: number;
+      reply: Record<string, unknown>;
+      receivedAt: string;
+    }
+  | {
+      type: "error";
+      exchangeId: string;
+      sessionId: string;
+      personaId: string;
+      personaName: string;
+      channel?: string;
+      round: number;
+      provider?: { id?: string; name?: string; model?: string };
+      durationMs: number;
+      error: string;
+      receivedAt: string;
+    };
+export type PromptObserverHandler = (event: PromptExchangeEvent) => void | Promise<void>;
+
 export interface SessionAPI {
   /** Feature detection is mandatory before passing context: { mode: "isolated" }. */
   readonly isolatedContext?: true;
@@ -257,6 +330,12 @@ export interface SessionAPI {
   appendContext?(input: SessionBackgroundInput): Promise<SessionBackgroundReceipt>;
   /** One optional provider per plugin. Automatically removed on stop. Never invoked for transient runs. */
   registerContextProvider?(provider: SessionContextProvider): Dispose;
+  /** Optional: 每次给模型发送提示词前等待插件确认；allow:false 撤销发送，插件异常/停用时跳过。 */
+  registerPromptGate?(gate: PromptGateHandler): Dispose;
+  /** Optional: 静默观察实际发给模型的提示词与模型返回的原始回复；只读通知，不阻塞、不改写。 */
+  registerPromptObserver?(observer: PromptObserverHandler): Dispose;
+  /** Optional: 在主控制台聊天页弹出提示词预览等待用户确认；信号取消/插件停用会自动撤销。 */
+  requestPromptConfirmation?(preview: PromptGatePreview, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<PromptGateDecision>;
   context(id: string, persona: string): Promise<SessionContext>;
   run(input: SessionRun): Promise<string>;
   /** The input is plugin context for this run only; it is never saved as a user message. */
