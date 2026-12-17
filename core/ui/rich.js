@@ -246,6 +246,31 @@ export const hasVisibleText = (text) => Boolean(String(text ?? "").trim());
 /** 等待气泡用和回复同一个头像字。 */
 export const avatarLabel = (personaName) => String(personaName || "助手").slice(0, 1);
 
+export const DEFAULT_PERSONA_AVATAR = "/ui/default-avatar.png";
+/** 解析某个人格（按 ID 或名称，缺省取当前聊天人格）的头像地址。 */
+export function personaAvatar(state, { personaId, personaName, activeFallback = false } = {}) {
+  const personas = state?.config?.personas || [];
+  const status = state?.status || {};
+  let persona;
+  if (personaId) persona = personas.find((p) => p.id === personaId);
+  if (!persona && personaName) persona = personas.find((p) => p.name === personaName);
+  if (!persona && activeFallback && !personaId && !personaName) {
+    persona =
+      personas.find((p) => p.id === status.persona) ||
+      personas.find((p) => p.id === state?.config?.activePersona);
+  }
+  const avatar = persona?.avatar;
+  return {
+    src: avatar || DEFAULT_PERSONA_AVATAR,
+    isDefault: !avatar,
+    name: persona?.name || personaName || status.personaName || "助手",
+  };
+}
+export function personaAvatarMarkup(state, { className = "avatar", title, ...options } = {}) {
+  const avatar = personaAvatar(state, options);
+  return `<span class="${e(className)}${avatar.isDefault ? " default" : ""}"${title ? ` title="${e(title)}"` : ""}><img src="${e(avatar.src)}" alt="${e(avatar.name)}"></span>`;
+}
+
 /** 展开状态的键：优先用页面给的 data-detail-key（会话 + 消息身份），没有就退回序号。 */
 const detailKeyOf = (node) => {
   const data = node?.dataset;

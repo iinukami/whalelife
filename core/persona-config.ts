@@ -13,6 +13,18 @@ export class PersonaFiles {
     this.root = root;
     this.config = config;
   }
+  /** Persona avatar (PNG) bytes, or null when none is stored. */
+  async avatar(id: string): Promise<{ bytes: Buffer; revision: string } | null> {
+    if (typeof id !== "string" || !Object.hasOwn(this.config.personas ?? {}, id)) return null;
+    const entry = this.config.personas[id];
+    if (!entry?.avatar) return null;
+    try {
+      const bytes = await readFile(resolve(this.root, entry.avatar));
+      return { bytes, revision: String(entry.avatarRevision ?? createHash("sha256").update(bytes).digest("hex")) };
+    } catch {
+      return null;
+    }
+  }
   async get(id: string) {
     if (typeof id !== "string" || !Object.hasOwn(this.config.personas, id))
       throw Error("人格不存在");

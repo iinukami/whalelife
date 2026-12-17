@@ -331,8 +331,15 @@ export class Runtime {
             const run = () => value.chat({ ...options, signal: AbortSignal.any([controller.signal, ...(options.signal ? [options.signal] : [])]) });
             return value.diagnostics?.enabled ? value.diagnostics.run({ plugin_id: id, purpose: "plugin_chat" }, run) : run();
           } };
-          if (name === "models" || name === "personas") facade = { list: (...args: any[]) => { alive(); return value.list(...args); },
-            ...(name === "models" ? { connection: (selected: string) => { alive(); return value.connection(selected); } } : {}) };
+          if (name === "models" || name === "personas") facade = {
+            list: (...args: any[]) => { alive(); return value.list(...args); },
+            ...(name === "models"
+              ? { connection: (selected: string) => { alive(); return value.connection(selected); } }
+              : {
+                  ...(typeof value.get === "function" ? { get: (id: string) => { alive(); return value.get(id); } } : {}),
+                  ...(typeof value.create === "function" ? { create: (input: any) => { alive(); return value.create(input); } } : {}),
+                }),
+          };
           if (name === "sessions") facade = value.plugin(id, controller.signal);
           Object.freeze(facade); facades.set(name, facade); return facade;
         }

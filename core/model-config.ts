@@ -616,6 +616,9 @@ export class ModelConfig {
         id,
         name: p.name || id,
         model: p.model ?? null,
+        ...(p.avatarRevision
+          ? { avatar: `/api/persona/avatar?id=${encodeURIComponent(id)}&v=${encodeURIComponent(p.avatarRevision)}` }
+          : {}),
       })),
     };
   }
@@ -825,16 +828,45 @@ export class ModelConfig {
       const original = creating ? null : await readFile(file, "utf8");
       if (!creating && hash(original!) !== input.revision) throw conflict();
       disk.personas ??= {};
-      disk.personas[personaId] = {
+      // Avatar (PNG, ≤ 2 MiB): undefined keeps the current one, null removes it, base64 replaces it.
+      const AVATAR_MAX = 2 * 1024 * 1024;
+      const avatarPath = previous?.avatar
+        ? resolve(dirname(this.file), "..", previous.avatar)
+        : resolve(dirname(file), personaId + ".png");
+      let avatarAction: "keep" | "set" | "remove" = "keep";
+      let avatarBytes: Buffer | null = null;
+      if (input.avatarPngBase64 !== undefined) {
+        if (input.avatarPngBase64 === null || input.avatarPngBase64 === "") avatarAction = "remove";
+        else if (typeof input.avatarPngBase64 === "string") {
+          const bytes = Buffer.from(input.avatarPngBase64.replace(/\s+/g, ""), "base64");
+          const png = bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+            bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+          if (!png || bytes.length > AVATAR_MAX)
+            throw new ModelConfigError("头像必须是 PNG 图片，且不超过 2 MiB");
+          avatarBytes = bytes;
+          avatarAction = "set";
+        } else throw new ModelConfigError("头像必须是 PNG 图片的 base64");
+      }
+      const nextPersona: any = {
         ...(previous ?? { file, permission: "ask" }),
         name,
         model: selected,
       };
+      if (avatarAction === "set") {
+        nextPersona.avatar = avatarPath;
+        nextPersona.avatarRevision = hash(avatarBytes!.toString("base64"));
+      } else if (avatarAction === "remove") {
+        delete nextPersona.avatar;
+        delete nextPersona.avatarRevision;
+      }
+      disk.personas[personaId] = nextPersona;
       if (input.activate) disk.channels.web.persona = personaId;
       const content = JSON.stringify(disk, null, 2) + "\n";
       const temp = file + "." + randomUUID() + ".tmp";
       const configTemp = this.file + "." + randomUUID() + ".tmp";
       let promptWritten = false;
+      let avatarPrevious: Buffer | null = null;
+      let avatarTouched = false;
       try {
         await mkdir(dirname(file), { recursive: true });
         await writeFile(temp, input.prompt, {
@@ -853,6 +885,16 @@ export class ModelConfig {
           throw conflict();
         await rename(temp, file);
         promptWritten = true;
+        if (avatarAction !== "keep") {
+          // Keep the previous avatar bytes so a failed publish can put them back.
+          try { avatarPrevious = await readFile(avatarPath); } catch { avatarPrevious = null; }
+          avatarTouched = true;
+          if (avatarAction === "set") {
+            const avatarTemp = avatarPath + "." + randomUUID() + ".tmp";
+            await writeFile(avatarTemp, avatarBytes!, { flag: "wx", mode: 0o600 });
+            await rename(avatarTemp, avatarPath);
+          } else await unlink(avatarPath).catch(() => {});
+        }
         if (hash(await readFile(this.file, "utf8")) !== expected)
           throw conflict();
         await rename(configTemp, this.file);
@@ -867,6 +909,10 @@ export class ModelConfig {
             await writeFile(temp, original!, "utf8");
             await rename(temp, file);
           }
+        }
+        if (avatarTouched) {
+          if (avatarPrevious) await writeFile(avatarPath, avatarPrevious).catch(() => {});
+          else await unlink(avatarPath).catch(() => {});
         }
         throw error;
       } finally {
