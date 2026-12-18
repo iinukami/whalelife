@@ -1,6 +1,10 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ModelConfig } from "../core/model-config.ts";
 import { PersonaFiles } from "../core/persona-config.ts";
@@ -75,6 +79,96 @@ test("没有自定义头像的人格不落头像文件，但 get 返回默认头
   assert.equal(created.avatarPngBase64, def);
   assert.equal((f.manager.snapshot().personas.find((p: any) => p.id === created.id) as any)?.avatar, undefined);
   assert.equal(await f.personaFiles.avatar(created.id), null);
+});
+
+test("头像写入托管目录：未绑定头像时移除/替换不碰同名文件，只清理托管目录里的旧头像", async () => {
+  const f = await fixture();
+  const adjacent = join(f.root, "memory", "personas", "a.png");
+  await writeFile(adjacent, "user-file");
+  const detail = await f.personaFiles.get("a");
+
+  // 未绑定头像时提交移除：无操作，不能删掉旁边无关的同名 a.png
+  const removedNoop = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: detail.revision,
+    configRevision: f.manager.snapshot().revision, activate: false, avatarPngBase64: null,
+  });
+  assert.equal(await readFile(adjacent, "utf8"), "user-file");
+  assert.equal(removedNoop.config.personas.find((p: any) => p.id === "a")?.avatar, undefined);
+
+  // 首次保存头像：写入专用托管目录，不覆盖旁边无关的 a.png
+  const saved = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: detail.revision,
+    configRevision: removedNoop.config.revision, activate: false, avatarPngBase64: PNG_1X1,
+  });
+  assert.equal(await readFile(adjacent, "utf8"), "user-file");
+  assert.equal((await f.personaFiles.avatar("a"))?.bytes.toString("base64"), PNG_1X1);
+  const disk1 = JSON.parse(await readFile(join(f.root, "config", "config.json"), "utf8"));
+  const firstAvatar = disk1.personas.a.avatar;
+  assert.match(firstAvatar, /^memory\/personas\/avatars\/a\.[a-f0-9]{64}\.png$/);
+  await access(join(f.root, firstAvatar));
+
+  // 替换头像：旧托管文件被清理，新托管文件生效，旁边 a.png 仍不动
+  const altBase64 = Buffer.concat([Buffer.from(PNG_1X1, "base64"), Buffer.from("alt")]).toString("base64");
+  const replaced = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: saved.persona.revision,
+    configRevision: saved.config.revision, activate: false, avatarPngBase64: altBase64,
+  });
+  const disk2 = JSON.parse(await readFile(join(f.root, "config", "config.json"), "utf8"));
+  assert.notEqual(disk2.personas.a.avatar, firstAvatar);
+  await assert.rejects(access(join(f.root, firstAvatar)));
+  assert.equal((await f.personaFiles.avatar("a"))?.bytes.toString("base64"), altBase64);
+  assert.equal(await readFile(adjacent, "utf8"), "user-file");
+
+  // 移除头像：只删托管文件，旁边 a.png 仍保留
+  const removed = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: replaced.persona.revision,
+    configRevision: replaced.config.revision, activate: false, avatarPngBase64: null,
+  });
+  assert.equal(removed.config.personas.find((p: any) => p.id === "a")?.avatar, undefined);
+  await assert.rejects(access(join(f.root, disk2.personas.a.avatar)));
+  assert.equal(await readFile(adjacent, "utf8"), "user-file");
+  assert.equal(await f.personaFiles.avatar("a"), null);
+});
+
+test("旧配置绑定的非托管头像文件：替换和移除都不覆盖也不删除它", async () => {
+  const f = await fixture();
+  const adjacent = join(f.root, "memory", "personas", "a.png");
+  await writeFile(adjacent, "legacy-user-avatar");
+  const configFile = join(f.root, "config", "config.json");
+  const disk: any = JSON.parse(await readFile(configFile, "utf8"));
+  disk.personas.a.avatar = "memory/personas/a.png";
+  disk.personas.a.avatarRevision = "legacy";
+  await writeFile(configFile, JSON.stringify(disk, null, 2) + "\n");
+  f.manager.snapshot();
+  const detail = await f.personaFiles.get("a");
+
+  const saved = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: detail.revision,
+    configRevision: f.manager.snapshot().revision, activate: false, avatarPngBase64: PNG_1X1,
+  });
+  assert.equal(saved.persona.id, "a");
+  assert.equal(await readFile(adjacent, "utf8"), "legacy-user-avatar", "不能覆盖旧的非托管头像文件");
+  assert.equal((await f.personaFiles.avatar("a"))?.bytes.toString("base64"), PNG_1X1);
+
+  const removed = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: saved.persona.revision,
+    configRevision: saved.config.revision, activate: false, avatarPngBase64: null,
+  });
+  assert.equal(removed.config.personas.find((p: any) => p.id === "a")?.avatar, undefined);
+  assert.equal(await readFile(adjacent, "utf8"), "legacy-user-avatar", "移除只清配置，不能删除非托管文件");
+});
+
+test("已绑定头像但图片文件缺失时（如恢复旧备份后）回退默认头像", async () => {
+  const f = await fixture();
+  const created = await f.personas.create({ name: "会缺图", prompt: "内容", avatarPngBase64: PNG_1X1 });
+  const disk = JSON.parse(await readFile(join(f.root, "config", "config.json"), "utf8"));
+  await unlink(join(f.root, disk.personas[created.id].avatar));
+  const fallback = await f.personaFiles.avatar(created.id);
+  const def = await defaultAvatarBase64();
+  assert.equal(fallback?.bytes.toString("base64"), def);
+  assert.deepEqual(await f.personas.get(created.id), {
+    id: created.id, name: "会缺图", prompt: "内容", avatarPngBase64: def,
+  });
 });
 
 test("头像必须是 PNG 且不超过 2 MiB；提示词不能为空；不接受调用方指定模型或权限", async () => {

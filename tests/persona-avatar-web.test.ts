@@ -1,11 +1,17 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createNetServer } from "node:http";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { boot } from "../core/index.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
+
+const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 async function freePort(): Promise<number> {
   const probe = createNetServer();
@@ -187,6 +193,75 @@ test("头像 Web 路由：/api/persona/config 支持 >64KiB 的 PNG（请求体�
     });
     assert.equal(notPng.status, 400);
     assert.match((await notPng.json()).error, /头像必须是 PNG/);
+  } finally {
+    await app?.close();
+  }
+});
+
+test("恢复旧备份后头像文件缺失：头像地址回退默认头像而不是失效", async () => {
+  const root = await temporaryDirectory("whale-persona-avatar-restore-");
+  await mkdir(join(root, "config"), { recursive: true });
+  await mkdir(join(root, "memory", "personas"), { recursive: true });
+  await writeFile(join(root, "memory", "personas", "whale.md"), "你是鲸鲸。");
+  const port = await freePort();
+  const config = {
+    web: { host: "127.0.0.1", port, open_browser_on_start: false },
+    providers: [], models: [],
+    personas: { whale: { name: "鲸鲸", file: "memory/personas/whale.md", permission: "off" } },
+    channels: { web: { persona: "whale", permission: "off" } },
+    memory: { root: "memory" },
+  };
+  await writeFile(join(root, "config/config.json"), JSON.stringify(config));
+  const url = `http://127.0.0.1:${port}`;
+  const app: any = await boot(root);
+  try {
+    const login = await fetch(url + "/api/login", { method: "POST", body: "{}" });
+    const cookie = login.headers.get("set-cookie")!.split(";")[0];
+    const get = (path: string) => fetch(url + path, { headers: { Cookie: cookie } });
+    const post = (path: string, data: unknown) =>
+      fetch(url + path, {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      });
+
+    // 1) 还没有头像时备份记忆
+    const backupRes = await post("/api/memory/backup", {});
+    assert.equal(backupRes.status, 200);
+    const backup = await backupRes.json();
+    assert.ok(backup.id);
+
+    // 2) 设置头像
+    const before: any = await (await get("/api/model-config")).json();
+    const detail: any = await (await get("/api/persona?id=whale")).json();
+    const savedRes = await post("/api/persona/config", {
+      id: "whale", name: "鲸鲸", model: null, prompt: "你是鲸鲸。",
+      revision: detail.revision, configRevision: before.revision, activate: false,
+      avatarPngBase64: PNG_1X1,
+    });
+    assert.equal(savedRes.status, 200);
+    const saved: any = await savedRes.json();
+    const bound = saved.config.personas.find((p: any) => p.id === "whale");
+    assert.match(String(bound.avatar), /^\/api\/persona\/avatar\?id=whale&v=[a-f0-9]{64}$/);
+    assert.deepEqual(Buffer.from(await (await get("/api/persona/avatar?id=whale")).arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+    const disk = JSON.parse(await readFile(join(root, "config", "config.json"), "utf8"));
+    assert.match(String(disk.personas.whale.avatar), /^memory\/personas\/avatars\/whale\.[a-f0-9]{64}\.png$/);
+
+    // 3) 恢复旧备份：托管头像文件随旧记忆目录一起消失，但配置里仍绑定头像
+    const restored = await post("/api/memory/restore", { id: backup.id });
+    assert.equal(restored.status, 200);
+    const after: any = await (await get("/api/model-config")).json();
+    const afterPersona = after.personas.find((p: any) => p.id === "whale");
+    assert.match(String(afterPersona.avatar), /^\/api\/persona\/avatar\?id=whale&v=[a-f0-9]{64}$/);
+
+    // 4) 头像地址不能失效：返回默认头像 PNG
+    const defaultAvatar = Buffer.from(await (await get("/ui/default-avatar.png")).arrayBuffer());
+    const fallbackRes = await get("/api/persona/avatar?id=whale");
+    assert.equal(fallbackRes.status, 200);
+    assert.match(fallbackRes.headers.get("content-type") || "", /image\/png/);
+    assert.deepEqual(Buffer.from(await fallbackRes.arrayBuffer()), defaultAvatar);
+    const fallback = await app.personaFiles.avatar("whale");
+    assert.deepEqual(fallback?.bytes, defaultAvatar);
   } finally {
     await app?.close();
   }

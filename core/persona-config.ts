@@ -6,6 +6,12 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 
+let defaultAvatar: Promise<Buffer> | undefined;
+function defaultAvatarBytes(): Promise<Buffer> {
+  defaultAvatar ??= readFile(new URL("./ui/default-avatar.png", import.meta.url));
+  return defaultAvatar;
+}
+
 export class PersonaFiles {
   root: string;
   config: any;
@@ -13,7 +19,12 @@ export class PersonaFiles {
     this.root = root;
     this.config = config;
   }
-  /** Persona avatar (PNG) bytes, or null when none is stored. */
+  /**
+   * Persona avatar (PNG) bytes.
+   * - no persona / no avatar bound: null
+   * - avatar bound but the file is missing (e.g. after restoring an older memory backup):
+   *   fall back to the repository default avatar so the URL in snapshot() stays renderable.
+   */
   async avatar(id: string): Promise<{ bytes: Buffer; revision: string } | null> {
     if (typeof id !== "string" || !Object.hasOwn(this.config.personas ?? {}, id)) return null;
     const entry = this.config.personas[id];
@@ -22,7 +33,7 @@ export class PersonaFiles {
       const bytes = await readFile(resolve(this.root, entry.avatar));
       return { bytes, revision: String(entry.avatarRevision ?? createHash("sha256").update(bytes).digest("hex")) };
     } catch {
-      return null;
+      return { bytes: await defaultAvatarBytes(), revision: String(entry.avatarRevision ?? "default") };
     }
   }
   async get(id: string) {

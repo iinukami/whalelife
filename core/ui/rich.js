@@ -253,7 +253,11 @@ export function personaAvatar(state, { personaId, personaName, activeFallback = 
   const status = state?.status || {};
   let persona;
   if (personaId) persona = personas.find((p) => p.id === personaId);
-  if (!persona && personaName) persona = personas.find((p) => p.name === personaName);
+  if (!persona && personaName) {
+    // 只有名字时仅在唯一匹配时采用；同名多人格不能直接取第一位（旧记录没有 personaId）。
+    const matches = personas.filter((p) => p.name === personaName);
+    if (matches.length === 1) persona = matches[0];
+  }
   if (!persona && activeFallback && !personaId && !personaName) {
     persona =
       personas.find((p) => p.id === status.persona) ||
@@ -268,7 +272,10 @@ export function personaAvatar(state, { personaId, personaName, activeFallback = 
 }
 export function personaAvatarMarkup(state, { className = "avatar", title, ...options } = {}) {
   const avatar = personaAvatar(state, options);
-  return `<span class="${e(className)}${avatar.isDefault ? " default" : ""}"${title ? ` title="${e(title)}"` : ""}><img src="${e(avatar.src)}" alt="${e(avatar.name)}"></span>`;
+  const fallback = avatar.isDefault
+    ? ""
+    : ` onerror="this.onerror=null;this.src='${DEFAULT_PERSONA_AVATAR}'"`;
+  return `<span class="${e(className)}${avatar.isDefault ? " default" : ""}"${title ? ` title="${e(title)}"` : ""}><img src="${e(avatar.src)}" alt="${e(avatar.name)}"${fallback}></span>`;
 }
 
 /** 展开状态的键：优先用页面给的 data-detail-key（会话 + 消息身份），没有就退回序号。 */

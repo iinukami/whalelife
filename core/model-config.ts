@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { timezone } from "./time.ts";
 import { readFileSync } from "node:fs";
 import { readFile, writeFile, rename, unlink, mkdir } from "node:fs/promises";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve, dirname, relative, isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Logger } from "./logger.ts";
 import { proxyURL, timeoutSeconds, withModelResponse } from "./model-http.ts";
@@ -829,23 +829,33 @@ export class ModelConfig {
       if (input.activate)
         resolveModel(this.config, selected ?? this.source.bindings.chat);
       const previous = disk.personas?.[personaId];
+      const projectRoot = resolve(dirname(this.file), "..");
       const file = creating
         ? resolve(
-            dirname(this.file),
-            "..",
+            projectRoot,
             disk.memory?.root ?? "memory",
             "personas",
             personaId + ".md",
           )
-        : resolve(dirname(this.file), "..", previous.file);
+        : resolve(projectRoot, previous.file);
       const original = creating ? null : await readFile(file, "utf8");
       if (!creating && hash(original!) !== input.revision) throw conflict();
       disk.personas ??= {};
       // Avatar (PNG, ≤ 2 MiB): undefined keeps the current one, null removes it, base64 replaces it.
       const AVATAR_MAX = 2 * 1024 * 1024;
-      const avatarPath = previous?.avatar
-        ? resolve(dirname(this.file), "..", previous.avatar)
-        : resolve(dirname(file), personaId + ".png");
+      // All avatars written by this feature live in a dedicated managed directory,
+      // using a content-addressed file name. Never reuse an adjacent <persona>.png
+      // path: it may belong to the user and must not be overwritten or deleted.
+      const memoryRoot = resolve(projectRoot, disk.memory?.root ?? "memory");
+      const avatarDir = resolve(memoryRoot, "personas", "avatars");
+      const managedAvatar = (candidate: string) => {
+        const rel = relative(avatarDir, candidate);
+        return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+      };
+      const previousAvatarPath =
+        typeof previous?.avatar === "string" && previous.avatar
+          ? resolve(projectRoot, previous.avatar)
+          : null;
       let avatarAction: "keep" | "set" | "remove" = "keep";
       let avatarBytes: Buffer | null = null;
       if (input.avatarPngBase64 !== undefined) {
@@ -865,9 +875,13 @@ export class ModelConfig {
         name,
         model: selected,
       };
+      let nextAvatarPath: string | null = null;
       if (avatarAction === "set") {
-        nextPersona.avatar = avatarPath;
-        nextPersona.avatarRevision = hash(avatarBytes!.toString("base64"));
+        const revision = hash(avatarBytes!.toString("base64"));
+        nextAvatarPath = resolve(avatarDir, `${personaId}.${revision}.png`);
+        const stored = relative(projectRoot, nextAvatarPath).replaceAll("\\", "/");
+        nextPersona.avatar = stored;
+        nextPersona.avatarRevision = revision;
       } else if (avatarAction === "remove") {
         delete nextPersona.avatar;
         delete nextPersona.avatarRevision;
@@ -878,8 +892,8 @@ export class ModelConfig {
       const temp = file + "." + randomUUID() + ".tmp";
       const configTemp = this.file + "." + randomUUID() + ".tmp";
       let promptWritten = false;
-      let avatarPrevious: Buffer | null = null;
-      let avatarTouched = false;
+      let avatarCreatedPath: string | null = null;
+      let avatarTempPath: string | null = null;
       try {
         await mkdir(dirname(file), { recursive: true });
         await writeFile(temp, input.prompt, {
@@ -898,15 +912,19 @@ export class ModelConfig {
           throw conflict();
         await rename(temp, file);
         promptWritten = true;
-        if (avatarAction !== "keep") {
-          // Keep the previous avatar bytes so a failed publish can put them back.
-          try { avatarPrevious = await readFile(avatarPath); } catch { avatarPrevious = null; }
-          avatarTouched = true;
-          if (avatarAction === "set") {
-            const avatarTemp = avatarPath + "." + randomUUID() + ".tmp";
-            await writeFile(avatarTemp, avatarBytes!, { flag: "wx", mode: 0o600 });
-            await rename(avatarTemp, avatarPath);
-          } else await unlink(avatarPath).catch(() => {});
+        if (avatarAction === "set" && nextAvatarPath) {
+          await mkdir(avatarDir, { recursive: true });
+          // If the exact content-addressed file already exists (e.g. re-saving the
+          // same image, or the same hash as the bound avatar), reuse it as-is.
+          let exists = false;
+          try { await readFile(nextAvatarPath); exists = true; } catch { exists = false; }
+          if (!exists) {
+            avatarTempPath = nextAvatarPath + "." + randomUUID() + ".tmp";
+            await writeFile(avatarTempPath, avatarBytes!, { flag: "wx", mode: 0o600 });
+            await rename(avatarTempPath, nextAvatarPath);
+            avatarTempPath = null;
+            avatarCreatedPath = nextAvatarPath;
+          }
         }
         if (hash(await readFile(this.file, "utf8")) !== expected)
           throw conflict();
@@ -923,14 +941,25 @@ export class ModelConfig {
             await rename(temp, file);
           }
         }
-        if (avatarTouched) {
-          if (avatarPrevious) await writeFile(avatarPath, avatarPrevious).catch(() => {});
-          else await unlink(avatarPath).catch(() => {});
-        }
+        if (avatarTempPath) await unlink(avatarTempPath).catch(() => {});
+        // New managed avatar is created under a fresh path; remove it on failure.
+        // The previously bound avatar was never touched before a successful publish.
+        if (avatarCreatedPath && avatarCreatedPath !== previousAvatarPath)
+          await unlink(avatarCreatedPath).catch(() => {});
         throw error;
       } finally {
         await unlink(temp).catch(() => {});
         await unlink(configTemp).catch(() => {});
+      }
+      // Publish succeeded: only now clean up the previous avatar, and only when it
+      // is clearly a file managed by this feature and no longer referenced.
+      if (
+        avatarAction !== "keep" &&
+        previousAvatarPath &&
+        previousAvatarPath !== nextAvatarPath &&
+        managedAvatar(previousAvatarPath)
+      ) {
+        await unlink(previousAvatarPath).catch(() => {});
       }
       this.revision = hash(content);
       this.source = normalize(disk);

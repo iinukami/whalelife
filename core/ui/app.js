@@ -1317,8 +1317,13 @@ class ConsoleApp {
           return;
         }
         this.replyPersonaName = data.personaName;
+        this.replyPersonaId = typeof data.personaId === "string" ? data.personaId : undefined;
         this.state.status.persona = data.personaId;
         this.state.status.personaName = data.personaName;
+        if (this.reply) {
+          this.reply.personaName = data.personaName;
+          if (this.replyPersonaId) this.reply.personaId = this.replyPersonaId;
+        }
         if (this.state.page === "chat") this.render();
         if (data.contextReset)
           this.toast("人格已更新，本轮使用新的人格上下文；旧记录保留");
@@ -1696,6 +1701,7 @@ class ConsoleApp {
     $("chat-input").value = "";
     this.renderPendingImages();
     this.replyPersonaName = this.state.status.personaName;
+    this.replyPersonaId = this.state.status.persona;
     this.chatWS.send(
       JSON.stringify({
         session: this.state.session,
@@ -1852,7 +1858,12 @@ class ConsoleApp {
   }
   streamingReply() {
     if (!this.reply) {
-      this.reply = { role: "assistant", text: "", personaName: this.replyPersonaName };
+      this.reply = {
+        role: "assistant",
+        text: "",
+        personaName: this.replyPersonaName,
+        ...(this.replyPersonaId ? { personaId: this.replyPersonaId } : {}),
+      };
       this.state.messages.push(this.reply);
     }
     return this.reply;
