@@ -145,8 +145,23 @@ export interface ChatReply {
 }
 export interface LLMAPI { chat(options: ChatOptions): Promise<ChatReply>; }
 
-export type PersonaChoice = { id: string; name: string; model: string | null };
-export interface PersonasAPI { list(): PersonaChoice[]; }
+export type PersonaChoice = { id: string; name: string; model: string | null; avatar?: string | null };
+/**
+ * Minimal persona payload for plugin sharing: only the fields a card needs (no model, permission or local IDs beyond `id`).
+ * `avatarPngBase64` is the effective avatar PNG (the workspace default avatar when the persona has no custom one).
+ */
+export type PersonaDetail = { id: string; name: string; prompt: string; avatarPngBase64?: string | null };
+export type PersonaCreateInput = {
+  name: string; prompt: string;
+  /** Optional avatar as a PNG (base64, no data: prefix); max 2 MiB. */
+  avatarPngBase64?: string | null;
+};
+export interface PersonasAPI {
+  list(): PersonaChoice[];
+  /** Optional additions (feature-detect with typeof on older hosts). */
+  get?(id: string): Promise<PersonaDetail>;
+  create?(input: PersonaCreateInput): Promise<PersonaDetail>;
+}
 export type SessionRun = {
   sessionId?: string; persona?: string; text: string; permission?: Permission;
   origin?: OriginDetails; signal?: AbortSignal; onChunk?: (text: string) => void;

@@ -418,6 +418,53 @@ nav a.active:before {
   font-size: 12px;
   display: grid;
   place-items: center;
+  overflow: hidden;
+}
+.avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.avatar.default img,
+.persona-avatar.default img {
+  object-fit: contain;
+  background: #957f8f;
+}
+.persona-avatar-row {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  margin: 4px 0 16px;
+}
+.persona-avatar-pick {
+  cursor: pointer;
+  flex: none;
+  display: block;
+}
+.persona-avatar {
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: block;
+  background: #efeafb;
+  border: 1px solid rgba(135, 115, 186, 0.28);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.persona-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.persona-avatar-pick:hover .persona-avatar,
+.persona-avatar-pick:focus-within .persona-avatar {
+  outline: 2px solid rgba(110, 85, 215, 0.5);
+  outline-offset: 2px;
+}
+.persona-avatar-copy .hint {
+  margin: 2px 0 4px;
 }
 .collapsed {
   --sidebar: 0px;
@@ -1994,6 +2041,17 @@ html:has(#store-drawer[open]) { overflow: hidden; }
   color: #8a7eb4;
   font-size: 10px;
   flex: none;
+  overflow: hidden;
+}
+.message .mini-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.message .mini-avatar.default img {
+  object-fit: contain;
+  background: #957f8f;
 }
 .message.error .bubble {
   background: #fff3f4;

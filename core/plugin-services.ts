@@ -9,14 +9,63 @@ import { pluginOrigin, type OriginDetails } from "./provenance.ts";
 import type { Permission } from "./permission.ts";
 import type { ModelChoice, ModelsAPI } from "./model-connection.ts";
 export type { ModelChoice, ModelConnection, ModelsAPI } from "./model-connection.ts";
-import type { PersonaChoice, SessionAPI, SessionQueuedTransientRun } from "./plugin-api.ts";
+import type { PersonaChoice, PersonaCreateInput, PersonaDetail, SessionAPI, SessionQueuedTransientRun } from "./plugin-api.ts";
+import type { PersonaFiles } from "./persona-config.ts";
 import { transientContext } from "./session-isolation.ts";
 import { transientTask } from "./session-task.ts";
 import { guardContextRun } from "./session-context-provider.ts";
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 export type { PersonaChoice, SessionAPI, SessionRun } from "./plugin-api.ts";
 
-export function pluginServices(config: any, modelConfig: ModelConfig, sessions: Sessions, memory: any) {
+let defaultAvatar: Promise<Buffer> | undefined;
+function defaultAvatarBytes(): Promise<Buffer> {
+  defaultAvatar ??= readFile(new URL("./ui/default-avatar.png", import.meta.url));
+  return defaultAvatar;
+}
+
+function personaService(config: any, modelConfig: ModelConfig, sessions: Sessions, memory: any, personaFiles?: PersonaFiles) {
+  const list = (): PersonaChoice[] => modelConfig.snapshot().personas;
+  if (!personaFiles) return { list };
+  const save = (input: any) => {
+    if (sessions.memoryMaintenance) throw Error("记忆恢复中，请稍后编辑人格");
+    return memory.serial(() => {
+      if (sessions.memoryMaintenance) throw Error("记忆恢复中，请稍后编辑人格");
+      return modelConfig.savePersona(input);
+    });
+  };
+  const detail = async (id: string): Promise<PersonaDetail> => {
+    const got = await personaFiles.get(id);
+    const choice = modelConfig.snapshot().personas.find((p: PersonaChoice) => p.id === id);
+    const avatar = await personaFiles.avatar(id);
+    // 未设置头像时返回仓库里的默认头像（512×768 PNG），方便分享卡用同一张缺省图。
+    const bytes = avatar ? avatar.bytes : await defaultAvatarBytes();
+    return {
+      id, name: choice?.name ?? id, prompt: got.prompt,
+      avatarPngBase64: bytes.toString("base64"),
+    };
+  };
+  return {
+    list,
+    /** Read one persona with its prompt and avatar (PNG base64, or null). */
+    async get(id: string): Promise<PersonaDetail> {
+      if (typeof id !== "string" || !id) throw Error("人格 ID 无效");
+      return detail(id);
+    },
+    /** Create a persona; avatarPngBase64 is optional (PNG, ≤ 2 MiB). New personas don't change the active chat persona. */
+    async create(input: PersonaCreateInput): Promise<PersonaDetail> {
+      if (!input || typeof input !== "object") throw Error("缺少人格参数");
+      const result = await save({
+        name: input.name, prompt: input.prompt, model: null,
+        activate: false, configRevision: modelConfig.snapshot().revision,
+        ...(input.avatarPngBase64 != null ? { avatarPngBase64: input.avatarPngBase64 } : {}),
+      });
+      return detail(result.persona.id);
+    },
+  };
+}
+
+export function pluginServices(config: any, modelConfig: ModelConfig, sessions: Sessions, memory: any, personaFiles?: PersonaFiles) {
   return {
     models: { list(type?: ModelType): ModelChoice[] {
       const snapshot = modelConfig.snapshot();
@@ -24,7 +73,7 @@ export function pluginServices(config: any, modelConfig: ModelConfig, sessions: 
         .map((m: any) => ({ id: m.id, name: m.name, model: m.model, type: m.type, provider: m.provider, context_window: m.context_window,
           callable: m.type === "chat" && snapshot.providers.find((p: { id: string; protocol: string }) => p.id === m.provider)?.protocol === "openai-compatible" }));
     }, connection(id: string) { return modelConfig.connection(id); } } satisfies ModelsAPI,
-    personas: { list(): PersonaChoice[] { return modelConfig.snapshot().personas; } },
+    personas: personaService(config, modelConfig, sessions, memory, personaFiles),
     sessions: { plugin(owner: string, signal: AbortSignal): SessionAPI {
       const queueScope = {};
       const isolatedQueueScope = {};
