@@ -15,6 +15,20 @@ const badge = (p) => `<span class="badge ${p.status === "active" ? "green" : p.s
 const belongs = (id, parent) => id === parent || id.startsWith(parent + "/");
 const decode = (value) => { try { return decodeURIComponent(value); } catch { return ""; } };
 const plugins = (status) => extensionPlugins(status || { plugins: [] });
+// Follow the parent manifest's `sub` order for grouped children (e.g. channels-hub keeps QQ first);
+// children not listed in `sub` keep their original registry order after the declared ones.
+function orderedChildren(root, members) {
+  const declared = Array.isArray(root?.sub) ? root.sub : [];
+  const rank = (child) => {
+    if (!declared.length || !child.id.startsWith(root.id + "/")) return Number.MAX_SAFE_INTEGER;
+    const segment = child.id.slice(root.id.length + 1).split("/")[0];
+    const index = declared.indexOf(segment);
+    return index < 0 ? Number.MAX_SAFE_INTEGER : index;
+  };
+  return members.map((child, index) => ({ child, index, order: rank(child) }))
+    .sort((left, right) => left.order - right.order || left.index - right.index)
+    .map(({ child }) => child);
+}
 
 // Only existing, explicitly opted-in ancestors collect their descendants.
 // Complete ID segments prevent similarly named independent plugins being hidden.
@@ -73,7 +87,7 @@ function actions(p) {
 }
 export function pluginCard(status, p, state) {
   const grouped = pluginGroup(status, p.id)?.id === p.id;
-  const children = plugins(status).filter(c => c.id !== p.id && belongs(c.id, p.id));
+  const children = orderedChildren(p, plugins(status).filter(c => c.id !== p.id && belongs(c.id, p.id)));
   const childMenu = grouped && children.length ? `<details class="plugin-card-children"><summary>${children.length} 个子插件 ${renderChildUpdates(state, p.id)}</summary>
     ${children.map(child => `<div class="plugin-card-child"><span class="store-name-line">${manageIcon(state, child, true)}<a href="#${pluginKey(child.id)}">${e(child.name || child.id)}</a>${renderManageBadgeSlot(state, child.id)}</span>${renderManageSlot(state, child.id)}</div>`).join("")}</details>` : "";
   return `<article class="panel plugin-card ${p.id.includes("/") ? "child" : ""}"><div class="row">${manageIcon(state, p)}<div class="store-name-line"><h3>${e(p.name || p.id)}</h3>${renderManageBadgeSlot(state, p.id)}</div><div class="spacer"></div>${badge(p)}</div><code>${e(p.id)} · v${e(p.version || "0.1.0")}</code><p class="${p.error ? "plugin-error" : ""}">${e(p.error || p.description || "扩展插件")}</p><footer>${grouped ? `<a class="btn small" href="#${pluginKey(p.id)}">${icon("sliders")}打开 / 管理</a>` : extensionSettings(status, p.id)}${actions(p)}${renderManageSlot(state, p.id)}${!grouped && p.id.includes("/") ? '<small class="plugin-child-count">子插件</small>' : ""}</footer>${childMenu}</article>`;
@@ -99,7 +113,7 @@ function familyNavigation(status, root, selected) {
   const label = p => members.filter(parent => parent.id !== root.id && belongs(p.id, parent.id))
     .sort((a, b) => a.id.length - b.id.length).map(parent => parent.name || parent.id).join(" / ");
   const link = (p, parent = false) => `<a class="plugin-family-link ${p.id === selected.id ? "selected" : ""}" href="#${pluginKey(p.id)}" title="${e(parent ? `${p.name || p.id} · 父插件设置` : `${label(p)} · ${statusName(p.status)}`)}" ${p.id === selected.id ? 'aria-current="page"' : ""}><span class="plugin-state-dot ${p.status === "active" ? "running" : p.status === "failed" ? "failed" : ""}" aria-label="${e(statusName(p.status))}"></span><span>${e(parent ? `${p.name || p.id} 设置` : label(p))}</span></a>`;
-  const children = members.filter(p => p.id !== root.id);
+  const children = orderedChildren(root, members.filter(p => p.id !== root.id));
   return `<nav class="plugin-family" aria-label="父子插件"><div class="plugin-parent-tab">${link(root, true)}</div>${children.length ? `<span class="plugin-family-label">子插件</span><div class="plugin-child-tabs">${children.map(p => link(p)).join("")}</div>` : ""}</nav>`;
 }
 function groupPage(app, owner, entry, root) {
