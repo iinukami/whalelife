@@ -95,6 +95,16 @@ function summarize(samples: Sample[], limited: boolean, target: Target) {
     recent[0].at - recent[2].at <= 60 * 60_000) {
     return result("test", "同一会话最近三轮在一小时内均使用长输入，首个请求的缓存命中率都低于 20%。如果实际输入费用让你在意，可以考虑付费对比。");
   }
+  // A chat can run every hour or two across more than one session, where the three-turn,
+  // one-hour window above never fires. Five or more recent long inputs whose first requests
+  // keep missing the cache just as much also warrant the optional paid comparison.
+  const measuredLong = measured.filter(s => s.input! >= longInput);
+  const longInputSum = measuredLong.reduce((sum, s) => sum + s.input!, 0);
+  const longHitSum = measuredLong.reduce((sum, s) => sum + s.hit!, 0);
+  if (!target.optimized && !limited && measuredLong.length >= 5 && longInputSum > 0 && longHitSum / longInputSum < 0.2) {
+    const percent = Math.round(1000 * longHitSum / longInputSum) / 10;
+    return result("test", `近期 ${measuredLong.length} 轮长输入的首个请求，按 token 加权的缓存命中率只有 ${percent}%。如果实际输入费用让你在意，可以考虑付费对比。`);
+  }
   const latest = samples[0];
   if (latest.input !== null && latest.input >= longInput && latest.hit !== null && latest.hit / latest.input >= 0.5)
     return result("healthy", target.optimized ? "最近一轮长输入已有至少一半命中缓存，命中比例本身无法说明费用变化。"
