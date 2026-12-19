@@ -1,0 +1,70 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
+<script setup vapor lang="ts">
+import { computed } from 'vue'
+import Icon from '@/components/ui/Icon.vue'
+import ThemeToggle from './ThemeToggle.vue'
+import { route } from '@/lib/router'
+
+const props = withDefaults(defineProps<{ status?: any; degraded?: string }>(), {
+  status: null,
+  degraded: "",
+})
+const emit = defineEmits<{ (event: "toggle-sidebar"): void; (event: "refresh"): void }>()
+
+const online = computed(() => props.status?.core === "running")
+const connectionText = computed(() => {
+  if (online.value) return "核心已连接"
+  return props.degraded ? "离线预览" : "连接中…"
+})
+</script>
+
+<template>
+  <header
+    class="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-border bg-card/85 px-4 backdrop-blur-md lg:h-16 lg:px-6"
+  >
+    <div class="flex min-w-0 items-center gap-3">
+      <button
+        type="button"
+        data-hit="compact"
+        class="relative grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors before:absolute before:left-1/2 before:top-1/2 before:size-11 before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:bg-accent hover:text-accent-foreground lg:hidden"
+        aria-label="切换导航栏"
+        @click="emit('toggle-sidebar')"
+      >
+        <Icon name="menu" class="size-[18px]" />
+      </button>
+      <nav class="flex min-w-0 items-center gap-2 text-xs text-muted-foreground" aria-label="面包屑">
+        <span class="hidden shrink-0 sm:inline">工作空间</span>
+        <span class="hidden shrink-0 text-border sm:inline">/</span>
+        <strong class="min-w-0 truncate font-medium text-foreground">{{ route.label }}</strong>
+      </nav>
+    </div>
+
+    <div class="flex shrink-0 items-center gap-2">
+      <span class="hidden items-center gap-1.5 text-[11px] text-muted-foreground md:flex">
+        <i :class="online ? 'bg-success' : 'bg-warning'" class="size-1.5 rounded-full" />
+        {{ connectionText }}
+      </span>
+      <button
+        type="button"
+        data-hit="compact"
+        class="relative grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors before:absolute before:left-1/2 before:top-1/2 before:size-11 before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:bg-accent hover:text-accent-foreground"
+        aria-label="刷新状态"
+        title="刷新状态"
+        @click="emit('refresh')"
+      >
+        <Icon name="refresh" />
+      </button>
+      <div class="lg:hidden">
+        <ThemeToggle />
+      </div>
+      <span
+        class="grid size-8 shrink-0 place-items-center rounded-full bg-primary-soft text-[12px] font-medium text-accent-foreground"
+        aria-hidden="true"
+      >鲸</span>
+    </div>
+  </header>
+</template>

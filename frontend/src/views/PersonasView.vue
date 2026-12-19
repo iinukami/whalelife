@@ -1,0 +1,1159 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
+<script setup vapor lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import PageHeader from '@/components/layout/PageHeader.vue'
+import Alert from '@/components/ui/Alert.vue'
+import Badge from '@/components/ui/Badge.vue'
+import Button from '@/components/ui/Button.vue'
+import Card from '@/components/ui/Card.vue'
+import CardContent from '@/components/ui/CardContent.vue'
+import CardDescription from '@/components/ui/CardDescription.vue'
+import CardFooter from '@/components/ui/CardFooter.vue'
+import CardHeader from '@/components/ui/CardHeader.vue'
+import CardTitle from '@/components/ui/CardTitle.vue'
+import Icon from '@/components/ui/Icon.vue'
+import Input from '@/components/ui/Input.vue'
+import Select from '@/components/ui/Select.vue'
+import Textarea from '@/components/ui/Textarea.vue'
+import { api, post } from '@/lib/api'
+import { navigate } from '@/lib/router'
+import {
+  availableTransferDirections,
+  checkPersonaExportable,
+  decodeTransferDownload,
+  encodeTransferFile,
+  markPersonaEditing,
+  onlyPersonaAdded,
+  personaTransferTab,
+  pluginsForDirection,
+  triggerDownload,
+  validateImportDraft,
+  type TransferPlugin,
+  type TransferRecord,
+} from '@/lib/persona-transfer'
+
+const emit = defineEmits<{ (event: 'refresh'): void }>()
+
+const config = ref<any>(null)
+const selectedId = ref('')
+const editName = ref('')
+const editModel = ref('')
+const prompt = ref('')
+const promptRevision = ref('')
+const configRevision = ref('')
+const originalName = ref('')
+const originalModel = ref('')
+const originalPrompt = ref('')
+// 当前表单属于哪个人格：只有它与选中的 id 一致且读取成功时才允许保存。
+const loadedPersonaId = ref('')
+
+const loading = ref(true)
+const loadingPrompt = ref(false)
+const saving = ref(false)
+const testingSession = ref(false)
+const error = ref('')
+const notice = ref('')
+
+const creating = ref(false)
+const newName = ref('')
+const newModel = ref('')
+const newPrompt = ref('')
+
+const personas = computed<any[]>(() => (Array.isArray(config.value?.personas) ? config.value.personas : []))
+const providers = computed<any[]>(() => (Array.isArray(config.value?.providers) ? config.value.providers : []))
+const models = computed<any[]>(() => (Array.isArray(config.value?.models) ? config.value.models : []))
+const activePersona = computed(() => config.value?.activePersona ?? '')
+const selected = computed(() => personas.value.find((persona) => persona.id === selectedId.value) ?? null)
+
+const providerMap = computed(() => {
+  const map = new Map<string, any>()
+  for (const p of providers.value) map.set(p.id, p)
+  return map
+})
+
+function isEligibleChatModel(model: any) {
+  if (!model || model.type !== 'chat' || model.enabled !== true) return false
+  if (model.configuration_error) return false
+  const provider = providerMap.value.get(model.provider)
+  if (!provider || provider.enabled !== true) return false
+  return (provider.protocol ?? 'openai-compatible') === 'openai-compatible'
+}
+
+const eligibleChatModels = computed(() => models.value.filter(isEligibleChatModel))
+
+function selectableChatModels(currentId: string) {
+  const list = eligibleChatModels.value
+  if (currentId && !list.some((m) => m.id === currentId)) {
+    const existing = models.value.find((m) => m.id === currentId)
+    if (existing) return [...list, existing]
+  }
+  return list
+}
+
+const dirty = computed(
+  () =>
+    editName.value.trim() !== originalName.value.trim() ||
+    editModel.value !== originalModel.value ||
+    prompt.value !== originalPrompt.value,
+)
+
+// 目标人格的正文还没读到（切换中/读取失败）时不允许保存，避免把当前表单写到别的人格。
+const promptReady = computed(
+  () => !!selected.value && loadedPersonaId.value === selectedId.value && !loadingPrompt.value,
+)
+
+// 按人格保留未保存草稿：切换编辑对象不丢输入，另一个窗口导出时仍能收到未保存提醒。
+interface PersonaDraftState {
+  name: string
+  model: string
+  prompt: string
+  originalName: string
+  originalModel: string
+  originalPrompt: string
+  promptRevision: string
+  configRevision: string
+  dirty: boolean
+}
+const personaDrafts = new Map<string, PersonaDraftState>()
+const draftIds = ref<Set<string>>(new Set())
+
+function hasDraft(id: string) {
+  return draftIds.value.has(id)
+}
+
+function refreshDraftIds() {
+  draftIds.value = new Set(personaDrafts.keys())
+}
+
+function formIsDirty() {
+  return (
+    editName.value.trim() !== originalName.value.trim() ||
+    editModel.value !== originalModel.value ||
+    prompt.value !== originalPrompt.value
+  )
+}
+
+// 把当前表单（属于 loadedPersonaId）同步进草稿表：有修改就记下并持有编辑锁，改回原样就释放。
+function syncLoadedDraft() {
+  const id = loadedPersonaId.value
+  if (!id) return
+  if (formIsDirty()) {
+    personaDrafts.set(id, {
+      name: editName.value,
+      model: editModel.value,
+      prompt: prompt.value,
+      originalName: originalName.value,
+      originalModel: originalModel.value,
+      originalPrompt: originalPrompt.value,
+      promptRevision: promptRevision.value,
+      configRevision: configRevision.value,
+      dirty: true,
+    })
+    markPersonaEditing(id, true)
+  } else if (personaDrafts.delete(id)) {
+    markPersonaEditing(id, false)
+  }
+  refreshDraftIds()
+}
+
+function restoreDraft(id: string): boolean {
+  const draft = personaDrafts.get(id)
+  if (!draft) return false
+  editName.value = draft.name
+  editModel.value = draft.model
+  prompt.value = draft.prompt
+  originalName.value = draft.originalName
+  originalModel.value = draft.originalModel
+  originalPrompt.value = draft.originalPrompt
+  promptRevision.value = draft.promptRevision
+  configRevision.value = draft.configRevision
+  loadedPersonaId.value = id
+  loadingPrompt.value = false
+  return true
+}
+
+function discardDraft(id: string) {
+  if (personaDrafts.delete(id)) {
+    markPersonaEditing(id, false)
+    refreshDraftIds()
+  }
+}
+
+function clearPromptForm() {
+  editName.value = ''
+  editModel.value = ''
+  prompt.value = ''
+  originalName.value = ''
+  originalModel.value = ''
+  originalPrompt.value = ''
+  promptRevision.value = ''
+  loadedPersonaId.value = ''
+}
+
+async function loadConfig() {
+  loading.value = true
+  error.value = ''
+  try {
+    const data = await api<any>('/api/model-config')
+    config.value = data
+    configRevision.value = String(data?.revision ?? '')
+    const list = Array.isArray(data?.personas) ? data.personas : []
+    if (!selectedId.value || !list.some((item: any) => item.id === selectedId.value)) {
+      selectedId.value = data?.activePersona || list[0]?.id || ''
+    }
+  } catch (caught: any) {
+    error.value = String(caught?.message ?? '无法读取人格列表')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadPrompt(id: string) {
+  if (!id) {
+    clearPromptForm()
+    return
+  }
+  const target = id
+  // 该人格有未保存草稿：直接恢复草稿，不重新请求覆盖用户输入。
+  if (restoreDraft(target)) {
+    error.value = ''
+    return
+  }
+  // 切换人格立即清空旧表单；读取完成前保存不可用。
+  clearPromptForm()
+  loadingPrompt.value = true
+  error.value = ''
+  try {
+    const meta = personas.value.find((item) => item.id === target)
+    const data = await api<any>('/api/persona?id=' + encodeURIComponent(target))
+    if (selectedId.value !== target) return
+    if (typeof data?.id === 'string' && data.id !== target) return
+    const nextName = String(meta?.name ?? data?.name ?? target)
+    const nextModel = typeof meta?.model === 'string' ? meta.model : ''
+    const nextPrompt = String(data?.prompt ?? '')
+    editName.value = nextName
+    editModel.value = nextModel
+    prompt.value = nextPrompt
+    originalName.value = nextName
+    originalModel.value = nextModel
+    originalPrompt.value = nextPrompt
+    promptRevision.value = String(data?.revision ?? '')
+    configRevision.value = String(config.value?.revision ?? '')
+    loadedPersonaId.value = target
+  } catch (caught: any) {
+    if (selectedId.value !== target) return
+    // 读取失败时保持空表单，不能拿上一个人格的正文去保存。
+    clearPromptForm()
+    error.value = String(caught?.message ?? '无法读取人格正文')
+  } finally {
+    if (selectedId.value === target) loadingPrompt.value = false
+  }
+}
+
+watch(selectedId, (id, previousId) => {
+  // 先把上一个人格的未保存修改收进草稿表（同时保持编辑锁），再切换。
+  if (previousId && previousId !== id) syncLoadedDraft()
+  notice.value = ''
+  loadPrompt(id)
+})
+
+watch([editName, editModel, prompt, loadedPersonaId], () => {
+  syncLoadedDraft()
+})
+
+async function reloadSelected() {
+  discardDraft(selectedId.value)
+  await loadConfig()
+  await loadPrompt(selectedId.value)
+}
+
+async function saveSelected(activate: boolean) {
+  if (!selected.value || !config.value || saving.value || !promptReady.value) return
+  const targetId = selectedId.value
+  const trimmedName = editName.value.trim()
+  if (!trimmedName) {
+    error.value = '请填写人格名称。'
+    return
+  }
+  saving.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const result = await post<any>('/api/persona/config', {
+      id: targetId,
+      name: trimmedName,
+      model: editModel.value || null,
+      prompt: prompt.value,
+      revision: promptRevision.value,
+      configRevision: configRevision.value || config.value.revision,
+      activate,
+    })
+    discardDraft(targetId)
+    if (selectedId.value !== targetId) return
+    if (result?.config) {
+      config.value = result.config
+      configRevision.value = String(result.config.revision ?? '')
+    }
+    const savedPersona = result?.persona
+    if (savedPersona) {
+      editName.value = String(savedPersona.name ?? trimmedName)
+      editModel.value = typeof savedPersona.model === 'string' ? savedPersona.model : ''
+      prompt.value = String(savedPersona.prompt ?? prompt.value)
+      originalName.value = editName.value
+      originalModel.value = editModel.value
+      originalPrompt.value = prompt.value
+      promptRevision.value = String(savedPersona.revision ?? promptRevision.value)
+    } else {
+      await reloadSelected()
+    }
+    notice.value = activate
+      ? '已保存并启用「' + editName.value + '」，继续使用当前会话。'
+      : '人格配置已保存。'
+    emit('refresh')
+  } catch (caught: any) {
+    error.value = caught?.status === 409 ? '人格或配置已变化，请重新读取后再保存。' : String(caught?.message ?? '保存失败')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function startTestSession() {
+  if (dirty.value) {
+    error.value = '请先保存修改，再开启新会话测试。'
+    return
+  }
+  if (testingSession.value) return
+  testingSession.value = true
+  error.value = ''
+  try {
+    await post('/api/session/current', { create: true })
+    emit('refresh')
+    navigate('chat')
+  } catch (caught: any) {
+    error.value = String(caught?.message ?? '开启新会话失败')
+  } finally {
+    testingSession.value = false
+  }
+}
+
+async function createPersona() {
+  if (!config.value || !newName.value.trim() || saving.value) return
+  saving.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const result = await post<any>('/api/persona/config', {
+      name: newName.value.trim(),
+      model: newModel.value || null,
+      prompt: newPrompt.value,
+      configRevision: config.value.revision,
+      activate: false,
+    })
+    creating.value = false
+    newName.value = ''
+    newModel.value = ''
+    newPrompt.value = ''
+    if (result?.config) {
+      config.value = result.config
+      configRevision.value = String(result.config.revision ?? '')
+    } else {
+      await loadConfig()
+    }
+    if (result?.persona?.id) selectedId.value = result.persona.id
+    notice.value = '新人格已创建。'
+    emit('refresh')
+  } catch (caught: any) {
+    error.value = caught?.status === 409 ? '配置已变化，请刷新后重试。' : String(caught?.message ?? '创建失败')
+  } finally {
+    saving.value = false
+  }
+}
+
+// ---- 人格导入 / 导出：由主干 /api/persona/transfer 按次授权，每次确认都重新请求用户点击「仅允许本次」 ----
+const transferOpen = ref(false)
+const transferLoading = ref(false)
+const transferBusy = ref(false)
+const transferConfirming = ref(false)
+const transferStep = ref<'choose' | 'edit' | 'review'>('choose')
+const transferDirection = ref<'import' | 'export'>('import')
+const transferPlugins = ref<TransferPlugin[]>([])
+const transferRecords = ref<TransferRecord[]>([])
+const transferPluginId = ref('')
+const transferPersonaId = ref('')
+const transferExportName = ref(true)
+const transferExportPrompt = ref(false)
+const transferFileName = ref('')
+const transferImportName = ref('')
+const transferImportPrompt = ref('')
+const transferReviewName = ref('')
+const transferReviewPrompt = ref('')
+const transferReviewExporting = ref(false)
+const transferExportSelection = ref<{ id: string; fields: string[] } | null>(null)
+const transferError = ref('')
+
+let transferTicket = ''
+let transferDeadline = 0
+let transferTimer: ReturnType<typeof setTimeout> | undefined
+let transferFile: File | null = null
+let transferGeneration = 0
+let transferAbort: AbortController | null = null
+let transferBaseConfigRevision = ''
+
+const transferDirections = computed(() => availableTransferDirections(transferPlugins.value))
+const transferPluginsForView = computed(() => pluginsForDirection(transferPlugins.value, transferDirection.value))
+const transferSelectedPlugin = computed(
+  () => transferPluginsForView.value.find((plugin) => plugin.id === transferPluginId.value) ?? null,
+)
+const transferHeading = computed(() => {
+  if (transferStep.value === 'edit') return '预览并编辑'
+  if (transferStep.value === 'review') return transferReviewExporting.value ? '确认导出' : '确认创建新人格'
+  return '人格导入与导出'
+})
+const transferNextLabel = computed(() => {
+  if (transferStep.value === 'edit') return '核对内容'
+  if (transferStep.value === 'review') return transferReviewExporting.value ? '仅允许本次' : '确认创建'
+  return transferDirection.value === 'export' ? '预览导出' : '解析文件'
+})
+const transferReviewShowsName = computed(
+  () => !transferReviewExporting.value || (transferExportSelection.value?.fields.includes('name') ?? true),
+)
+const transferReviewNameMode = computed(() => (transferReviewShowsName.value ? '人格名称' : '来源人格（名称不导出）'))
+const transferReviewShowPrompt = computed(() =>
+  transferReviewExporting.value ? (transferExportSelection.value?.fields.includes('prompt') ?? false) : true,
+)
+const transferReviewNote = computed(() =>
+  transferReviewExporting.value
+    ? '插件仅获得本次选中的资料，可能保存副本。交付后无法收回。'
+    : '只创建一个新人格，使用默认权限。不会覆盖或切换人格，也不会导入模型、记忆和聊天记录。',
+)
+
+function clearTransferTimer() {
+  if (transferTimer !== undefined) clearTimeout(transferTimer)
+  transferTimer = undefined
+}
+
+function cancelTransferTicket() {
+  const id = transferTicket
+  transferTicket = ''
+  clearTransferTimer()
+  if (id) {
+    void post('/api/persona/transfer', { tab: personaTransferTab, action: 'cancel', ticket: id }).catch(() => {})
+  }
+}
+
+function abortTransferRequest() {
+  if (transferAbort) {
+    transferAbort.abort()
+    transferAbort = null
+  }
+}
+
+async function transferRequest(action: string, params: Record<string, unknown> = {}, generation = transferGeneration): Promise<any> {
+  const controller = new AbortController()
+  transferAbort = controller
+  try {
+    return await post<any>(
+      '/api/persona/transfer',
+      { tab: personaTransferTab, action, ...params },
+      { signal: controller.signal },
+    )
+  } finally {
+    if (transferAbort === controller) transferAbort = null
+    void generation
+  }
+}
+
+function syncTransferSelection() {
+  const list = transferPluginsForView.value
+  if (!list.some((plugin) => plugin.id === transferPluginId.value)) transferPluginId.value = list[0]?.id ?? ''
+  if (!personas.value.some((persona) => persona.id === transferPersonaId.value)) {
+    transferPersonaId.value = selectedId.value || personas.value[0]?.id || ''
+  }
+}
+
+function dismissTransfer() {
+  if (transferConfirming.value) return
+  transferGeneration += 1
+  abortTransferRequest()
+  cancelTransferTicket()
+  transferOpen.value = false
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferFile = null
+  transferFileName.value = ''
+  transferExportSelection.value = null
+  window.removeEventListener('hashchange', dismissTransfer)
+  window.removeEventListener('pagehide', dismissTransfer)
+  window.removeEventListener('keydown', onTransferKeydown)
+}
+
+function onTransferKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && transferOpen.value) {
+    event.preventDefault()
+    dismissTransfer()
+  }
+}
+
+function failTransfer(message: string) {
+  cancelTransferTicket()
+  transferError.value = message
+  transferStep.value = 'choose'
+  transferExportSelection.value = null
+}
+
+function acceptTransfer(response: any, generation = transferGeneration): boolean {
+  if (generation !== transferGeneration || !transferOpen.value) {
+    if (response?.ticket) {
+      void post('/api/persona/transfer', { tab: personaTransferTab, action: 'cancel', ticket: response.ticket }).catch(() => {})
+    }
+    return false
+  }
+  transferTicket = String(response?.ticket ?? '')
+  clearTransferTimer()
+  const remaining = transferDeadline - Date.now()
+  if (remaining <= 0) {
+    failTransfer('本次操作已过期，请重新选择。')
+    return false
+  }
+  transferTimer = setTimeout(() => {
+    if (transferOpen.value) failTransfer('本次操作已过期，请重新选择。')
+  }, remaining)
+  return true
+}
+
+async function openPersonaTransfer() {
+  if (transferOpen.value) return
+  if (!personaTransferTab) {
+    error.value = '请刷新主干控制台后再试。'
+    return
+  }
+  error.value = ''
+  const generation = ++transferGeneration
+  transferBaseConfigRevision = String(config.value?.revision ?? '')
+  transferOpen.value = true
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferBusy.value = false
+  transferConfirming.value = false
+  transferExportSelection.value = null
+  transferPlugins.value = []
+  transferRecords.value = []
+  transferExportName.value = true
+  transferExportPrompt.value = false
+  transferPersonaId.value = selectedId.value || ''
+  transferLoading.value = true
+  cancelTransferTicket()
+  abortTransferRequest()
+  window.addEventListener('hashchange', dismissTransfer)
+  window.addEventListener('pagehide', dismissTransfer)
+  window.addEventListener('keydown', onTransferKeydown)
+  try {
+    const data = await transferRequest('list', {}, generation)
+    if (generation !== transferGeneration || !transferOpen.value) return
+    transferPlugins.value = Array.isArray(data?.plugins) ? data.plugins : []
+    transferRecords.value = Array.isArray(data?.records) ? data.records : []
+    const dirs = transferDirections.value
+    transferDirection.value = dirs[0] ?? 'import'
+    syncTransferSelection()
+  } catch (caught: any) {
+    if (generation === transferGeneration && transferOpen.value) {
+      transferError.value = String(caught?.message ?? '无法读取可用插件')
+    }
+  } finally {
+    if (generation === transferGeneration) transferLoading.value = false
+  }
+}
+
+function setTransferDirection(direction: 'import' | 'export') {
+  if (transferBusy.value || transferConfirming.value || direction === transferDirection.value) return
+  transferDirection.value = direction
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferPluginId.value = ''
+  transferFile = null
+  transferFileName.value = ''
+  transferExportName.value = true
+  transferExportPrompt.value = false
+  syncTransferSelection()
+}
+
+function backToTransferChoose() {
+  if (transferBusy.value || transferConfirming.value) return
+  cancelTransferTicket()
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferExportSelection.value = null
+  transferFile = null
+  transferFileName.value = ''
+  transferExportName.value = true
+  transferExportPrompt.value = false
+  syncTransferSelection()
+}
+
+function onTransferFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  transferFile = input.files?.[0] ?? null
+  transferFileName.value = transferFile?.name ?? ''
+  transferError.value = ''
+}
+
+function transferTime(at: string) {
+  const date = new Date(at)
+  return Number.isNaN(date.getTime()) ? at : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+function transferRecordPersona(record: TransferRecord) {
+  if (record.action !== 'export') return ''
+  const found = personas.value.find((item) => item.id === record.persona)
+  return ' · ' + (found?.name || record.persona || '')
+}
+
+async function checkExportReady(id: string) {
+  const draft = personaDrafts.get(id)
+  const currentDirty = loadedPersonaId.value === id && formIsDirty()
+  const localDirty = !!draft?.dirty || currentDirty
+  const draftConfigRevision = draft?.configRevision ?? (loadedPersonaId.value === id ? configRevision.value : '')
+  await checkPersonaExportable(id, {
+    dirty: localDirty,
+    draftConfigRevision: draftConfigRevision || undefined,
+    currentConfigRevision: String(config.value?.revision ?? ''),
+  })
+}
+
+async function runTransfer(task: (generation: number) => Promise<void>) {
+  if (transferBusy.value || transferConfirming.value) return
+  const generation = transferGeneration
+  transferBusy.value = true
+  transferError.value = ''
+  try {
+    await task(generation)
+  } catch (caught: any) {
+    if (generation !== transferGeneration || !transferOpen.value) return
+    const message = String(caught?.message ?? '操作失败')
+    if (transferTicket || transferConfirming.value) failTransfer(message)
+    else transferError.value = message
+  } finally {
+    if (generation === transferGeneration) {
+      transferBusy.value = false
+      transferConfirming.value = false
+    }
+  }
+}
+
+function chosenTransferPlugin(): TransferPlugin {
+  const plugin = transferPluginsForView.value.find((item) => item.id === transferPluginId.value)
+  if (!plugin) throw new Error('请重新选择插件。')
+  return plugin
+}
+
+function nextTransfer() {
+  return runTransfer(async (generation) => {
+    if (transferStep.value === 'choose') {
+      const plugin = chosenTransferPlugin()
+      const configRevisionNow = String(config.value?.revision ?? '')
+      transferDeadline = Date.now() + 120000
+      if (transferDirection.value === 'export') {
+        const id = transferPersonaId.value
+        if (!id) throw new Error('请先保存一个人格。')
+        const fields = ['name', 'prompt'].filter((field) =>
+          field === 'name' ? transferExportName.value : transferExportPrompt.value,
+        )
+        if (!fields.length) throw new Error('请至少选择一项导出内容。')
+        await checkExportReady(id)
+        if (generation !== transferGeneration || !transferOpen.value) return
+        const revision = loadedPersonaId.value === id ? promptRevision.value : ''
+        const response = await transferRequest('previewExport', {
+          plugin: plugin.id,
+          instance: plugin.instance,
+          configRevision: configRevisionNow,
+          id,
+          fields,
+          ...(revision ? { revision } : {}),
+        }, generation)
+        if (!acceptTransfer(response, generation)) return
+        transferExportSelection.value = { id, fields }
+        transferReviewExporting.value = true
+        transferReviewName.value = String(response?.name ?? '')
+        transferReviewPrompt.value = fields.includes('prompt') ? String(response?.prompt ?? '') : ''
+        transferStep.value = 'review'
+        return
+      }
+      if (!transferFile) throw new Error('请选择人格文件。')
+      const encoded = await encodeTransferFile(transferFile)
+      if (generation !== transferGeneration || !transferOpen.value) return
+      const response = await transferRequest('parse', {
+        plugin: plugin.id,
+        instance: plugin.instance,
+        configRevision: configRevisionNow,
+        filename: encoded.filename,
+        data: encoded.data,
+      }, generation)
+      if (!acceptTransfer(response, generation)) return
+      transferExportSelection.value = null
+      transferReviewExporting.value = false
+      transferImportName.value = String(response?.name ?? '')
+      transferImportPrompt.value = String(response?.prompt ?? '')
+      transferStep.value = 'edit'
+      return
+    }
+    if (transferStep.value === 'edit') {
+      const plugin = chosenTransferPlugin()
+      const name = transferImportName.value.trim()
+      const text = transferImportPrompt.value
+      const invalid = validateImportDraft(name, text, personas.value.map((item) => String(item.name ?? '')))
+      if (invalid) {
+        // 本地校验失败：留在编辑页，保留用户输入与票据，直接修改后重试。
+        transferError.value = invalid
+        return
+      }
+      const response = await transferRequest('previewImport', {
+        ticket: transferTicket,
+        plugin: plugin.id,
+        instance: plugin.instance,
+        name,
+        prompt: text,
+      }, generation)
+      if (!acceptTransfer(response, generation)) return
+      transferReviewName.value = String(response?.name ?? name)
+      transferReviewPrompt.value = text
+      transferStep.value = 'review'
+      return
+    }
+    const plugin = chosenTransferPlugin()
+    if (Date.now() >= transferDeadline) throw new Error('本次操作已过期，请重新选择。')
+    const selection = transferExportSelection.value
+    if (selection) await checkExportReady(selection.id)
+    if (generation !== transferGeneration || !transferTicket || !transferOpen.value) return
+    clearTransferTimer()
+    transferConfirming.value = true
+    const direction = transferReviewExporting.value ? 'export' : 'import'
+    const result = await transferRequest('confirm', {
+      ticket: transferTicket,
+      plugin: plugin.id,
+      instance: plugin.instance,
+      direction,
+    }, generation)
+    transferTicket = ''
+    transferConfirming.value = false
+    dismissTransfer()
+    if (direction === 'export') {
+      try {
+        const { filename, bytes } = decodeTransferDownload(result)
+        triggerDownload(filename, bytes)
+      } catch {
+        error.value = '已交付资料，但未能下载文件。请检查浏览器设置。'
+      }
+      return
+    }
+    try {
+      const latest = await api<any>('/api/model-config')
+      const latestRevision = String(latest?.revision ?? '')
+      const before = config.value
+      config.value = latest
+      // 仅当导入前后没有其他窗口的修改（只新增了一个人格）时，才把旧草稿的配置版本推进；
+      // 否则保留旧版本，让后续保存触发 409 并提示冲突，绝不覆盖别人刚保存的改名。
+      if (result?.configRevision && latestRevision === result.configRevision && onlyPersonaAdded(before, latest)) {
+        if (configRevision.value === transferBaseConfigRevision) configRevision.value = latestRevision
+        for (const draft of personaDrafts.values()) {
+          if (draft.configRevision === transferBaseConfigRevision) draft.configRevision = latestRevision
+        }
+        notice.value = '已创建新人格，当前聊天人格保持不变。'
+      } else {
+        notice.value = '已创建新人格；期间配置有其他修改，未保存的草稿仍保留，保存时会提示冲突。'
+      }
+      emit('refresh')
+    } catch {
+      error.value = '已创建新人格。列表刷新失败，请重新读取，不要重复导入。'
+    }
+  })
+}
+
+onUnmounted(() => {
+  syncLoadedDraft()
+  for (const id of [...personaDrafts.keys()]) markPersonaEditing(id, false)
+  transferGeneration += 1
+  abortTransferRequest()
+  cancelTransferTicket()
+  window.removeEventListener('hashchange', dismissTransfer)
+  window.removeEventListener('pagehide', dismissTransfer)
+  window.removeEventListener('keydown', onTransferKeydown)
+})
+
+onMounted(async () => {
+  await loadConfig()
+  await loadPrompt(selectedId.value)
+})
+</script>
+
+<template>
+  <PageHeader
+    eyebrow="工作空间"
+    title="人格配置"
+    description="编辑人格名称、专属对话模型与系统提示词；保存后会立即用于下一次对话。"
+  >
+    <template #actions>
+      <Badge variant="secondary" class="tabular-nums">{{ personas.length }} 个人格</Badge>
+      <Button variant="outline" size="sm" @click="openPersonaTransfer">
+        <Icon name="sliders" />导入 / 导出
+      </Button>
+      <Button variant="outline" size="sm" @click="creating = !creating">
+        <Icon :name="creating ? 'chevron-down' : 'plus'" />{{ creating ? '取消新建' : '新建人格' }}
+      </Button>
+    </template>
+  </PageHeader>
+
+  <Alert v-if="error" tone="danger" role="alert" class="mb-4">{{ error }}</Alert>
+  <Alert v-if="notice" tone="success" role="status" class="mb-4">{{ notice }}</Alert>
+
+  <Card v-if="creating" class="mb-6">
+    <CardHeader>
+      <CardTitle>新建人格</CardTitle>
+      <CardDescription>填写名称、可选专属对话模型与人格提示词正文。</CardDescription>
+    </CardHeader>
+    <CardContent class="grid gap-4">
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div class="grid gap-1.5">
+          <label for="new-persona-name" class="text-[13px] font-medium">名称</label>
+          <Input id="new-persona-name" v-model="newName" maxlength="100" placeholder="例如：写作助手" />
+        </div>
+        <div class="grid gap-1.5">
+          <label for="new-persona-model" class="text-[13px] font-medium">专属对话模型（可选）</label>
+          <Select id="new-persona-model" v-model="newModel">
+            <option value="">跟随默认对话模型</option>
+            <option v-for="model in eligibleChatModels" :key="model.id" :value="model.id">{{ model.name || model.id }}</option>
+          </Select>
+        </div>
+      </div>
+      <div class="grid gap-1.5">
+        <label for="new-persona-prompt" class="text-[13px] font-medium">人格正文</label>
+        <Textarea id="new-persona-prompt" v-model="newPrompt" :rows="5" placeholder="描述语气、边界、偏好与回答方式…" />
+      </div>
+    </CardContent>
+    <CardFooter class="justify-end">
+      <Button variant="ghost" size="sm" @click="creating = false">取消</Button>
+      <Button size="sm" :disabled="saving || !newName.trim()" @click="createPersona">
+        <Icon name="check" />{{ saving ? '创建中…' : '创建' }}
+      </Button>
+    </CardFooter>
+  </Card>
+
+  <div class="@container">
+    <section class="grid grid-cols-1 gap-6 @3xl:grid-cols-[260px_minmax(0,1fr)]" aria-label="人格列表与编辑">
+      <Card class="self-start">
+        <CardHeader>
+          <CardTitle>全部人格</CardTitle>
+          <CardDescription>点击切换编辑对象。</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <p v-if="loading" class="text-xs text-muted-foreground">正在读取…</p>
+          <p v-else-if="!personas.length" class="text-xs text-muted-foreground">尚未配置人格。</p>
+          <ul v-else class="grid gap-1">
+            <li v-for="persona in personas" :key="persona.id">
+              <button
+                type="button"
+                :class="[
+                  'flex w-full min-w-0 items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition-colors',
+                  persona.id === selectedId
+                    ? 'bg-primary-soft font-semibold text-accent-foreground'
+                    : 'text-foreground hover:bg-accent',
+                ]"
+                @click="selectedId = persona.id"
+              >
+                <span class="min-w-0 truncate">{{ persona.name || persona.id }}</span>
+                <span class="flex shrink-0 items-center gap-1">
+                  <Badge v-if="hasDraft(persona.id)" variant="warning">有草稿</Badge>
+                  <Badge v-if="persona.id === activePersona" variant="success">当前</Badge>
+                </span>
+              </button>
+            </li>
+          </ul>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <CardTitle>{{ selected ? (selected.name || selected.id) : '选择人格' }}</CardTitle>
+            <div class="flex items-center gap-2">
+              <Badge v-if="selected && selected.id === activePersona" variant="success">当前聊天人格</Badge>
+              <Button v-if="selected" variant="ghost" size="sm" :disabled="saving || loadingPrompt" @click="reloadSelected">
+                <Icon name="refresh" />重新读取
+              </Button>
+            </div>
+          </div>
+          <CardDescription v-if="selected" class="font-mono text-xs break-all">{{ selected.id }}</CardDescription>
+        </CardHeader>
+        <CardContent class="grid gap-4">
+          <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
+          <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>
+          <template v-else-if="selected">
+            <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div class="grid gap-1.5">
+                <label for="edit-persona-name" class="text-[13px] font-medium">人格名称</label>
+                <Input id="edit-persona-name" v-model="editName" maxlength="100" :disabled="saving" placeholder="例如：写作助手" />
+              </div>
+              <div class="grid gap-1.5">
+                <label for="edit-persona-model" class="text-[13px] font-medium">专属对话模型</label>
+                <Select id="edit-persona-model" v-model="editModel" :disabled="saving">
+                  <option value="">跟随默认对话模型</option>
+                  <option v-for="model in selectableChatModels(editModel)" :key="model.id" :value="model.id">
+                    {{ model.name || model.id }}{{ isEligibleChatModel(model) ? '' : '（当前不可用）' }}
+                  </option>
+                </Select>
+              </div>
+            </div>
+            <div class="grid gap-1.5">
+              <label for="edit-persona-prompt" class="text-[13px] font-medium">人格内容（系统提示词）</label>
+              <Textarea
+                id="edit-persona-prompt"
+                v-model="prompt"
+                :rows="14"
+                :disabled="saving"
+                placeholder="填写人格系统提示词…"
+                class="font-mono text-xs leading-relaxed"
+              />
+            </div>
+          </template>
+          <p v-else class="text-xs text-muted-foreground">从左侧选择一个人格开始编辑。</p>
+        </CardContent>
+        <CardFooter v-if="selected" class="flex-wrap justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[11px] text-muted-foreground">
+              {{ dirty ? '有未保存的修改' : selected.id === activePersona ? '已保存 · 当前聊天正在使用' : '已保存 · 尚未指定为聊天人格' }}
+            </span>
+            <Button
+              v-if="selected.id === activePersona"
+              variant="outline"
+              size="sm"
+              :disabled="saving || testingSession || dirty"
+              @click="startTestSession"
+            >
+              <Icon name="chat" />{{ testingSession ? '开启中…' : '新会话测试' }}
+            </Button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" :disabled="saving || !dirty || !promptReady" @click="saveSelected(false)">
+              <Icon name="check" />{{ saving ? '保存中…' : '保存' }}
+            </Button>
+            <Button
+              size="sm"
+              :disabled="saving || !promptReady || (!dirty && selected.id === activePersona)"
+              @click="saveSelected(true)"
+            >
+              <Icon name="spark" />{{ selected.id === activePersona ? '保存并保持启用' : '保存并启用' }}
+            </Button>
+          </div>
+        </CardFooter>
+      </Card>
+    </section>
+  </div>
+
+  <!-- 人格导入 / 导出对话框：每次确认都由主干按次授权，不复用上次授权 -->
+  <div
+    v-if="transferOpen"
+    class="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-foreground/30 p-4 backdrop-blur-[2px]"
+    role="presentation"
+    @click.self="dismissTransfer"
+  >
+    <div
+      class="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-lg"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="transfer-title"
+    >
+      <div class="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+        <h2 id="transfer-title" class="text-base font-semibold">{{ transferHeading }}</h2>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label="关闭对话框"
+          :disabled="transferConfirming"
+          @click="dismissTransfer"
+        >
+          <Icon name="plus" class="rotate-45" />
+        </Button>
+      </div>
+      <div class="flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed">
+        <Alert v-if="transferError" tone="danger" role="alert" class="mb-3">{{ transferError }}</Alert>
+        <p v-if="transferLoading" class="text-xs text-muted-foreground">正在读取可用插件…</p>
+        <template v-else-if="transferStep === 'choose'">
+          <template v-if="transferDirections.length === 0">
+            <p class="text-xs text-muted-foreground">暂无可用插件。请先安装并启用支持人格导入或导出的插件。</p>
+          </template>
+          <div v-else class="flex flex-col gap-3">
+            <div v-if="transferDirections.length > 1" class="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                :variant="transferDirection === 'import' ? 'default' : 'outline'"
+                :aria-pressed="transferDirection === 'import'"
+                :disabled="transferBusy || transferConfirming"
+                @click="setTransferDirection('import')"
+              >导入</Button>
+              <Button
+                type="button"
+                size="sm"
+                :variant="transferDirection === 'export' ? 'default' : 'outline'"
+                :aria-pressed="transferDirection === 'export'"
+                :disabled="transferBusy || transferConfirming"
+                @click="setTransferDirection('export')"
+              >导出</Button>
+            </div>
+            <div class="grid gap-1.5">
+              <label for="transfer-plugin" class="text-[13px] font-medium">
+                {{ transferDirection === 'export' ? '接收插件' : '解析插件' }}
+              </label>
+              <Select id="transfer-plugin" v-model="transferPluginId" :disabled="transferBusy || transferConfirming">
+                <option v-for="plugin in transferPluginsForView" :key="plugin.id" :value="plugin.id">
+                  {{ plugin.name || plugin.id }} · {{ plugin.id }}
+                </option>
+              </Select>
+              <p class="text-[11px] leading-normal text-muted-foreground">{{ transferSelectedPlugin?.id }}</p>
+            </div>
+            <template v-if="transferDirection === 'export'">
+              <div class="grid gap-1.5">
+                <label for="transfer-persona" class="text-[13px] font-medium">已保存的人格</label>
+                <Select id="transfer-persona" v-model="transferPersonaId" :disabled="transferBusy || transferConfirming">
+                  <option v-for="persona in personas" :key="persona.id" :value="persona.id">
+                    {{ persona.name || persona.id }} · {{ persona.id }}
+                  </option>
+                </Select>
+              </div>
+              <fieldset class="flex flex-col gap-1.5">
+                <legend class="text-[13px] font-medium">本次导出的内容</legend>
+                <label class="flex items-center gap-2 text-xs">
+                  <input
+                    v-model="transferExportName"
+                    type="checkbox"
+                    class="size-4 accent-[var(--color-primary)]"
+                    :disabled="transferBusy || transferConfirming"
+                  />
+                  人格名称
+                </label>
+                <label class="flex items-center gap-2 text-xs">
+                  <input
+                    v-model="transferExportPrompt"
+                    type="checkbox"
+                    class="size-4 accent-[var(--color-primary)]"
+                    :disabled="transferBusy || transferConfirming"
+                  />
+                  完整人格提示词
+                </label>
+                <p class="text-[11px] leading-normal text-muted-foreground">
+                  默认只导出人格名称；勾选完整人格提示词后，接收插件会收到该人格的完整原文。
+                </p>
+              </fieldset>
+            </template>
+            <template v-else>
+              <div class="grid gap-1.5">
+                <label for="transfer-file" class="text-[13px] font-medium">人格文件</label>
+                <input
+                  id="transfer-file"
+                  type="file"
+                  class="block w-full text-xs text-muted-foreground file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-input file:bg-card file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground"
+                  :disabled="transferBusy || transferConfirming"
+                  @change="onTransferFileChange"
+                />
+                <p class="text-[11px] leading-normal text-muted-foreground">
+                  文件不超过 4 MiB。点击「解析文件」后，所选插件会收到整个文件。请仅使用你信任的插件。
+                </p>
+                <p v-if="transferFileName" class="text-[11px] leading-normal text-muted-foreground">已选择：{{ transferFileName }}</p>
+              </div>
+            </template>
+          </div>
+          <details class="mt-4 text-xs text-muted-foreground">
+            <summary class="cursor-pointer select-none font-medium text-foreground">最近的授权记录</summary>
+            <ul v-if="transferRecords.length" class="mt-2 flex flex-col gap-1.5">
+              <li v-for="(record, index) in transferRecords" :key="record.at + '-' + index">
+                <span class="font-medium text-foreground">
+                  {{ record.action === 'import' ? '导入' : '导出' }}{{ transferRecordPersona(record) }} · {{ record.result }}
+                </span>
+                <span class="block text-[11px] text-muted-foreground">{{ record.plugin }} · {{ transferTime(record.at) }}</span>
+              </li>
+            </ul>
+            <p v-else class="mt-2 text-[11px]">暂无记录</p>
+          </details>
+        </template>
+        <template v-else-if="transferStep === 'edit'">
+          <div class="flex flex-col gap-3">
+            <p class="text-xs text-muted-foreground">
+              来源插件
+              <strong class="text-foreground">{{ transferSelectedPlugin?.name }} · {{ transferSelectedPlugin?.id }}</strong>
+            </p>
+            <div class="grid gap-1.5">
+              <label for="transfer-import-name" class="text-[13px] font-medium">人格名称</label>
+              <Input
+                id="transfer-import-name"
+                v-model="transferImportName"
+                maxlength="100"
+                :disabled="transferBusy || transferConfirming"
+              />
+            </div>
+            <div class="grid gap-1.5">
+              <label for="transfer-import-prompt" class="text-[13px] font-medium">完整人格提示词</label>
+              <Textarea
+                id="transfer-import-prompt"
+                v-model="transferImportPrompt"
+                :rows="8"
+                class="font-mono text-xs leading-relaxed"
+                :disabled="transferBusy || transferConfirming"
+              />
+            </div>
+            <p class="text-[11px] leading-normal text-muted-foreground">
+              请检查文件里的指令。修改不会发回插件，请在开始解析后的两分钟内完成确认。
+            </p>
+          </div>
+        </template>
+        <template v-else>
+          <div class="flex flex-col gap-3">
+            <p class="text-xs text-muted-foreground">
+              {{ transferReviewExporting ? '接收插件' : '来源插件' }}
+              <strong class="text-foreground">{{ transferSelectedPlugin?.name }} · {{ transferSelectedPlugin?.id }}</strong>
+            </p>
+            <div class="flex flex-col gap-1 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs">
+              <span class="text-muted-foreground">{{ transferReviewNameMode }}</span>
+              <strong class="break-all">{{ transferReviewName }}</strong>
+            </div>
+            <div
+              v-if="transferReviewShowPrompt"
+              class="flex flex-col gap-1 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs"
+            >
+              <span class="text-muted-foreground">完整人格提示词</span>
+              <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">{{ transferReviewPrompt }}</pre>
+            </div>
+            <p class="text-[11px] leading-normal text-muted-foreground">{{ transferReviewNote }}</p>
+          </div>
+        </template>
+      </div>
+      <div class="flex flex-wrap items-center justify-end gap-2 border-t border-border px-5 py-3">
+        <Button
+          v-if="transferStep !== 'choose'"
+          type="button"
+          variant="ghost"
+          size="sm"
+          :disabled="transferBusy || transferConfirming"
+          @click="backToTransferChoose"
+        >重新选择</Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          :disabled="transferConfirming"
+          @click="dismissTransfer"
+        >取消</Button>
+        <Button
+          v-if="!transferLoading && transferDirections.length > 0"
+          type="button"
+          size="sm"
+          :disabled="transferBusy || transferConfirming"
+          @click="nextTransfer"
+        >{{ transferNextLabel }}</Button>
+      </div>
+    </div>
+  </div>
+</template>

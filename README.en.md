@@ -45,6 +45,8 @@ The interface and most detailed documentation are currently in Chinese. The menu
 
    On Windows, you can also double-click `start.bat`. Open the [local console](http://127.0.0.1:9270). Keep the terminal open while WhaleLife runs; press `Ctrl+C` to stop it.
 
+   > `frontend/` is only needed when editing the console UI: run `pnpm install` and `pnpm build` in `frontend/` to emit `core/ui/console.js`, `core/ui/style.css`, and `core/ui/theme-init.js`. Running WhaleLife itself does not require pnpm or a startup frontend build.
+
 4. Open **模型服务** (model services) and add your connection and chat model. In **使用配置** (active configuration), select the model and persona. Open **对话** (chat) to begin.
 
 The default persona is **鲸鲸** (Jingjing). Use **人格配置** (persona settings) to edit it or create your own. Memory folders are created on first startup. Plugin requirements vary; check each plugin's documentation for supported systems and dependencies.
@@ -124,6 +126,7 @@ Plugins are maintained in separate repositories and installed separately. Platfo
 | [Memory](architecture/MEMORY.md) | Conversation history, optional diaries, context limits, and usage estimates. |
 | [Project status and architecture](architecture/STATUS.md) | Implemented capabilities and current limitations. |
 | [Plugin contract](architecture/PLUGINS.md) | Public interfaces and compatibility requirements. |
+| [Plugin UI guide](architecture/PLUGIN-UI-SPEC.md) | Two plugin page tracks: lightweight base kit for small plugins and responsive baseline for custom UIs. |
 | [Community plugin submissions](market/community-packages.md) | Packaging, review, and store inclusion. |
 
 These detailed guides are currently in Chinese. For plugin development, start with the [plugin development rules](plugins/AGENTS.md) and public contract. For core contributions, read the [repository rules](AGENTS.md) and discuss the scope in an [issue](https://github.com/iinukami/whalelife/issues) before starting a substantial change.

@@ -1,0 +1,519 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+// 新控制台把可回归的判定抽到 frontend/src/lib 下的纯模块，这里直接验证同一份代码。
+const drafts = await import(new URL("../frontend/src/lib/chat-drafts.ts", import.meta.url).href);
+const paging = await import(new URL("../frontend/src/lib/paging.ts", import.meta.url).href);
+const storePlan = await import(new URL("../frontend/src/lib/store-plan.ts", import.meta.url).href);
+const contextFormat = await import(new URL("../frontend/src/lib/context-format.ts", import.meta.url).href);
+const templates = await import(new URL("../frontend/src/lib/provider-templates.ts", import.meta.url).href);
+const settingsSync = await import(new URL("../frontend/src/lib/settings-sync.ts", import.meta.url).href);
+const sessionInit = await import(new URL("../frontend/src/lib/legacy-session.ts", import.meta.url).href);
+
+const image = (id: string) => ({ id, name: id + ".png", mimeType: "image/png", size: 4, dataUrl: "data:image/png;base64,AA==", base64: "AA==" });
+
+test("聊天草稿按会话隔离，切换会话不会把 A 的文字和图片带进 B", () => {
+  const map = new Map();
+  drafts.stashDraft(map, "A", { text: "给 A 的草稿", attachments: [image("a1")] });
+  assert.deepEqual(map.get("A")?.text, "给 A 的草稿");
+  assert.equal(drafts.readDraft(map, "B").text, "");
+  assert.deepEqual(drafts.readDraft(map, "B").attachments, []);
+  const back = drafts.readDraft(map, "A");
+  assert.equal(back.text, "给 A 的草稿");
+  assert.equal(back.attachments.length, 1);
+  // 读出的数组是副本：继续编辑不会改到已存的草稿。
+  back.attachments.push(image("a2"));
+  assert.equal(drafts.readDraft(map, "A").attachments.length, 1);
+  // 草稿清空后删除，避免切回还留着旧内容。
+  drafts.stashDraft(map, "A", { text: "", attachments: [] });
+  assert.equal(map.has("A"), false);
+  assert.deepEqual(drafts.readDraft(map, "A"), { text: "", attachments: [] });
+});
+
+test("待确认轮次按 clientId 去重、限制上限，并在历史落库后自动清理", () => {
+  let state = {};
+  const entry = (clientId: string, text = "图") => ({ clientId, text, at: 1, images: [image(clientId)] });
+  state = drafts.rememberPendingRound(state, "A", entry("c1"), 5);
+  state = drafts.rememberPendingRound(state, "A", entry("c1", "改过的配文"), 5);
+  assert.equal(drafts.pendingFor(state, "A").length, 1, "同一轮重复回调只占一条");
+  assert.equal(drafts.pendingFor(state, "A")[0].text, "改过的配文");
+  for (const id of ["c2", "c3", "c4", "c5"]) state = drafts.rememberPendingRound(state, "A", entry(id), 5);
+  assert.equal(drafts.pendingFor(state, "A").length, 5);
+  assert.equal(drafts.pendingLimitReached(state, "A", 5), true);
+  assert.equal(drafts.pendingLimitReached(state, "A", 5, "c1"), false, "同一次发送的重试不受上限影响");
+  const overflow = drafts.rememberPendingRound(state, "A", entry("c6"), 5);
+  assert.equal(overflow, state, "超出上限不再写入");
+  // 历史里出现 c1、c3：对应轮次已落库，其余继续保留。
+  const landed = drafts.landedExternalIds([
+    { type: "message", role: "user", session: "A", external_message_id: "c1" },
+    { type: "message", role: "user", session: "A", external_message_id: "c3" },
+    { type: "message", role: "user", session: "A" },
+    null,
+  ], "A");
+  assert.deepEqual([...landed], ["c1", "c3"]);
+  state = drafts.reconcilePending(state, "A", landed);
+  assert.deepEqual(drafts.pendingFor(state, "A").map((item: any) => item.clientId), ["c2", "c4", "c5"]);
+  const cleared = drafts.clearPendingRound(state, "A", "c2");
+  assert.deepEqual(drafts.pendingFor(cleared, "A").map((item: any) => item.clientId), ["c4", "c5"]);
+  assert.equal(drafts.clearPendingRound(cleared, "A")["A"], undefined, "丢弃整会话时不留下空数组");
+});
+
+test("本轮补充按 messageId 回显：已落库用历史行，未落库保留本地回显", () => {
+  const local = [
+    { key: "n_web_1", nudge: true, externalId: "web_1", text: "已落库的补充" },
+    { key: "n_web_2", nudge: true, externalId: "web_2", text: "未落库的补充" },
+    { key: "m1", text: "历史消息" },
+  ];
+  const rows = [
+    { key: "m1", text: "历史消息" },
+    { key: "reply", text: "回复" },
+  ];
+  const merged = drafts.reconcileEchoes(rows, local, new Set(["web_1"]));
+  assert.deepEqual(merged.map((item: any) => item.key), ["m1", "reply", "n_web_2"]);
+  const none = drafts.reconcileEchoes(rows, local, new Set(["web_1", "web_2"]));
+  assert.deepEqual(none.map((item: any) => item.key), ["m1", "reply"], "都落库后不再重复显示");
+});
+
+test("社区安装计划必须与目录条目同仓库并带版本与计划键", () => {
+  const entry = { id: "paper", repository: "https://github.com/example/paper" };
+  const plan = { id: "paper", repository: entry.repository, action: "install", version: "1.2.0", planKey: "key" };
+  assert.deepEqual(storePlan.communityPlanFor(entry, [plan]), plan);
+  // 同 ID 异仓库：不能把别的仓库的计划挂到本条目上。
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, repository: "https://github.com/other/paper" }]), null);
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, repository: "" }]), null);
+  assert.equal(storePlan.communityPlanFor({ id: "paper" }, [plan]), null, "目录缺少仓库信息时无法证明一致");
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, version: "" }]), null);
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, planKey: "" }]), null);
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, id: "other" }]), null);
+  // 已安装 / 被阻止的计划不需要版本与计划键，但仍要同仓库。
+  const installed = { ...plan, action: "installed", version: null, planKey: "" };
+  assert.deepEqual(storePlan.communityPlanFor(entry, [installed]), installed);
+});
+
+test("同 ID 异仓库：冲突条目不再单列计划卡，也不提供一键安装", () => {
+  const entry = { id: "paper", repository: "https://github.com/example/paper" };
+  const same = { id: "paper", repository: entry.repository, action: "install", version: "1.2.0", planKey: "key" };
+  const other = { ...same, repository: "https://github.com/other/paper" };
+  assert.equal(storePlan.repositoryConflictIds([entry], [same]).size, 0);
+  assert.deepEqual([...storePlan.repositoryConflictIds([entry], [other])], ["paper"]);
+  assert.deepEqual([...storePlan.repositoryConflictIds([entry], [same, other])], ["paper"]);
+  // 目录里没有该条目时不算冲突（允许展示本机/已下架计划）。
+  assert.equal(storePlan.repositoryConflictIds([], [other]).size, 0);
+});
+
+test("更新通知必须同仓库、同已装版本，异仓更新不挂到卡片上", () => {
+  const repo = "https://github.com/example/paper";
+  const notice = { id: "paper", runtimeId: "paper", repository: repo, installedVersion: "1.2.0", source: "community" as const };
+  assert.equal(storePlan.matchingUpdate([notice], "community", "paper", "paper", repo, "1.2.0"), notice);
+  // 同 ID 异仓库：乙仓库的更新不能挂到甲仓库的卡片上。
+  assert.equal(storePlan.matchingUpdate([{ ...notice, repository: "https://github.com/other/paper" }], "community", "paper", "paper", repo, "1.2.0"), null);
+  // 已装版本不一致时不挂更新（版本已变化或卡片数据过期）。
+  assert.equal(storePlan.matchingUpdate([notice], "community", "paper", "paper", repo, "1.1.0"), null);
+  // 来源不同的更新互不匹配。
+  assert.equal(storePlan.matchingUpdate([{ ...notice, source: "official" as const }], "community", "paper", "paper", repo, "1.2.0"), null);
+  // 缺少仓库信息时无法证明一致，也不匹配。
+  assert.equal(storePlan.matchingUpdate([{ ...notice, repository: "" }], "community", "paper", "paper", repo, "1.2.0"), null);
+});
+
+test("卸载预览列出备份文件数、备份目录与额外添加的子插件", () => {
+  const notes = storePlan.removalBackupNotes({
+    directory: ".artifacts/plugin-uninstall-backups/x",
+    fileCount: 12,
+    extraPlugins: [{ id: "studio/extra", name: "额外工坊" }, { id: "studio/anonymous" }],
+  });
+  assert.equal(notes.length, 2);
+  assert.match(notes[0], /先备份 12 个程序文件/);
+  assert.match(notes[0], /备份目录 \.artifacts\/plugin-uninstall-backups\/x/);
+  assert.match(notes[1], /额外添加的子插件也会备份并卸载：额外工坊、studio\/anonymous/);
+  assert.deepEqual(storePlan.removalBackupNotes(null), []);
+  assert.deepEqual(storePlan.removalBackupNotes({ fileCount: null }), []);
+  assert.deepEqual(storePlan.removalBackupNotes({ fileCount: 1, extraPlugins: [] }).length, 1);
+});
+
+test("记忆检索分页：页码省略、偏移换算与每页条数边界", () => {
+  assert.deepEqual(paging.pageNumbers(1, 5), [1, 2, 3, 4, 5]);
+  assert.deepEqual(paging.pageNumbers(5, 20), [1, 4, 5, 6, 20]);
+  assert.deepEqual(paging.pageNumbers(1, 20), [1, 2, 20]);
+  assert.deepEqual(paging.pageNumbers(20, 20), [1, 19, 20]);
+  assert.deepEqual(paging.pageNumbers(1, 0), []);
+  assert.equal(paging.pageForOffset(0, 25), 1);
+  assert.equal(paging.pageForOffset(50, 25), 3);
+  assert.equal(paging.offsetForPage(3, 25), 50);
+  assert.equal(paging.offsetForPage(0, 25), 0);
+  for (const bad of [0, -1, 101, 1.5, NaN, "25", null, undefined])
+    assert.equal(paging.normalizePageSize(bad), paging.DEFAULT_PAGE_SIZE, String(bad));
+  assert.equal(paging.normalizePageSize(100), 100);
+  assert.equal(paging.normalizePageSize(1), 1);
+  assert.equal(paging.isValidPageSize(50), true);
+});
+
+test("内置服务模板覆盖旧控制台入口，并带上 #87 的 Claude 原生接口说明", () => {
+  const ids = templates.PROVIDER_TEMPLATES.map((item: any) => item.id);
+  for (const id of ["dashscope", "bailian-chat", "zhipu", "openai", "gemini", "claude", "local", "custom", "plugin"])
+    assert.ok(ids.includes(id), id);
+  const dashscope = templates.templateById("dashscope");
+  assert.equal(dashscope.protocol, "dashscope");
+  assert.deepEqual(dashscope.types, ["embedding"]);
+  const claude = templates.templateById("claude");
+  assert.equal(claude.baseUrl, "https://api.anthropic.com/v1");
+  assert.match(claude.note, /原生 Messages 接口并开启提示缓存/);
+  assert.doesNotMatch(claude.note, /兼容接口不支持提示缓存/);
+  const plugin = templates.templateById("plugin");
+  assert.equal(plugin.protocol, "custom");
+  assert.equal(templates.templateById("missing"), null);
+  // 每个模板的第一个类型都必须是合法模型类型，模板新建草稿会用它。
+  const validTypes = ["chat", "embedding", "rerank", "image", "stt", "tts", "custom"];
+  for (const template of templates.PROVIDER_TEMPLATES)
+    assert.ok(validTypes.includes(template.types[0]), template.id);
+});
+
+test("美元参考费用显示 $ 且不伪造分时段，人民币仍显示低峰时段", () => {
+  const base = () => ({
+    id: "s1",
+    name: "会话",
+    model: { name: "claude-synthetic", context_window: 10000 },
+    context_estimate: { input_tokens: 3000, reserved_output_tokens: 1000, total_tokens: 4000, percent: 40, source: "estimate" },
+    usage: {
+      input_tokens: 2000, output_tokens: 100, used_tokens: 2100, measured_at: "2026-12-14T00:00:00Z",
+      cache: { hit_tokens: 1500, miss_tokens: 500, hit_percent: 75 },
+      cost: { currency: "USD", amount: 0.0185022, min: 0.0185022, max: 0.0185022, price_date: "2026-12-14", basis: "reference" },
+    },
+  });
+  const usd = contextFormat.describeContextMeter(base());
+  assert.ok(usd.metrics.costLabel.endsWith("估算$0.018502"), usd.metrics.costLabel);
+  assert.match(usd.metrics.costDetail, /参考费用：\$0\.018502；参考价日期 2026-12-14。/);
+  assert.doesNotMatch(usd.metrics.costDetail, /低峰时段|高峰|undefined/);
+  const cny = contextFormat.describeContextMeter({
+    ...base(),
+    usage: { ...base().usage, cost: { currency: "CNY", amount: 0.5, min: 0.5, max: 0.5, price_date: "2026-12-14", period: "off_peak", basis: "reference" } },
+  });
+  assert.match(cny.metrics.costDetail, /参考费用：¥0\.5；参考价日期 2026-12-14 · 低峰时段/);
+  const peak = contextFormat.describeContextMeter({
+    ...base(),
+    usage: { ...base().usage, cost: { currency: "CNY", amount: 0.5, min: 0.5, max: 0.5, price_date: "2026-12-14", period: "standard", basis: "reference" } },
+  });
+  assert.match(peak.metrics.costDetail, /高峰或节假日/);
+});
+
+test("补充消息按会话持久化：断线/重载转待确认，历史落库后仅核销对应会话", () => {
+  let list: any[] = [];
+  list = drafts.recordPendingNudge(list, { session: "A", messageId: "nudge_1234567890ab", text: "给 A 的补充", status: "sending" });
+  list = drafts.recordPendingNudge(list, { session: "B", messageId: "nudge_abcdef123456", text: "给 B 的补充", status: "failed" });
+  // sending 在发送中不显示在待恢复区，仅 failed/unknown 展示。
+  assert.equal(drafts.visiblePendingNudges(list, "A").length, 0);
+  assert.equal(drafts.visiblePendingNudges(list, "B").length, 1);
+  // 断线后 sending 转 unknown，重载反序列化同样转为 unknown 并过滤非法条目。
+  const disconnected = drafts.markSendingNudgesUnknown(list);
+  assert.equal(drafts.visiblePendingNudges(disconnected, "A")[0].status, "unknown");
+  const reloaded = drafts.parsePendingNudges(JSON.stringify([
+    ...list,
+    { session: "A", messageId: "nudge_1234567890ab", text: "重复ID应去重", status: "failed" },
+    { session: "", messageId: "nudge_bad000000000", text: "无会话", status: "failed" },
+    { session: "A", messageId: "bad", text: "非法ID", status: "failed" },
+  ]));
+  assert.equal(reloaded.length, 2);
+  assert.equal(reloaded[0].status, "unknown");
+  assert.equal(reloaded[1].status, "failed");
+  // 在会话 B 拉到 A 的 messageId 不得误核销 A；只在会话 A 拉到时才核销。
+  const stillHasA = drafts.reconcilePendingNudges(reloaded, "B", new Set(["nudge_1234567890ab"]));
+  assert.equal(stillHasA.length, 2);
+  const reconciled = drafts.reconcilePendingNudges(stillHasA, "A", new Set(["nudge_1234567890ab"]));
+  assert.deepEqual(reconciled.map((item: any) => item.messageId), ["nudge_abcdef123456"]);
+});
+
+test("待确认附件沿用旧控制台的共用格式：图片只存一份 dataUrl，单条旧记录也能读回", () => {
+  const legacy = JSON.stringify({
+    A: {
+      text: "旧版配文",
+      images: [{ mimeType: "image/png", dataUrl: "data:image/png;base64,AA==" }],
+      at: 100,
+      clientId: null,
+    },
+  });
+  const parsed = drafts.parsePendingRounds(legacy);
+  assert.equal(parsed.A.length, 1);
+  assert.equal(parsed.A[0].text, "旧版配文");
+  assert.equal(parsed.A[0].clientId, "");
+  assert.equal(parsed.A[0].images[0].dataUrl, "data:image/png;base64,AA==");
+  assert.equal(parsed.A[0].images[0].base64, "AA==");
+  const serialized = drafts.serializePendingRounds(parsed);
+  assert.doesNotMatch(serialized, /"base64"/);
+  const raw = JSON.parse(serialized);
+  assert.equal(raw.A[0].images[0].dataUrl, "data:image/png;base64,AA==");
+  assert.equal(raw.A[0].images[0].mimeType, "image/png");
+  assert.equal(raw.A[0].clientId, null);
+  // 旧控制台读得懂：text 是字符串，images 每项都有 dataUrl 与 mimeType。
+  assert.equal(typeof raw.A[0].text, "string");
+  assert.ok(raw.A[0].images.every((item: any) => typeof item.dataUrl === "string" && typeof item.mimeType === "string"));
+  // 往返后内容不丢。
+  const round = drafts.parsePendingRounds(serialized);
+  assert.equal(round.A[0].images[0].dataUrl, parsed.A[0].images[0].dataUrl);
+  // 合并上一版专用 key 的记录：同 clientId 去重，新条目追加。
+  const merged = drafts.mergePendingRounds(parsed, {
+    A: [
+      { clientId: "", text: "旧版配文", at: 100, images: parsed.A[0].images },
+      { clientId: "web_round2", text: "另一条", at: 200, images: [image("m2")] },
+    ],
+  });
+  assert.equal(merged.A.length, 2);
+  assert.equal(merged.A[1].clientId, "web_round2");
+});
+
+test("设置草稿比较：未改动的分区可整体刷新，草稿被别窗口改动时判为冲突", () => {
+  const base = settingsSync.networkDraftFrom({ enabled: false, url: " ", no_proxy: "localhost", download_mode: "github", mirror_url: "" });
+  assert.equal(base.download_mode, "github");
+  const unknownMode = settingsSync.networkDraftFrom({ download_mode: "nope" });
+  assert.equal(unknownMode.download_mode, "multi");
+  assert.equal(settingsSync.sameNetworkDraft(base, { ...base, url: "", no_proxy: " localhost " }), true);
+  assert.equal(settingsSync.sameNetworkDraft(base, { ...base, download_mode: "multi" }), false);
+  const access = { lanEnabled: false, address: "192.168.2.13", interfaces: [{ address: "192.168.2.13" }] };
+  assert.equal(settingsSync.sameAccessSettings(access, { ...access, lanEnabled: true }), false);
+  assert.equal(settingsSync.sameAccessSettings(access, { ...access }), true);
+  const unavailable = settingsSync.accessSettingsState({ lanEnabled: true, address: "10.0.0.1", interfaces: [] });
+  assert.equal(unavailable.address, "");
+  assert.equal(unavailable.lanEnabled, true);
+});
+
+test("首次会话迁移只接受合法的 whaleSession，无效值不交给主干", () => {
+  const store = (value: string | null) => ({ getItem: () => value });
+  assert.equal(sessionInit.readLegacySessionId(store("web_abc_123")), "web_abc_123");
+  assert.equal(sessionInit.readLegacySessionId(store("bad id with space")), "");
+  assert.equal(sessionInit.readLegacySessionId(store(null)), "");
+  assert.equal(sessionInit.readLegacySessionId(null), "");
+});
+
+test("待确认附件暂存：超限或空间只够文字时只降级未落盘新轮次，已存旧图不受损", () => {
+  const createStorage = (maxChars = Infinity) => {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        let total = value.length;
+        for (const [k, v] of map.entries()) if (k !== key) total += v.length;
+        if (total > maxChars) throw new Error("QuotaExceededError");
+        map.set(key, value);
+      },
+      removeItem: (key: string) => { map.delete(key); },
+    };
+  };
+
+  // 场景一：新一轮两张大图超 4MiB 限制，降级后写入配文 + imagesDegraded，内存仍保原图。
+  const s1 = createStorage();
+  const bigData = "data:image/png;base64," + "A".repeat(2200);
+  const bigRound = {
+    clientId: "web_big1",
+    text: "两张大图的配文",
+    at: 200,
+    images: [
+      { id: "b1", name: "1.png", mimeType: "image/png", size: 2000, dataUrl: bigData, base64: "A".repeat(2200) },
+      { id: "b2", name: "2.png", mimeType: "image/png", size: 2000, dataUrl: bigData, base64: "A".repeat(2200) },
+    ],
+  };
+  const r1 = drafts.persistPendingRounds({ A: [bigRound] }, s1, 4000, { newest: bigRound });
+  assert.equal(r1.ok, true);
+  assert.equal((bigRound as any).imagesDegraded, true);
+  assert.equal(bigRound.images.length, 2, "内存副本仍保留原图以便本页跨菜单恢复");
+  const stored1 = drafts.parsePendingRounds(s1.getItem(drafts.PENDING_SHARED_KEY));
+  assert.equal(stored1.A[0].text, "两张大图的配文");
+  assert.equal(stored1.A[0].images.length, 0);
+  assert.equal(stored1.A[0].imagesDegraded, true);
+
+  // 场景二：已存一轮小图，存储剩余空间只够文字；新轮次触发配额错后仅降级新轮次，旧图完整保留。
+  const smallRound = { clientId: "web_old1", text: "旧图", at: 100, images: [image("old1")] };
+  const baseSerialized = drafts.serializePendingRounds({ A: [smallRound] });
+  const s2 = createStorage(baseSerialized.length + 300);
+  s2.setItem(drafts.PENDING_SHARED_KEY, baseSerialized);
+  const nextRound = {
+    clientId: "web_new2",
+    text: "新配文",
+    at: 200,
+    images: [{ id: "n1", name: "n.png", mimeType: "image/png", size: 600, dataUrl: "data:image/png;base64," + "B".repeat(600), base64: "B".repeat(600) }],
+  };
+  const r2 = drafts.persistPendingRounds({ A: [smallRound, nextRound] }, s2, 4 * 1024 * 1024, { newest: nextRound });
+  assert.equal(r2.ok, true);
+  assert.equal((smallRound as any).imagesDegraded, undefined, "已存好的旧图不被降级");
+  assert.equal((nextRound as any).imagesDegraded, true);
+  assert.equal(nextRound.images.length, 1);
+  const stored2 = drafts.parsePendingRounds(s2.getItem(drafts.PENDING_SHARED_KEY));
+  assert.equal(stored2.A.length, 2);
+  assert.equal(stored2.A[0].images[0].dataUrl, smallRound.images[0].dataUrl);
+  assert.equal(stored2.A[1].images.length, 0);
+  assert.equal(stored2.A[1].text, "新配文");
+  assert.equal(stored2.A[1].imagesDegraded, true);
+
+  // 场景三：空间完全耗尽时写入失败，保留原记录与上一版专用 key 不动。
+  const s3 = createStorage(baseSerialized.length + 10);
+  s3.setItem(drafts.PENDING_SHARED_KEY, baseSerialized);
+  s3.map.set(drafts.PENDING_LEGACY_NEW_KEY, baseSerialized);
+  const r3 = drafts.persistPendingRounds({ A: [smallRound, nextRound] }, s3, 4 * 1024 * 1024, {
+    newest: nextRound,
+    hadLegacyKey: true,
+  });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.legacyRemoved, false);
+  assert.equal(s3.getItem(drafts.PENDING_SHARED_KEY), baseSerialized);
+  assert.equal(s3.getItem(drafts.PENDING_LEGACY_NEW_KEY), baseSerialized);
+});
+
+test("补充消息历史核销只认本会话的网页用户行，不误认 QQ 与助手消息", () => {
+  const id = "nudge_1234567890ab";
+  const valid = { type: "message", role: "user", text: "补充", origin: { channel: "web" }, external_message_id: id };
+  const wrongRole = { ...valid, role: "assistant" };
+  const wrongChannel = { ...valid, origin: { channel: "qq" } };
+  const conflictChannel = { ...valid, channel: "qq" };
+  const plainChannelWeb = { type: "message", role: "user", text: "补充", channel: "web", external_message_id: id };
+  const noChannel = { type: "message", role: "user", text: "补充", external_message_id: id };
+
+  assert.equal(drafts.landedWebNudgeIds([wrongRole, wrongChannel, conflictChannel, noChannel]).size, 0);
+  assert.deepEqual([...drafts.landedWebNudgeIds([wrongRole, wrongChannel, valid])], [id]);
+  assert.deepEqual([...drafts.landedWebNudgeIds([plainChannelWeb])], [id]);
+
+  // 待确认图文仍按用户行校验（不认助手行与其他渠道行）。
+  const webMsg = { type: "message", role: "user", origin: { channel: "web" }, external_message_id: "web_round1" };
+  const qqMsg = { type: "message", role: "user", origin: { channel: "qq" }, external_message_id: "web_round2" };
+  const botMsg = { type: "message", role: "assistant", origin: { channel: "web" }, external_message_id: "web_round3" };
+  assert.deepEqual([...drafts.landedExternalIds([webMsg, qqMsg, botMsg])], ["web_round1"]);
+});
+
+test("纯文字失败不生成待确认轮次，带图发送才记录", () => {
+  assert.equal(drafts.pendingRoundForSend({ clientMessageId: "web_t1", text: "纯文字", images: [] }), null);
+  assert.equal(drafts.pendingRoundForSend(null), null);
+  const recorded = drafts.pendingRoundForSend({ clientMessageId: "web_t2", text: "看图", images: [image("p1")] }, 1234);
+  assert.deepEqual(recorded, { clientId: "web_t2", text: "看图", at: 1234, images: [image("p1")] });
+  // 已降级、只存配文和 imagesDegraded 的既有记录仍可被记住与解析，保持“确实发过图片”的语义。
+  const stored = JSON.stringify({ A: [{ clientId: "web_t3", text: "只剩配文", at: 1, images: [], imagesDegraded: true }] });
+  const parsed = drafts.parsePendingRounds(stored);
+  assert.equal(parsed.A.length, 1);
+  assert.equal(parsed.A[0].text, "只剩配文");
+  assert.equal(parsed.A[0].imagesDegraded, true);
+  // 连续五条纯文字失败不占名额，之后带图发送仍可正常记录。
+  let state = {};
+  for (let i = 0; i < 5; i += 1) {
+    const entry = drafts.pendingRoundForSend({ clientMessageId: "web_pure" + i, text: "失败", images: [] });
+    if (entry) state = drafts.rememberPendingRound(state, "A", entry, 5);
+  }
+  assert.deepEqual(state, {});
+  assert.equal(drafts.pendingLimitReached(state, "A", 5), false);
+});
+
+test("恢复配文整段相等才去重，包含子串但语义不同的草稿另起一行追加", () => {
+  assert.equal(drafts.composeRestoredCaption("暂不允许发布", "允许发布"), "暂不允许发布\n允许发布");
+  assert.equal(drafts.composeRestoredCaption("", "允许发布"), "允许发布");
+  assert.equal(drafts.composeRestoredCaption("   ", "允许发布"), "允许发布");
+  assert.equal(drafts.composeRestoredCaption("允许发布", "允许发布"), "允许发布");
+  assert.equal(drafts.composeRestoredCaption("已有草稿", ""), "已有草稿");
+});
+
+test("历史核对拒绝其他会话、其他渠道与缺少 role/type 的行，兼容缺会话或渠道的旧历史", () => {
+  const base = { type: "message", role: "user", external_message_id: "web_x1" };
+  // 缺会话、缺渠道的旧历史可确认。
+  assert.deepEqual([...drafts.landedExternalIds([base])], ["web_x1"]);
+  assert.deepEqual([...drafts.landedExternalIds([base], "A")], ["web_x1"]);
+  assert.deepEqual([...drafts.landedExternalIds([{ ...base, session: "A", channel: "web", origin: { channel: "web" } }], "A")], ["web_x1"]);
+  // 明确属于其他会话的记录不得误清当前会话。
+  assert.equal(drafts.landedExternalIds([{ ...base, session: "B", origin: { channel: "web" } }], "A").size, 0);
+  // 其他渠道、缺少 role 或 type 的记录都不算确认送达。
+  assert.equal(drafts.landedExternalIds([{ ...base, origin: { channel: "qq" } }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ ...base, channel: "qq" }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ type: "message", external_message_id: "web_x1" }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ role: "user", external_message_id: "web_x1" }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ ...base, role: "assistant" }], "A").size, 0);
+  // 补充消息也只认可明确 web 来源的当前会话用户行。
+  const nudge = { type: "message", role: "user", external_message_id: "nudge_1234567890ab", origin: { channel: "web" } };
+  assert.deepEqual([...drafts.landedWebNudgeIds([nudge], "A")], ["nudge_1234567890ab"]);
+  assert.equal(drafts.landedWebNudgeIds([{ ...nudge, session: "B" }], "A").size, 0);
+});
+
+test("单次请求性能诊断：接口缓存与后端复用区分展示，缺失缓存计数时仅按接口成对计数补齐", () => {
+  const status = {
+    id: "s1",
+    name: "会话",
+    model: { name: "m", context_window: 10000 },
+    usage: { input_tokens: 3000, output_tokens: 100, used_tokens: 3100, measured_at: "2026-12-14T00:00:00Z" },
+    performance: {
+      input_tokens: 3000,
+      cached_tokens: 1000,
+      reused_tokens: 800,
+      processed_tokens: 2200,
+      prefill_ms: 120,
+      first_text_ms: 350.5,
+      total_ms: 900,
+    },
+  };
+  const meter = contextFormat.describeContextMeter(status);
+  const perf = meter.metrics.performance;
+  assert.ok(perf, "应生成性能诊断");
+  const row = (label: string) => [...perf.times, ...perf.counts].find((item: any) => item.label === label)?.value;
+  assert.equal(row("输入预处理"), "120 ms");
+  assert.equal(row("首段正文"), "350.5 ms");
+  assert.equal(row("请求总耗时"), "900 ms");
+  assert.equal(row("接口输入"), "3,000 tokens");
+  assert.equal(row("接口缓存命中"), "1,000 tokens");
+  assert.equal(row("后端实际复用"), "800 tokens");
+  assert.equal(row("后端重新处理"), "2,200 tokens");
+  assert.match(meter.tooltip, /最近一次请求的性能诊断/);
+  assert.match(meter.tooltip, /后端实际复用 800 tokens/);
+  assert.match(meter.tooltip, /接口缓存命中 1,000 tokens/);
+  assert.match(meter.tooltip, /输入预处理 120 ms/);
+  assert.match(meter.tooltip, /首段正文 350\.5 ms/);
+  assert.match(meter.tooltip, /请求总耗时 900 ms/);
+  // usage.cache 缺失时，仅当接口 input/cached 成对有效且与 usage.input_tokens 相等才补齐缓存显示；不复用后端复用值。
+  assert.match(meter.metrics.cacheDetail, /命中 1,000 tokens/);
+  assert.match(meter.metrics.cacheDetail, /未命中 2,000 tokens/);
+  // 后端复用与接口缓存命中不混：缺接口缓存计数时不会把 reused_tokens 当缓存命中。
+  const noApiCache = contextFormat.describeContextMeter({
+    ...status,
+    performance: { input_tokens: 3000, cached_tokens: undefined, reused_tokens: 800, processed_tokens: 2200 },
+  });
+  assert.doesNotMatch(noApiCache.metrics.cacheDetail, /命中 800/);
+  assert.match(noApiCache.tooltip, /接口缓存命中 未报告/);
+  assert.match(noApiCache.tooltip, /后端实际复用 800 tokens/);
+  // 没有 performance 时不展示诊断段。
+  const plain = contextFormat.describeContextMeter({ ...status, performance: null });
+  assert.equal(plain.metrics.performance, null);
+  assert.doesNotMatch(plain.tooltip, /性能诊断/);
+});
+
+test("人格导入导出纯逻辑：方向能力、草稿校验、文件编码与结果解码", async () => {
+  const transfer = await import(new URL("../frontend/src/lib/persona-transfer.ts", import.meta.url).href);
+  const plugins = [
+    { id: "a", name: "A", instance: "i1", canImport: true, canExport: true },
+    { id: "b", name: "B", instance: "i2", canImport: true, canExport: false },
+    { id: "c", name: "C", instance: "i3", canImport: false, canExport: true },
+  ];
+  assert.deepEqual(transfer.availableTransferDirections(plugins), ["import", "export"]);
+  assert.deepEqual(transfer.pluginsForDirection(plugins, "import").map((p: any) => p.id), ["a", "b"]);
+  assert.deepEqual(transfer.pluginsForDirection(plugins, "export").map((p: any) => p.id), ["a", "c"]);
+  assert.deepEqual(transfer.availableTransferDirections([{ ...plugins[2] }]), ["export"]);
+  assert.equal(transfer.validateImportDraft("", "prompt", []), "请填写名称和提示词。");
+  assert.equal(transfer.validateImportDraft("新人格", "   ", []), "请填写名称和提示词。");
+  assert.equal(transfer.validateImportDraft("新人格", "a".repeat(32769), []), "请填写名称和提示词。提示词不能超过 32 KiB。");
+  assert.equal(transfer.validateImportDraft("重复", "prompt", ["重复"]), "已有人格使用这个名称，请换一个。");
+  assert.equal(transfer.validateImportDraft("新人格", "prompt", ["别人格"]), "");
+  const file = { name: "persona.json", size: 3, arrayBuffer: async () => new Uint8Array([65, 66, 67]).buffer };
+  const encoded = await transfer.encodeTransferFile(file);
+  assert.equal(encoded.filename, "persona.json");
+  assert.equal(encoded.data, "QUJD");
+  await assert.rejects(() => transfer.encodeTransferFile({ name: "x", size: 0, arrayBuffer: async () => new ArrayBuffer(0) }));
+  await assert.rejects(() => transfer.encodeTransferFile({ name: "x", size: 4 * 1024 * 1024 + 1, arrayBuffer: async () => new ArrayBuffer(1) }));
+  const decoded = transfer.decodeTransferDownload({ filename: "dir/out.json", data: "QUJD" });
+  assert.equal(decoded.filename, "out.json");
+  assert.deepEqual([...decoded.bytes], [65, 66, 67]);
+  assert.throws(() => transfer.decodeTransferDownload({ filename: "x" }));
+});
+
+
+test("导入后只有确认没有其他人格被改过，才允许推进草稿的配置版本", async () => {
+  const transfer = await import(new URL("../frontend/src/lib/persona-transfer.ts", import.meta.url).href);
+  const before = { personas: [{ id: "a", name: "人格甲", model: null }] };
+  const added = { personas: [...before.personas, { id: "b", name: "新人格", model: null }] };
+  assert.equal(transfer.onlyPersonaAdded(before, added), true);
+  assert.equal(transfer.onlyPersonaAdded(before, { personas: [{ id: "a", name: "新名称", model: null }, { id: "b", name: "新人格", model: null }] }), false);
+  assert.equal(transfer.onlyPersonaAdded(before, { personas: before.personas }), false);
+});
+
