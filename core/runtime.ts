@@ -15,9 +15,11 @@ import { PluginEvents } from "./plugin-events.ts";
 import { PluginProcess, pluginRuntimeOptions, type PluginRuntimeOptions } from "./plugin-process.ts";
 import { assertPluginCompatibility, PLUGIN_API_VERSION } from "./plugin-compatibility.ts";
 import { OptionalServices } from "./optional-services.ts";
+import { PersonaTransferRegistry } from "./persona-transfer.ts";
 import { normalizeModelPreset } from "./model-config.ts";
 import type { ModelPreset, ModelPresetsAPI } from "./plugin-api.ts";
 export class Runtime {
+  readonly personaTransfers = new PersonaTransferRegistry();
   bus = new Cordis();
   records = new Map<string, any>();
   services = new Map<string, any>();
@@ -338,6 +340,12 @@ export class Runtime {
               : {
                   ...(typeof value.get === "function" ? { get: (id: string) => { alive(); return value.get(id); } } : {}),
                   ...(typeof value.create === "function" ? { create: (input: any) => { alive(); return value.create(input); } } : {}),
+                  registerTransfer: (adapter: any) => {
+                    alive();
+                    const dispose = this.personaTransfers.register(id, manifest.name, controller.signal, adapter,
+                      () => record.status === "active" && this.records.get(id) === record);
+                    return native.effect(() => dispose);
+                  },
                 }),
           };
           if (name === "sessions") facade = value.plugin(id, controller.signal);

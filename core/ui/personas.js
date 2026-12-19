@@ -5,6 +5,7 @@
 import { api, escapeHTML as e } from "./api.js";
 import { icon } from "./icons.js";
 import { imageFileToAvatarPng, AVATAR_WIDTH, AVATAR_HEIGHT } from "./avatar-image.js";
+import { bindPersonaTransfer, markPersonaEdit } from "./persona-transfer.js";
 
 const DEFAULT_AVATAR = "/ui/default-avatar.png";
 
@@ -34,7 +35,8 @@ export function renderPersonas(app) {
       ? DEFAULT_AVATAR
       : d?.avatarPreview || selectedPersona?.avatar || DEFAULT_AVATAR;
   const hasAvatar = d?.avatarPngBase64 === null ? false : Boolean(d?.avatarPngBase64 || selectedPersona?.avatar);
-  return `<div class="page-heading"><div><h1>人格配置</h1><p>当前聊天人格：<strong>${e(current?.name || "未指定")}</strong></p></div><button class="btn primary" data-new-persona>${icon("plus")}新建人格</button></div><div class="persona-layout"><aside class="panel persona-list">${creating ? '<div class="connection-item active"><strong>新建人格 · 未保存</strong></div>' : ""}${c.personas.map((p) => `<button class="connection-item ${p.id === selected ? "active" : ""}" data-persona="${e(p.id)}"><span class="avatar${p.avatar ? "" : " default"}"><img src="${e(p.avatar || DEFAULT_AVATAR)}" alt=""></span><span><strong>${e(p.name)}</strong><small>${p.id === c.activePersona ? "当前聊天人格" : "未启用"}</small></span></button>`).join("")}</aside><section class="panel persona-editor">${
+  return `<div class="page-heading"><div><h1>人格配置</h1><p>当前聊天人格：<strong>${e(current?.name || "未指定")}</strong></p></div>
+  <div class="heading-actions"><button class="btn" data-persona-transfer aria-haspopup="dialog">导入 / 导出</button><button class="btn primary" data-new-persona>${icon("plus")}新建人格</button></div></div><div class="persona-layout"><aside class="panel persona-list">${creating ? '<div class="connection-item active"><strong>新建人格 · 未保存</strong></div>' : ""}${c.personas.map((p) => `<button class="connection-item ${p.id === selected ? "active" : ""}" data-persona="${e(p.id)}"><span class="avatar${p.avatar ? "" : " default"}"><img src="${e(p.avatar || DEFAULT_AVATAR)}" alt=""></span><span><strong>${e(p.name)}</strong><small>${p.id === c.activePersona ? "当前聊天人格" : "未启用"}</small></span></button>`).join("")}</aside><section class="panel persona-editor">${
     !selected
       ? '<div class="panel-body">点击“新建人格”开始。</div>'
       : !d
@@ -72,6 +74,7 @@ async function loadPersona(app, id) {
 }
 export function bindPersonas(app) {
   const root = app.content;
+  bindPersonaTransfer(app);
   root.querySelector("[data-new-persona]").onclick = () => {
     app.state.personaDrafts.new ||= {
       name: "",
@@ -122,6 +125,7 @@ export function bindPersonas(app) {
     d.model = form.elements.model.value;
     d.prompt = form.elements.prompt.value;
     d.dirty = true;
+    markPersonaEdit(app, id);
     form.querySelector("#persona-save-state").textContent = "有未保存的修改";
   };
   root.querySelector("[data-avatar-file]")?.addEventListener("change", async (event) => {
@@ -133,6 +137,7 @@ export function bindPersonas(app) {
       d.avatarPngBase64 = avatar.base64;
       d.avatarPreview = avatar.dataUrl;
       d.dirty = true;
+      markPersonaEdit(app, id);
       app.render();
     } catch (error) {
       app.toast(error.message || "读取图片失败", true);
@@ -143,6 +148,7 @@ export function bindPersonas(app) {
     d.avatarPngBase64 = null;
     delete d.avatarPreview;
     d.dirty = true;
+    markPersonaEdit(app, id);
     app.render();
   });
   form.onsubmit = async (event) => {
