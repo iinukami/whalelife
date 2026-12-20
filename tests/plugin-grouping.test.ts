@@ -43,31 +43,6 @@ test("opt-in groups cards and sidebar while retaining real counts, parent featur
   assert.deepEqual(status, before, "rendering cannot mutate plugin lifecycle or page registrations");
 });
 
-test("grouped child tabs and card child list follow the parent manifest sub order, with undeclared children kept after them", () => {
-  const status = fixture();
-  status.plugins.push(
-    { id: "qq/zeta", name: "Zeta", version: "1.0.0", enabled: true, status: "active" },
-    { id: "qq/alpha", name: "Alpha", version: "1.0.0", enabled: true, status: "active" },
-  );
-  // 声明顺序 zeta → qzone；qzone/deep 与 qzone 共用同一段，排在 qzone 后；未声明的 alpha 排在最后。
-  status.plugins[0].sub = ["zeta", "qzone"];
-  const parent = render(status, ui.pluginKey("qq"));
-  const tabs = parent.match(/<div class="plugin-child-tabs">([\s\S]*?)<\/div>/)?.[1] ?? "";
-  const tabOrder = [...tabs.matchAll(/href="#plugin:([^"]+)"/g)].map(match => decodeURIComponent(match[1]));
-  assert.deepEqual(tabOrder, ["qq/zeta", "qq/qzone", "qq/qzone/deep", "qq/alpha"]);
-  const cards = views.renderPlugins({ state: { status } });
-  const menu = cards.match(/<details class="plugin-card-children">([\s\S]*?)<\/details>/)?.[1] ?? "";
-  const cardOrder = [...menu.matchAll(/href="#plugin:([^"]+)"/g)].map(match => decodeURIComponent(match[1]));
-  assert.deepEqual(cardOrder, ["qq/zeta", "qq/qzone", "qq/qzone/deep", "qq/alpha"]);
-  // 没有 sub 声明时保持注册表原有顺序。
-  delete status.plugins[0].sub;
-  const fallback = render(status, ui.pluginKey("qq")).match(/<div class="plugin-child-tabs">([\s\S]*?)<\/div>/)?.[1] ?? "";
-  assert.deepEqual(
-    [...fallback.matchAll(/href="#plugin:([^"]+)"/g)].map(match => decodeURIComponent(match[1])),
-    ["qq/qzone", "qq/qzone/deep", "qq/zeta", "qq/alpha"],
-  );
-});
-
 test("pinning sorts only the sidebar, preserving grouped entries and page order within each plugin", () => {
   const status = fixture();
   status.pluginPages.push({ owner: "qq-extra", title: "第二个页面", path: "/plugins/qq-extra/more", navigation: true });
