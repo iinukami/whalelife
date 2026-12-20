@@ -179,7 +179,7 @@ async function initialize(
   services.sessions = sessions;
   services.channels = new Channels(memory, sessions, config);
   memory.onChange = (name, payload) => runtime.events.emit(name, payload);
-  const extensionServices = pluginServices(config, modelConfig, sessions, memory, services.personaFiles);
+  const extensionServices = pluginServices(config, modelConfig, sessions, memory);
   for (const [name, service] of Object.entries(extensionServices)) await runtime.builtin(name, service);
   for (const id of ["logger", "memory", "llm", "tools", "approval", "channels"])
     await runtime.builtin(id, services[id]);

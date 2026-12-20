@@ -55,15 +55,6 @@ export function checkPublicTypes(ctx: Context) {
   });
   void result;
   ctx.on("memory/updated", ({ session }) => { const id: string = session; void id; });
-  // Optional persona contract additions (feature-detect before calling).
-  if (typeof ctx.personas.get === "function") {
-    const read: Promise<{ id: string; name: string; prompt: string; avatarPngBase64?: string | null }> = ctx.personas.get("persona-id");
-    void read;
-  }
-  if (typeof ctx.personas.create === "function") {
-    const made: Promise<{ id: string; name: string; prompt: string }> = ctx.personas.create({ name: "n", prompt: "p", avatarPngBase64: null });
-    void made;
-  }
   const tools: PluginServices["tools"] = ctx.get("tools");
   void tools;
   const custom = ctx.get<{ greet(name: string): string }>("custom");

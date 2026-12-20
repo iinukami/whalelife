@@ -223,8 +223,7 @@ QQ接入只需由QQ插件会话在**父插件**plugin.yaml加入上述声明，Q
 | `ctx.models.list(type?)` | 读取已启用且配置有效的模型元数据；包含配置ID、名称、类型、提供商ID、上下文上限及callable；不返回密钥/连接凭据 |
 | `ctx.models.connection(id)` | 后端读取指定模型的独立连接快照，包括协议、地址、密钥、代理、超时、参数、用途及上下文/向量维度；不发起模型请求 |
 | `ctx.modelPresets?.register(preset)` | 在控制台新增连接时提供[模型服务预设](#模型服务预设)，返回撤销函数 |
-| `ctx.personas.list()` | 读取人格ID、名称、专用模型配置ID及可选的头像地址 `avatar`；不修改当前Web人格 |
-| `ctx.personas.get?/create?` | 可选新增（调用前用 `typeof` 检测，旧宿主没有）：`get(id)` 读取 `{id,name,prompt,avatarPngBase64}`（`avatarPngBase64` 是该人格的有效头像 PNG base64，未设置自定义头像时返回工作空间默认头像 512×768；不返回模型、权限或本地修订号）；`create({name,prompt,avatarPngBase64?})` 新建人格并返回同样的最小结构（不切换当前Web人格、不改权限；`avatarPngBase64` 为 PNG、≤2 MiB，省略=不设置头像，界面显示默认头像） |
+| `ctx.personas.list()` | 读取人格ID、名称、专用模型配置ID；不修改当前Web人格 |
 | `ctx.personas.registerTransfer?(adapter)` | 登记[人格文件导入与导出](#人格文件导入与导出)回调，由主干控制台逐次确认。返回撤销登记的函数 |
 | `ctx.llm.chat({model,messages,signal?,...})` | 使用明确选择的对话模型配置ID，返回text/toolCalls/usage；不隐式添加人格、记忆或执行工具 |
 | `ctx.sessions.list()` | 已存在的未删除会话ID、名称、更新时间 |

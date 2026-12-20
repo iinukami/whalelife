@@ -158,17 +158,7 @@ export interface ChatReply {
 }
 export interface LLMAPI { chat(options: ChatOptions): Promise<ChatReply>; }
 
-export type PersonaChoice = { id: string; name: string; model: string | null; avatar?: string | null };
-/**
- * Minimal persona payload for plugin sharing: only the fields a card needs (no model, permission or local IDs beyond `id`).
- * `avatarPngBase64` is the effective avatar PNG (the workspace default avatar when the persona has no custom one).
- */
-export type PersonaDetail = { id: string; name: string; prompt: string; avatarPngBase64?: string | null };
-export type PersonaCreateInput = {
-  name: string; prompt: string;
-  /** Optional avatar as a PNG (base64, no data: prefix); max 2 MiB. */
-  avatarPngBase64?: string | null;
-};
+export type PersonaChoice = { id: string; name: string; model: string | null };
 export type PersonaTransferFile = { filename: string; bytes: Uint8Array };
 export type PersonaDraft = { name: string; prompt: string };
 /** A file adapter, not a grant. Only the host console can start a transfer. */
@@ -182,9 +172,6 @@ export interface PersonaTransferAdapter {
 }
 export interface PersonasAPI {
   list(): PersonaChoice[];
-  /** Optional additions (feature-detect with typeof on older hosts). */
-  get?(id: string): Promise<PersonaDetail>;
-  create?(input: PersonaCreateInput): Promise<PersonaDetail>;
   /** Optional on older hosts. One adapter per plugin instance. */
   registerTransfer?(adapter: PersonaTransferAdapter): () => void;
 }

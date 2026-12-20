@@ -22,7 +22,7 @@ const adapter = (id: string) => `export function apply(ctx) {
   for (const api of [ctx.personas, service]) {
     if (typeof api.registerTransfer !== "function" || !api.list().some(p => p.id === "one"))
       throw Error("missing personas API");
-    for (const key of ["grant", "confirm", "savePersona", "importPersona"])
+    for (const key of ["get", "create", "grant", "confirm", "savePersona", "importPersona"])
       if (api[key] !== undefined) throw Error("unrestricted persona method " + key);
   }
   const calls = [];
