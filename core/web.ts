@@ -182,6 +182,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
     "memory.js",
     "context.js",
     "extensions.js",
+    "avatar-image.js",
+    "default-avatar.png",
   ]);
   const loginToken = (req: IncomingMessage) =>
     (req.headers.cookie ?? "").match(/(?:^|; )whale=([a-f0-9]+)/)?.[1] ?? "";
@@ -249,7 +251,9 @@ export async function startWeb(config: any, services: any, runtime: any) {
         res.writeHead(200, {
           "Content-Type": asset.endsWith(".css")
             ? "text/css; charset=utf-8"
-            : "text/javascript; charset=utf-8",
+            : asset.endsWith(".png")
+              ? "image/png"
+              : "text/javascript; charset=utf-8",
           "Cache-Control": "no-cache",
           "X-Content-Type-Options": "nosniff",
         });
@@ -656,12 +660,19 @@ export async function startWeb(config: any, services: any, runtime: any) {
         return send(200, await services.memoryAdmin.backup());
       if (req.method === "POST" && memoryUrl.pathname === "/api/memory/restore")
         return send(200, await services.memoryAdmin.restore(await body(req)));
+      if (req.method === "GET" && req.url?.startsWith("/api/persona/avatar?")) {
+        const id = new URL(req.url, access.localUrl).searchParams.get("id");
+        const avatar = id ? await services.personaFiles.avatar(id) : null;
+        if (!avatar) return send(404, { error: "头像不存在" });
+        res.writeHead(200, { "Content-Type": "image/png", "Content-Length": avatar.bytes.length, "Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff" });
+        return res.end(avatar.bytes);
+      }
       if (req.method === "GET" && req.url?.startsWith("/api/persona?")) {
         const id = new URL(req.url, access.localUrl).searchParams.get("id");
         return send(200, await services.personaFiles.get(id));
       }
       if (req.method === "POST" && req.url === "/api/persona/config")
-        return send(200, await savePersona(await body(req)));
+        return send(200, await savePersona(await body(req, 4 * 1024 * 1024)));
       if (req.method === "POST" && req.url === "/api/persona") {
         const input = await body(req);
         const snapshot = services.modelConfig.snapshot();

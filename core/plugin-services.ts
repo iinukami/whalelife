@@ -24,7 +24,8 @@ export function pluginServices(config: any, modelConfig: ModelConfig, sessions: 
         .map((m: any) => ({ id: m.id, name: m.name, model: m.model, type: m.type, provider: m.provider, context_window: m.context_window,
           callable: m.type === "chat" && snapshot.providers.find((p: { id: string; protocol: string }) => p.id === m.provider)?.protocol === "openai-compatible" }));
     }, connection(id: string) { return modelConfig.connection(id); } } satisfies ModelsAPI,
-    personas: { list(): PersonaChoice[] { return modelConfig.snapshot().personas; } },
+    // Plugins only receive the documented id/name/model fields; UI-only fields such as avatar stay in the host.
+    personas: { list(): PersonaChoice[] { return modelConfig.snapshot().personas.map(({ id, name, model }: PersonaChoice) => ({ id, name, model })); } },
     sessions: { plugin(owner: string, signal: AbortSignal): SessionAPI {
       const queueScope = {};
       const isolatedQueueScope = {};
