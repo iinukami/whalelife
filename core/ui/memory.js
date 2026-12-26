@@ -5,6 +5,7 @@
 import { api, escapeHTML as e, viewedSession, sessionName } from "./api.js";
 import { icon } from "./icons.js";
 import { renderContextPanel, bindContextSettings, DEFAULT_DIARY_LIMIT } from "./context.js";
+import { mountStarmap } from "./starmap.js";
 const bytes = (n) =>
   n < 1024
     ? `${n} B`
@@ -80,18 +81,17 @@ export async function loadMemory(app, { knowledgeOnly = false } = {}) {
         ? Promise.resolve(null)
         : tab === "local-facts"
           ? api("/api/memory/local-facts?id=" + encodeURIComponent(session))
-          : ["knowledge", "spaces"].includes(tab)
+          : tab === "spaces"
+            ? api("/api/memory/starmaps")
+          : tab === "knowledge"
             ? api(
                 "/api/memory/knowledge?" +
                   new URLSearchParams({
                     id: session,
-                    query:
-                      tab === "knowledge" ? app.state.knowledgeQuery || "" : "",
-                    archived: String(
-                      tab === "knowledge" && !!app.state.knowledgeArchived,
-                    ),
-                    offset: String(tab === "knowledge" ? offset : 0),
-                    limit: String(tab === "knowledge" ? limit : KNOWLEDGE_PAGE_SIZE),
+                    query: app.state.knowledgeQuery || "",
+                    archived: String(!!app.state.knowledgeArchived),
+                    offset: String(offset),
+                    limit: String(limit),
                   }),
               )
             : api("/api/memory/" + tab),
@@ -196,7 +196,7 @@ function renderTab(app, tab) {
     }`;
   }
   if (tab === "knowledge") return renderKnowledge(s, data);
-  if (tab === "spaces") return renderSpaces(s, data);
+  if (tab === "spaces") return `<div data-starmap-root></div>`;
   if (tab === "facts")
     return `<div class="panel-header"><div><h2>共享事实</h2><p>每行一条事实，保存后用于下一轮对话。与所有人格共享；仅你可以编辑，AI 只读。</p></div><button class="btn small" data-facts-dedupe>去除重复行</button></div><textarea id="memory-facts" aria-label="共享事实内容" rows="14" spellcheck="false">${e(s.memoryFactsDraft)}</textarea><div class="row memory-actions"><small id="facts-state">编辑后点击保存；不会自动改写。</small><div class="spacer"></div><button class="btn" data-facts-reload>重新读取</button><button class="btn primary" data-facts-save>保存事实</button></div>`;
   if (tab === "sessions") {
@@ -742,6 +742,11 @@ export function bindMemory(app) {
           true,
         )),
   );
+  const starmapRoot = root.querySelector("[data-starmap-root]");
+  if (starmapRoot) {
+    if (!s.memoryLoading && !s.memoryError && s.memoryLoadedTab === "spaces") mountStarmap(app, starmapRoot);
+    return;
+  }
   if (
     !s.memoryLoading &&
     !s.memoryError &&

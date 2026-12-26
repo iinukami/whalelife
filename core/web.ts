@@ -198,6 +198,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
     "personas.js",
     "persona-transfer.js",
     "memory.js",
+    "starmap.js",
+    "starmap.css",
     "context.js",
     "extensions.js",
   ]);
@@ -752,6 +754,42 @@ export async function startWeb(config: any, services: any, runtime: any) {
           200,
           await services.memoryEngine.createSpace((await body(req)).name),
         );
+      const starmaps = services.memoryStarmap;
+      if (starmaps && memoryUrl.pathname.startsWith("/api/memory/starmaps")) {
+        if (req.method === "GET") {
+          const viewer = memoryUrl.searchParams.get("viewerSession") || "__console__";
+          if (memoryUrl.pathname === "/api/memory/starmaps") return send(200, await starmaps.listMaps());
+          if (memoryUrl.pathname === "/api/memory/starmaps/spaces") return send(200, await starmaps.listSpaces());
+          if (memoryUrl.pathname === "/api/memory/starmaps/sessions") return send(200, await starmaps.listSessions());
+          if (memoryUrl.pathname === "/api/memory/starmaps/suggestions") return send(200, await starmaps.listSuggestions());
+          if (memoryUrl.pathname === "/api/memory/starmaps/detail")
+            return send(200, await starmaps.getMap(memoryUrl.searchParams.get("id") || "", viewer));
+          if (memoryUrl.pathname === "/api/memory/starmaps/space-detail")
+            return send(200, await starmaps.getSpaceOverview(memoryUrl.searchParams.get("spaceId") || "", viewer));
+          return send(404, { error: "星图接口不存在" });
+        }
+        if (req.method === "POST") {
+          const input = await body(req, 131072);
+          const tab = String(input.tab || "");
+          if (memoryUrl.pathname === "/api/memory/starmaps/preview") return send(200, await starmaps.previewConfirm(input, tab));
+          if (memoryUrl.pathname === "/api/memory/starmaps/confirm") return send(200, await starmaps.confirmAction(input, tab));
+          if (memoryUrl.pathname === "/api/memory/starmaps/cancel") return send(200, await starmaps.cancelConfirm(input, tab));
+          if (memoryUrl.pathname === "/api/memory/starmaps/create") return send(200, await starmaps.createMap(input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/update") return send(200, await starmaps.updateMap(input.id, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/delete") return send(200, await starmaps.deleteMap(input.id, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/regenerate") return send(200, await starmaps.regenerateMap(input.id, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/dedupe") return send(200, await starmaps.dedupeNodes(input.id, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/node/add") return send(200, await starmaps.addNode(input.mapId, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/node/update") return send(200, await starmaps.updateNode(input.mapId, input.nodeId, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/node/remove") return send(200, await starmaps.removeNode(input.mapId, input.nodeId, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/node/review") return send(200, await starmaps.reviewNode(input.mapId, input.nodeId));
+          if (memoryUrl.pathname === "/api/memory/starmaps/edge/add") return send(200, await starmaps.addEdge(input.mapId, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/edge/update") return send(200, await starmaps.updateEdge(input.mapId, input.edgeId, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/edge/remove") return send(200, await starmaps.removeEdge(input.mapId, input.edgeId, input));
+          if (memoryUrl.pathname === "/api/memory/starmaps/suggestion/dismiss") return send(200, await starmaps.dismissSuggestion(input.id));
+        }
+        return send(405, { error: "不支持的星图请求方法" });
+      }
       if (req.method === "GET" && memoryUrl.pathname === "/api/session/context")
         return send(
           200,
@@ -1054,6 +1092,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
           {
             error: error.message,
             ...(Array.isArray(error.rolledBack) ? { rolledBack: error.rolledBack } : {}),
+            ...(error.retryable === true ? { retryable: true } : {}),
           },
         );
       else res.end();

@@ -143,8 +143,10 @@ test("search, archive filter and viewed-session changes reset the page while spa
   assert.equal(app.state.memoryLoadedSession, "other"); assert.equal(app.state.session, "active");
   app.state.memoryTab = "spaces"; app.state.knowledgeOffset = 75; calls.length = 0;
   await loadMemory(app);
-  const spaces = calls.find(url => url.pathname === "/api/memory/knowledge")!;
-  assert.deepEqual(Object.fromEntries(spaces.searchParams), { id: "other", query: "", archived: "false", offset: "0", limit: "25" });
+  // The shared-spaces tab now mounts the starmap/list overlay on an independent endpoint.
+  const spaces = calls.find(url => url.pathname === "/api/memory/starmaps")!;
+  assert.ok(spaces, "spaces tab requests its own overlay data");
+  assert.equal(calls.some(url => url.pathname === "/api/memory/knowledge"), false);
 });
 
 test("late pages and errors cannot overwrite a newer search or another viewed session", async t => {

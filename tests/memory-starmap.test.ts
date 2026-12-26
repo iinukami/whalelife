@@ -1,0 +1,402 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { Memory } from "../core/memory.ts";
+import { MemoryEngine } from "../core/memory-engine.ts";
+import { MemoryStarmap } from "../core/memory-starmap.ts";
+import { registerStarmapTools } from "../core/memory-starmap-tools.ts";
+import { layoutStarMap, selectSeedCandidates, type SeedCandidate } from "../core/memory-starmap-scene.ts";
+import { contextPolicy } from "../core/session-context.ts";
+import { Tools } from "../core/tools.ts";
+import { boot } from "../core/index.ts";
+import { temporaryDirectory } from "./temporary-directory.ts";
+
+const TAB_A = "a".repeat(32);
+const TAB_B = "b".repeat(32);
+
+async function fixture(t: TestContext) {
+  const root = await temporaryDirectory("whale-starmap-v1-");
+  const logger: any = { info() {}, warn() {}, error() {} };
+  const memory = new Memory(join(root, "memory"), logger);
+  await memory.init();
+  const engine = new MemoryEngine(memory);
+  const starmaps = new MemoryStarmap({ memory, engine });
+  const tools = new Tools(logger);
+  registerStarmapTools(tools, starmaps);
+  t.after(async () => { await memory.queue; });
+
+  await memory.saveSessionMeta("sessA", { name: "Alpha会话" });
+  await memory.saveSessionMeta("sessB", { name: "Beta会话" });
+  await memory.saveSessionMeta("sessC", { name: "Gamma会话" });
+  const rA = await engine.record("sessA", { kind: "episode", text: "琥珀色星空投影仪放在书房第二层书架", source: "user" });
+  const rA2 = await engine.record("sessA", { kind: "episode", text: "周末去海边灯塔看日出的约定已经定好", source: "user" });
+  const rB = await engine.record("sessB", { kind: "episode", text: "北境极光观测站寄来的明信片收到了", source: "user" });
+  const rC = await engine.record("sessC", { kind: "episode", text: "私人旅行计划只保存在Gamma会话里", source: "user" });
+  const space = await engine.createSpace("家庭共享空间");
+  const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
+  await engine.settings("sessA", defaults, [space.id]);
+  await engine.settings("sessB", defaults, [space.id]);
+  await engine.settings("sessC", defaults, [space.id]);
+  await engine.change("sessA", rA.id, "share", space.id);
+  await engine.change("sessA", rA2.id, "share", space.id);
+  await engine.change("sessB", rB.id, "share", space.id);
+  return { root, memory, engine, starmaps, tools, space, rA, rA2, rB, rC };
+}
+
+async function engineSpaceRefs(starmaps: MemoryStarmap, spaceId: string) {
+  const raw = JSON.parse(await readFile(join(starmaps["memory"].root, "shared", "spaces.json"), "utf8"));
+  return raw.spaces.find((s: any) => s.id === spaceId).refs;
+}
+
+test("seed selection and 3D layout are deterministic for identical inputs and distinct across seeds/queries", () => {
+  const nouns = ["蓝鲸", "珊瑚", "灯塔", "松果", "琥珀", "银杏", "白鹭", "陨石", "竹筏", "铜铃", "苔藓", "萤火", "冰川", "瀑布", "沙滩", "火山", "麦田", "竹林", "雪原", "海岛"];
+  const verbs = ["漂浮在", "收藏于", "生长在", "闪烁于", "埋藏在", "回响于", "出现在", "停驻在", "映照着", "伴随着"];
+  const places = ["清晨窗台", "远山溪谷", "深夜书房", "南方小镇", "雨后街道", "海边灯塔", "林间空地", "旧日庭院", "静谧湖畔", "屋顶花园"];
+  const pool: SeedCandidate[] = Array.from({ length: 60 }, (_, i) => {
+    const a = nouns[i % nouns.length], b = verbs[i % verbs.length], c = places[(i * 7 + Math.floor(i / 20)) % places.length];
+    const topicPrefix = i < 30 ? "桂花乌龙香气记忆：" : i < 45 ? "代码部署排错记录：" : "日常饮食起居片段：";
+    return {
+      refType: "record",
+      session: i % 2 ? "sessA" : "sessB",
+      refId: "rec_" + i,
+      label: "标签" + i,
+      text: `${topicPrefix}${a}${b}${c}，编号零${i}的独立细节`,
+      kind: "event",
+      tags: [],
+      weight: 3,
+      ts: new Date(1700000000000 + i * 3600000).toISOString(),
+      status: "active",
+    };
+  });
+  const a = selectSeedCandidates({ pool, query: "桂花乌龙", seed: "秋分", targetCount: 12 });
+  const shuffled = [...pool].reverse();
+  const b = selectSeedCandidates({ pool: shuffled, query: "桂花乌龙", seed: "秋分", targetCount: 12 });
+  assert.deepEqual(a.candidates.map((x) => x.refId), b.candidates.map((x) => x.refId));
+  assert.equal(a.candidates.length, 12);
+  assert.ok(a.candidates.slice(0, 4).every((c) => c.text.includes("桂花乌龙")));
+
+  const otherSeed = selectSeedCandidates({ pool, query: "桂花乌龙", seed: "冬至", targetCount: 12 });
+  assert.notDeepEqual(a.candidates.map((x) => x.refId), otherSeed.candidates.map((x) => x.refId));
+
+  const stratifiedA = selectSeedCandidates({ pool, seed: "alpha", targetCount: 20 });
+  const stratifiedB = selectSeedCandidates({ pool, seed: "beta", targetCount: 20 });
+  assert.equal(stratifiedA.candidates.length, 20);
+  assert.notDeepEqual(stratifiedA.candidates.map((x) => x.refId).sort(), stratifiedB.candidates.map((x) => x.refId).sort());
+
+  const nodes = stratifiedA.candidates.map((item, idx) => ({
+    id: "st_" + String(idx).padStart(8, "0"),
+    refType: "record" as const,
+    session: item.session,
+    refId: item.refId,
+    label: item.label,
+    cluster: "工作学习",
+    kind: item.kind,
+    tags: [],
+    weight: 3,
+    pinned: false,
+    source: "auto" as const,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  }));
+  const doc = { id: "map_abcdefghijkl", seed: "alpha", nodes, edges: [] };
+  assert.deepEqual(layoutStarMap(doc), layoutStarMap(doc));
+  assert.deepEqual(layoutStarMap(doc), layoutStarMap({ ...doc, nodes: [...doc.nodes].reverse() }));
+  assert.notDeepEqual(layoutStarMap(doc), layoutStarMap({ ...doc, seed: "beta" }));
+});
+
+test("existing shared space is inherited directly: map stores references only, graph/list stay in sync", async (t) => {
+  const { starmaps, engine, space, rA, rA2, rB } = await fixture(t);
+  const beforeVersion = await engine.spaceDataVersion();
+  const created = await starmaps.createMap({ spaceId: space.id, name: "家庭星图", seed: "2026-冬至", targetCount: 10 });
+  assert.equal(created.spaceId, space.id);
+  assert.ok(created.nodeCount >= 1);
+  assert.equal(await engine.spaceDataVersion(), beforeVersion, "creating a visualization map must not alter shared authorizations");
+
+  const doc = JSON.parse(await readFile(join(starmaps["memory"].root, "starmaps", "maps", created.id + ".json"), "utf8"));
+  assert.equal(doc.spaceId, space.id);
+  assert.ok(!JSON.stringify(doc).includes("琥珀色星空投影仪"), "no cached memory body in map file");
+  assert.ok(doc.nodes.every((n: any) => n.refType === "record" && typeof n.refId === "string" && !("text" in n) && !("confirmed" in n)));
+  assert.ok(doc.edges.every((e: any) => !("confirmed" in e) && !("authorize" in e)));
+  assert.equal((await starmaps.listSpaces()).find((s: any) => s.id === space.id)?.maps.length, 1);
+
+  const overview = await starmaps.getSpaceOverview(space.id);
+  assert.equal(overview.space.refCount, 3);
+  assert.equal(overview.entries.length, 3);
+  assert.deepEqual(overview.members.sort(), ["sessA", "sessB", "sessC"]);
+  assert.ok(overview.entries.some((entry: any) => entry.session === "sessB" && entry.record === rB.id));
+  assert.ok(overview.entries.some((entry: any) => entry.onMap && entry.session === "sessA" && entry.record === rA.id));
+  const consoleMap = await starmaps.getMap(created.id);
+  assert.ok(consoleMap.live[consoleMap.nodes.find((n: any) => n.refId === rA.id)!.id].text.includes("琥珀色星空投影仪"));
+  assert.ok(consoleMap.live[consoleMap.nodes.find((n: any) => n.refId === rA2.id)!.id].text.length > 0);
+  assert.deepEqual(await starmaps.getConfig(), { version: 1, overlayOnly: true, nativeRecall: true });
+});
+
+test("model tools are read-only + suggestions only; get filters bodies per calling session", async (t) => {
+  const { starmaps, tools, space, rA, rC } = await fixture(t);
+  const created = await starmaps.createMap({ spaceId: space.id, seed: "auth", targetCount: 10 });
+  const mapId = created.id;
+  const viewer = (id: string, extra: any = {}) => ({ id, permission: "ask", ...extra });
+  const call = async (args: any, session: any) => {
+    const res = await tools.call("manage_starmap", args, session);
+    if (!res.ok) throw Error(String(res.result));
+    return res.result;
+  };
+
+  const listed = await call({ action: "list" }, viewer("sessA"));
+  assert.equal(listed.maps.length, 1);
+  assert.equal(listed.config.nativeRecall, true);
+  assert.deepEqual(await call({ action: "list" }, viewer("sessA", { transientContext: true })), listed);
+
+  // No model parameter can authorize, revise, archive, or switch recall rules.
+  for (const args of [
+    { action: "add_edge", mapId, from: "st_1", to: "st_2", confirmed: true, authorize: true },
+    { action: "update_node", mapId, nodeId: "st_1", text: "覆盖正文", syncText: true },
+    { action: "add_node", mapId, session: "sessC", record: rC.id, text: "越权正文", syncRecord: true },
+    { action: "remove_node", mapId, nodeId: "st_1", archiveRecord: true },
+    { action: "set_recall_mode", recallMode: "starmap" },
+    { action: "confirm", ticket: "forged" },
+  ]) {
+    await assert.rejects(() => call(args, viewer("sessA")));
+  }
+
+  const asMember = await call({ action: "get", mapId }, viewer("sessA"));
+  assert.ok(asMember.nodes.find((n: any) => n.refId === rA.id).text.includes("琥珀色星空投影仪"));
+
+  // Adding a cross-session node to a map must not expose its body to unauthorized sessions.
+  const starmapFile = join(starmaps["memory"].root, "starmaps", "maps", mapId + ".json");
+  const doc = JSON.parse(await readFile(starmapFile, "utf8"));
+  doc.nodes.push({ id: "st_zzzzzzzz1111", refType: "record", session: "sessC", refId: rC.id, label: "未授权星", cluster: "生活片段", kind: "event", tags: [], weight: 3, pinned: false, source: "manual", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" });
+  await writeFile(starmapFile, JSON.stringify(doc));
+  const asOther = await call({ action: "get", mapId }, viewer("sessB"));
+  const unauthorized = asOther.nodes.find((n: any) => n.refId === rC.id);
+  assert.equal(unauthorized.unauthorized, true);
+  assert.equal(unauthorized.text, undefined, "unauthorized star must never carry cached body text");
+  assert.ok(!JSON.stringify(asOther).includes("私人旅行计划"), "private body never leaks through manage_starmap get");
+
+  const suggestion = await call({ action: "suggest_share", mapId, spaceId: space.id, refs: [{ session: "sessC", record: rC.id }], reason: "这段旅行计划也许对家庭空间有用" }, viewer("sessC"));
+  assert.equal(suggestion.ok, true);
+  const pending = await starmaps.listSuggestions();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].fromSession, "sessC");
+  assert.ok(!JSON.stringify(pending).includes("私人旅行计划"), "suggestions store references and reason only");
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).length, 3, "suggestion changed no authorization");
+  await assert.rejects(() => call({ action: "suggest_share", spaceId: space.id, refs: [{ session: "sessC", record: rC.id }], reason: "临时" }, viewer("sessC", { transientContext: true })));
+});
+
+test("one-time confirmation tickets: cancel, replay and stale versions all fail", async (t) => {
+  const { starmaps, engine, space, rC } = await fixture(t);
+  await engine.change("sessC", rC.id, "share", space.id);
+  const input = { action: "unshare", spaceId: space.id, refs: [{ session: "sessC", record: rC.id }] };
+
+  const preview1 = await starmaps.previewConfirm(input, TAB_A);
+  assert.equal(preview1.action, "unshare");
+  assert.deepEqual(preview1.losesAccess.sort(), ["sessA", "sessB", "sessC"]);
+  assert.ok(preview1.records.some((r: any) => r.text.includes("私人旅行计划")));
+  const payload1 = { tab: TAB_A, ticket: preview1.ticket, action: input.action, target: preview1.target };
+  assert.equal((await starmaps.cancelConfirm(payload1, TAB_A)).ok, true);
+  await assert.rejects(() => starmaps.confirmAction(payload1, TAB_A), (e: any) => e.status === 409);
+
+  const preview2 = await starmaps.previewConfirm(input, TAB_A);
+  const payload2 = { tab: TAB_A, ticket: preview2.ticket, action: input.action, target: preview2.target };
+  const done = await starmaps.confirmAction(payload2, TAB_A);
+  assert.equal(done.applied, 1);
+  assert.ok(!(await engineSpaceRefs(starmaps, space.id)).some((r: any) => r.record === rC.id));
+  await assert.rejects(() => starmaps.confirmAction(payload2, TAB_A), (e: any) => e.status === 409, "ticket cannot be replayed");
+
+  // Another window changes data after preview -> 409 forces re-preview.
+  const preview3 = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessC", record: rC.id }] }, TAB_A);
+  await engine.change("sessC", rC.id, "share", space.id);
+  await assert.rejects(() => starmaps.confirmAction({ tab: TAB_A, ticket: preview3.ticket, action: "share", target: preview3.target }, TAB_A), (e: any) => e.status === 409);
+});
+
+test("two console windows conflict on tickets and map revisions", async (t) => {
+  const { starmaps, space, rC } = await fixture(t);
+  await starmaps.createMap({ spaceId: space.id, seed: "concurrent", targetCount: 5 });
+  const input = { action: "share", spaceId: space.id, refs: [{ session: "sessC", record: rC.id }] };
+  const pA = await starmaps.previewConfirm(input, TAB_A);
+  const pB = await starmaps.previewConfirm(input, TAB_B);
+  const resA = await starmaps.confirmAction({ tab: TAB_A, ticket: pA.ticket, action: input.action, target: pA.target }, TAB_A);
+  assert.equal(resA.ok, true);
+  await assert.rejects(() => starmaps.confirmAction({ tab: TAB_B, ticket: pB.ticket, action: input.action, target: pB.target }, TAB_B), (e: any) => e.status === 409);
+
+  const maps = await starmaps.listMaps();
+  const stale = await starmaps.updateMap(maps.maps[0].id, { name: "旧窗口改名", revision: maps.maps[0].revision });
+  await assert.rejects(() => starmaps.updateMap(stale.id, { name: "另一窗口改名", revision: maps.maps[0].revision }), (e: any) => e.status === 409);
+});
+
+test("failed unshare keeps the star visible and retryable; successful retry revokes authorization", async (t) => {
+  const { starmaps, engine, space, rA } = await fixture(t);
+  const created = await starmaps.createMap({ spaceId: space.id, seed: "revoke", targetCount: 10 });
+  const originalChange = engine.change.bind(engine);
+  let failOnce = true;
+  engine.change = async (id: string, recordId: string, action: string, spaceId?: string) => {
+    if (action === "unshare" && failOnce) { failOnce = false; throw Error("模拟撤回写入中断"); }
+    return originalChange(id, recordId, action, spaceId);
+  };
+  const input = { action: "unshare", spaceId: space.id, refs: [{ session: "sessA", record: rA.id }] };
+  const preview = await starmaps.previewConfirm(input, TAB_A);
+  const payload = { tab: TAB_A, ticket: preview.ticket, action: input.action, target: preview.target };
+  await assert.rejects(() => starmaps.confirmAction(payload, TAB_A), (e: any) => e.retryable === true);
+  assert.ok((await engineSpaceRefs(starmaps, space.id)).some((r: any) => r.record === rA.id), "authorization untouched when revoke fails");
+  const afterFail = await starmaps.getMap(created.id);
+  const nodeId = afterFail.nodes.find((n: any) => n.refId === rA.id)!.id;
+  assert.ok(nodeId, "star stays on graph when revoke fails");
+  assert.ok((await starmaps.getMap(created.id, "sessB")).live[nodeId].text.includes("琥珀色"), "other session can still read while revoke failed");
+
+  const retry = await starmaps.previewConfirm(input, TAB_A);
+  const res = await starmaps.confirmAction({ tab: TAB_A, ticket: retry.ticket, action: input.action, target: retry.target }, TAB_A);
+  assert.equal(res.applied, 1);
+  assert.ok(!(await engineSpaceRefs(starmaps, space.id)).some((r: any) => r.record === rA.id));
+  const afterRetry = await starmaps.getMap(created.id, "sessB");
+  assert.equal(afterRetry.live[nodeId].text, undefined, "revoked memory body is no longer readable by other sessions");
+  assert.equal(afterRetry.live[nodeId].sharedInSpace, false);
+});
+
+test("visual organization operations never alter shared-space authorizations", async (t) => {
+  const { starmaps, engine, space, rA, rA2, rB } = await fixture(t);
+  const created = await starmaps.createMap({ spaceId: space.id, seed: "visual", targetCount: 10 });
+  const version = await engine.spaceDataVersion();
+  const map = await starmaps.getMap(created.id);
+  const node = map.nodes.find((n: any) => n.refId === rA.id)!;
+  const other = map.nodes.find((n: any) => n.refId === rB.id)!;
+
+  const edited = await starmaps.updateNode(created.id, node.id, { label: "改过的星点标题", tags: ["星图标签"] });
+  assert.equal(edited.sharedRefsAffected, 0);
+  const edge = await starmaps.addEdge(created.id, { from: node.id, to: other.id, kind: "cause" });
+  assert.match(edge.impact, /不授予共享权限/);
+  if (edge.edgeId) {
+    const removedEdge = await starmaps.removeEdge(created.id, edge.edgeId);
+    assert.match(removedEdge.impact, /不影响共享授权/);
+  }
+  const removed = await starmaps.removeNode(created.id, node.id);
+  assert.equal(removed.sharedRefsAffected, 0);
+  assert.equal((await starmaps.getMap(created.id)).nodes.some((n: any) => n.id === node.id), false, "removed star leaves no visual node");
+  const deduped = await starmaps.dedupeNodes(created.id);
+  assert.equal(deduped.sharedRefsAffected, 0);
+  const regenerated = await starmaps.regenerateMap(created.id, { seed: "visual-2", targetCount: 10 });
+  assert.equal(regenerated.sharedRefsAffected, 0);
+  assert.equal(await engine.spaceDataVersion(), version);
+  assert.deepEqual((await engineSpaceRefs(starmaps, space.id)).map((r: any) => r.record).sort(), [rA.id, rA2.id, rB.id].sort());
+  const deleted = await starmaps.deleteMap(created.id);
+  assert.equal(deleted.sharedRefsAffected, 0);
+  assert.equal(await engine.spaceDataVersion(), version);
+});
+
+test("confirmed revise is separated from star metadata and keeps original chat immutable", async (t) => {
+  const { starmaps, memory, engine, space, rA } = await fixture(t);
+  await starmaps.createMap({ spaceId: space.id, seed: "revise", targetCount: 10 });
+  const updated = await starmaps.updateNode((await starmaps.listMaps()).maps[0].id, "", {}).catch((e: any) => e.message);
+  assert.match(String(updated), /星点不存在/);
+
+  const preview = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rA.id, text: "琥珀色星空投影仪已移到客厅" }, TAB_A);
+  assert.match(preview.warning, /日记/);
+  assert.equal(preview.proposedText, "琥珀色星空投影仪已移到客厅");
+  const res = await starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: "revise", target: preview.target }, TAB_A);
+  assert.equal(res.originalMemoryRevised, true);
+  assert.equal((await engine.state("sessA")).records.find((r: any) => r.id === rA.id).text, "琥珀色星空投影仪已移到客厅");
+
+  await memory.appendEvent({ session: "sessA", type: "message", role: "user", text: "这是一条原始聊天消息正文", ts: new Date().toISOString() });
+  const chatRow = (await memory.readSession("sessA")).find((r: any) => r.type === "message" && r.text.includes("原始聊天"));
+  await assert.rejects(engine.revise("sessA", chatRow.id, "试图改写原话"), /原始聊天消息不可改写/);
+});
+
+test("phase 1 has no second recall rule or session recall_mode", async (t) => {
+  const { engine, starmaps } = await fixture(t);
+  assert.equal((starmaps as any).recall, undefined);
+  assert.equal((engine as any).starmapRecall, undefined);
+  assert.equal("recall_mode" in contextPolicy({}, {}), false);
+  const traced = await engine.search("sessA", "琥珀色星空投影仪", { persistTrace: false });
+  assert.equal((traced.trace as any).mode, undefined);
+  assert.ok(traced.items.some((item: any) => item.text.includes("琥珀色星空投影仪")));
+});
+
+test("full host boot: auth, static assets, ticket HTTP flow, native recall, backup/restore and rollback", async (t) => {
+  const root = await temporaryDirectory("whale-starmap-boot-");
+  const configDir = join(root, "config");
+  await mkdir(configDir, { recursive: true });
+  await writeFile(join(configDir, "config.json"), JSON.stringify({
+    web: { host: "127.0.0.1", port: 0, password: "starmap-test-password" },
+    log: { level: "error" },
+    providers: [{ id: "syn", name: "Syn", enabled: true, protocol: "openai-compatible",
+      base_url: "http://127.0.0.1:1/v1", api_key: "", timeout_seconds: 2 }],
+    models: [{ id: "syn-chat", name: "Syn chat", model: "syn-chat", provider: "syn",
+      type: "chat", enabled: true, context_window: 262144, parameters: { max_tokens: 1024 } }],
+    model_bindings: { chat: "syn-chat" },
+    personas: { syn: { name: "测试人格", file: "memory/personas/syn.md", model: "syn-chat", permission: "off" } },
+    channels: { web: { persona: "syn", permission: "off" } },
+    memory: { root: "memory", diary_enabled: false, recall_tokens: 1500 },
+  }));
+  const app: any = await boot(root);
+  t.after(async () => { await app.close(); });
+  const url = "http://127.0.0.1:" + app.web.server.address().port;
+
+  assert.equal((await fetch(url + "/api/memory/starmaps")).status, 401);
+  const login = await fetch(url + "/api/login", { method: "POST", body: JSON.stringify({ password: "starmap-test-password" }) });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie")!.split(";")[0];
+  const get = (p: string) => fetch(url + p, { headers: { Cookie: cookie } });
+  const post = (p: string, body: any) => fetch(url + p, { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+  assert.equal((await get("/ui/starmap.js")).status, 200);
+  assert.equal((await get("/ui/starmap.css")).status, 200);
+  assert.match(await (await get("/ui/starmap.js")).text(), /共享空间管理/);
+  assert.match(await (await get("/ui/memory.js")).text(), /共享空间/);
+
+  await app.memory.saveSessionMeta("sessA", { name: "Alpha会话" });
+  await app.memory.saveSessionMeta("sessB", { name: "Beta会话" });
+  const rA = await app.memoryEngine.record("sessA", { kind: "episode", text: "琥珀色星空投影仪放在书房第二层", source: "user" });
+  const rB = await app.memoryEngine.record("sessB", { kind: "episode", text: "北境极光观测站寄来的明信片收到了", source: "user" });
+  const space = await app.memoryEngine.createSpace("家庭空间");
+  const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
+  await app.memoryEngine.settings("sessA", defaults, [space.id]);
+  await app.memoryEngine.settings("sessB", defaults, [space.id]);
+  await app.memoryEngine.change("sessA", rA.id, "share", space.id);
+  await app.memoryEngine.change("sessB", rB.id, "share", space.id);
+
+  const createRes = await post("/api/memory/starmaps/create", { spaceId: space.id, name: "家庭星图", seed: "boot-seed", targetCount: 10 });
+  assert.equal(createRes.status, 200, await createRes.clone().text());
+  const created = await createRes.json();
+  assert.equal(created.spaceId, space.id);
+  const overview = await (await get("/api/memory/starmaps/space-detail?spaceId=" + space.id)).json();
+  assert.equal(overview.entries.length, 2);
+
+  const tab = "c".repeat(32);
+  const previewRes = await post("/api/memory/starmaps/preview", { tab, action: "unshare", spaceId: space.id, refs: [{ session: "sessB", record: rB.id }] });
+  assert.equal(previewRes.status, 200, await previewRes.clone().text());
+  const preview = await previewRes.json();
+  const confirmRes = await post("/api/memory/starmaps/confirm", { tab, ticket: preview.ticket, action: "unshare", target: preview.target });
+  assert.equal(confirmRes.status, 200, await confirmRes.clone().text());
+  assert.equal((await (await get("/api/memory/starmaps/space-detail?spaceId=" + space.id)).json()).entries.length, 1);
+
+  // Native recall remains unchanged: the unshared cross-session memory is never injected.
+  const captured: string[] = [];
+  app.llm.chat = async (request: any) => {
+    captured.push(JSON.stringify(request.messages));
+    return { text: "收到", toolCalls: [], finish_reason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 } };
+  };
+  app.modelConfig.listModels = async () => { throw Error("no model discovery"); };
+  await app.sessions.chat("sessA", "琥珀色星空投影仪在哪里", () => {});
+  assert.ok(captured.at(-1)!.includes("琥珀色星空投影仪"));
+  assert.equal(captured.at(-1)!.includes("北境极光观测站"), false);
+
+  assert.ok(app.tools.list().some((t: any) => t.function.name === "manage_starmap"));
+
+  const backupRes = await post("/api/memory/backup", {});
+  assert.equal(backupRes.status, 200);
+  const backup = await backupRes.json();
+  await post("/api/memory/starmaps/update", { id: created.id, name: "备份后改名", revision: created.revision });
+  const restoreRes = await post("/api/memory/restore", { id: backup.id });
+  assert.equal(restoreRes.status, 200, await restoreRes.clone().text());
+  assert.equal((await (await get("/api/memory/starmaps/detail?id=" + created.id)).json()).name, "家庭星图");
+
+  // Rolling back to an older host that ignores starmaps/ leaves shared authorizations intact.
+  const spacesPath = join(app.memory.root, "shared", "spaces.json");
+  const beforeRollback = await readFile(spacesPath, "utf8");
+  await rm(join(app.memory.root, "starmaps"), { recursive: true, force: true });
+  assert.equal(await readFile(spacesPath, "utf8"), beforeRollback);
+});

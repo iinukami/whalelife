@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 const { renderMemory, bindMemory, loadMemory } = await import(
   new URL("../core/ui/memory.js", import.meta.url).href
 );
@@ -375,7 +376,7 @@ test("joining a space does not submit a first budget choice or replay an old unl
   assert.deepEqual(app.errors, []);
 });
 
-test("shared spaces show explicit membership without implying local facts are shared", () => {
+test("shared spaces tab mounts the starmap overlay and keeps explicit-membership guidance", async () => {
   const app = fixture("spaces");
   app.state.memoryDetails = {
     spaces: [
@@ -385,10 +386,11 @@ test("shared spaces show explicit membership without implying local facts are sh
     memberships: ["b"],
   };
   const html = renderMemory(app);
-  assert.match(html, /data-space-toggle="a" data-space-joined="false"/);
-  assert.match(html, /data-space-toggle="b" data-space-joined="true"/);
-  assert.match(html, /独立事实不会自动共享/);
-  assert.match(html, /退出只改变所选会话的检索范围/);
+  assert.match(html, /data-starmap-root/);
+  const starmap = await readFile(new URL("../core/ui/starmap.js", import.meta.url), "utf8");
+  assert.match(starmap, /独立事实不会自动共享/);
+  assert.match(starmap, /退出只改变所选会话的检索范围/);
+  assert.match(starmap, /原生召回生效中/);
 });
 
 test("session transcript previews one escaped projection before a reversible explicit confirmation", async t => {
