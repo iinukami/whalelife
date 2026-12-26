@@ -772,17 +772,47 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "discord",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "name": "Discord 文字聊天",
       "author": "Tawake1",
       "description": "在 Discord 私信、频道和讨论串中聊天，支持引用回复、绑定网页会话、暂停频道和可选识图。随包语音组件适用于 Windows x64 和 Linux x64（glibc）。",
       "repository": "https://github.com/Tawake1/whalelife-plugin-discord",
-      "installation": "https://github.com/Tawake1/whalelife-plugin-discord/blob/8b1514c1901882c52fbba3c041b73412fdc60896/README.md#安装",
+      "installation": "https://github.com/Tawake1/whalelife-plugin-discord/blob/da37c8acf91c63ba6d23c5e40d29eeafacaf4ba9/README.md#安装",
       "feedback": "https://github.com/Tawake1/whalelife-plugin-discord/issues",
       "dependencies": [],
       "collected": "2026-11-23",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "1.0.3",
+          "hostRange": "0.1.1",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "assetUrl": "https://github.com/Tawake1/whalelife-plugin-discord/releases/download/v1.0.3/discord-1.0.3.wlpkg.gz",
+          "sizeBytes": 6051017,
+          "sha256": "ec7519cd92bbda24e01324a3aa7239cf65e98e73c1fb899580e4edacc4192b58"
+        },
+        {
+          "version": "1.0.3",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "assetUrl": "https://github.com/Tawake1/whalelife-plugin-discord/releases/download/v1.0.3/discord-1.0.3.wlpkg.gz",
+          "sizeBytes": 6051017,
+          "sha256": "ec7519cd92bbda24e01324a3aa7239cf65e98e73c1fb899580e4edacc4192b58"
+        },
+        {
+          "version": "1.0.3",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {},
+          "assetUrl": "https://github.com/Tawake1/whalelife-plugin-discord/releases/download/v1.0.3/discord-1.0.3.wlpkg.gz",
+          "sizeBytes": 6051017,
+          "sha256": "ec7519cd92bbda24e01324a3aa7239cf65e98e73c1fb899580e4edacc4192b58"
+        },
         {
           "version": "1.0.2",
           "hostRange": "0.1.1",
@@ -2904,17 +2934,32 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "dafeiyu",
-      "version": "0.12.0",
+      "version": "0.16.1",
       "name": "鲸语·桌宠",
       "author": "zzs-awa",
       "description": "桌面立绘、气泡和文字对话，记忆与会话保存在 WhaleLife。首次启用从 GitHub 下载约 151 MiB 的 Electron。旧版若提示无法确认目录归属，请先更新 WhaleLife。",
       "repository": "https://github.com/zzs-awa/projects",
-      "installation": "https://github.com/zzs-awa/projects/blob/d388d94ca50db6edb1af090887bf9d558c79877d/README.md",
+      "installation": "https://github.com/zzs-awa/projects/blob/f017a2b897823804be755d6c3782ae7ff09314a9/README.md",
       "feedback": "https://github.com/zzs-awa/projects/issues",
       "dependencies": [],
       "collected": "2026-12-24",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.16.1",
+          "hostRange": "0.1.17",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/zzs-awa/projects/releases/download/v0.16.1/dafeiyu-0.16.1.wlpkg.gz",
+          "sizeBytes": 252541789,
+          "sha256": "c1b44f4bd11f42e5abdba9eebc457ca640aa993cea1a4e1b1971e6ec3ffe659e",
+          "dependencies": {},
+          "runtimePaths": [
+            "desktop/.user-data",
+            "desktop/logs",
+            "desktop/window.json"
+          ]
+        },
         {
           "version": "0.12.0",
           "hostRange": "0.1.17",
