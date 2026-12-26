@@ -100,6 +100,7 @@ export class Runtime {
       const pluginIdleMinutes = Number.isSafeInteger(record.hibernationIdleMinutes) ? record.hibernationIdleMinutes as number : null;
       return { id, state: active ? (sleep?.state ?? "running") : "inactive",
         eligible: !reason, reason, rssBytes: active ? (record.execution?.rssBytes ?? null) as number | null : null,
+        parent: (record.parent?.id as string | undefined) ?? null,
         idleMinutes: effectiveIdleMinutes(this.hibernation, id, pluginIdleMinutes ?? undefined),
         idleMode: this.hibernation.idleMinutesByPlugin[id]?.mode ?? "global",
         pluginIdleMinutes };
@@ -452,7 +453,14 @@ export class Runtime {
               };
               return sleep ? sleep.page(path, handler, entry, install) : install(handler);
             },
-            api: (path: string, handler: any) => { alive(); pin("注册了写入接口"); const dispose = value.registerPlugin(id, controller.signal, "POST", path, handler); return native.effect(() => dispose); },
+            api: (path: string, handler: any) => {
+              alive();
+              const install = (run: any) => {
+                const dispose = value.registerPlugin(id, controller.signal, "POST", path, run);
+                return native.effect(() => dispose);
+              };
+              return sleep ? sleep.api(path, handler, install) : install(handler);
+            },
           };
           const register = (mode: string) => (tool: any) => {
             alive();
@@ -710,17 +718,25 @@ export class Runtime {
         const hibernationDeclaration = pluginHibernationDeclaration(manifest.hibernation);
         if (isolated && hibernationDeclaration) {
           if (hibernationDeclaration.idleMinutes !== undefined) record.hibernationIdleMinutes = hibernationDeclaration.idleMinutes;
+
+          // 父插件开始停用或重载后（父级 controller 已取消），等待唤醒的子插件请求不再分发；
+          // 慢兄弟在清理时也不能例外。
+          const ancestorsValid = () => {
+            for (let at = (record as any).parent; at; at = at.parent)
+              if (at.controller?.signal.aborted || this.records.get(at.id) !== at) return false;
+            return true;
+          };
           const valid = () => !this.closing && !controller.signal.aborted && this.records.get(id) === record &&
-            this.pluginState.enabled(id);
+            this.pluginState.enabled(id) && ancestorsValid();
           record.hibernator = new PluginHibernation({
             valid,
             execution: () => record.execution,
             start: () => this.wakeQueue.run(controller.signal, async () => {
-              if (!valid()) throw Error("插件已停用");
+              if (!valid()) throw Object.assign(Error("插件已停用"), { status: 503 });
               const current = parse(await readFile(join(dir!, "plugin.yaml"), "utf8"));
               this.validateManifest(current, dir!, id);
               if (!isDeepStrictEqual(manifest, current)) throw Error("插件清单已变化，请重新加载插件");
-              if (!valid()) throw Error("插件已停用");
+              if (!valid()) throw Object.assign(Error("插件已停用"), { status: 503 });
               await startProcess();
             }),
             retire: async execution => {
@@ -730,7 +746,7 @@ export class Runtime {
             },
             fault: error => fault(error),
           });
-          if (parent || manifest.sub !== undefined) pin("存在父子插件关系");
+          if (manifest.sub !== undefined) pin("声明了子插件");
           if (manifest.optionalDepends?.length) pin("声明了可选服务");
         }
         const fault = (error: Error) => {

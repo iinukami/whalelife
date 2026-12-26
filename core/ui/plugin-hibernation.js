@@ -129,13 +129,15 @@ function settingsBody(data, names) {
   const choices = [], unavailable = [];
   const alwaysOn = new Set(data.alwaysOn);
   for (const plugin of data.plugins) {
-    const { id, eligible, reason } = plugin;
+    const { id, eligible, reason, parent } = plugin;
     const name = names.get(id);
     const title = name && name !== id ? `${e(name)} <code>${e(id)}</code>` : e(id);
+    // 子插件标一个「子插件」，一眼看出它不是顶层
+    const mark = parent ? ` <small class="hibernation-parent" title="子插件，属于 ${e(parent)}">子插件</small>` : "";
     if (eligible) {
-      choices.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}</span><label class="hibernation-always"><input type="checkbox" name="alwaysOn" value="${e(id)}" ${alwaysOn.has(id) ? "checked" : ""}><span>保持常驻</span></label></span>${idleControls(id, plugin, data)}</div>`);
+      choices.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}${mark}</span><label class="hibernation-always"><input type="checkbox" name="alwaysOn" value="${e(id)}" ${alwaysOn.has(id) ? "checked" : ""}><span>保持常驻</span></label></span>${idleControls(id, plugin, data)}</div>`);
     } else {
-      unavailable.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}</span><small class="pref-description">${e(reason || "当前不支持休眠")}</small></span></div>`);
+      unavailable.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}${mark}</span><small class="pref-description">${e(reason || "当前不支持休眠")}</small></span></div>`);
     }
   }
   return `<fieldset id="plugin-hibernation-options">

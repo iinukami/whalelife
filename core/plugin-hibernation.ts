@@ -100,6 +100,11 @@ export function effectiveIdleMinutes(settings: HibernationSettings, id: string, 
 // Forking many workers at once can stall unrelated RPCs on the host event loop.
 // One queue per runtime, one slot per shared wake, never per tool or page call.
 export const maxConcurrentWakes = 4;
+// 等唤醒结束后继续收请求体的上限；到点还没收完就照常交给处理器（它边读边处理）。
+const REQUEST_SETTLE_MS = 1000;
+// 读完最后一字节（complete）不等于客户端还在：客户端早已断开时，宿主常要下一轮 I/O 读才看到 RST。
+// 收完后再留一小段安静期，期间看到取消（signal 中止）就不把请求交给处理器。
+const REQUEST_QUIET_MS = 30;
 export class PluginWakeQueue {
   private active = 0;
   private waiting = new Set<() => void>();
@@ -136,6 +141,7 @@ export class PluginWakeQueue {
   }
 }
 
+const pluginStopped = () => Object.assign(Error("插件已停用"), { status: 503 });
 type Handler = (...args: any[]) => any;
 type Entry = { signature: unknown; handler?: Handler; dispose: () => void };
 type SleepHost = {
@@ -183,6 +189,9 @@ export class PluginHibernation {
   page(path: string, handler: Handler, entry: unknown, install: (handler: Handler) => () => void) {
     return this.register(["page", path, entry], handler, install);
   }
+  api(path: string, handler: Handler, install: (handler: Handler) => () => void) {
+    return this.register(["api", path], handler, install);
+  }
   private register(signature: unknown, handler: Handler, install: (proxy: Handler) => () => void) {
     if (this.stage === "waking") {
       const index = this.rebound++;
@@ -219,9 +228,9 @@ export class PluginHibernation {
       try {
         const signal = (args.length === 3 ? args[2] : args[1])?.signal;
         signal?.throwIfAborted();
-        if (this.stage !== "initial" && this.stage !== "running") await this.resume();
+        if (this.stage !== "initial" && this.stage !== "running") await this.waitForWake(signal, args[0]);
         signal?.throwIfAborted();
-        if (!this.host.valid()) throw Error("插件已停用");
+        if (!this.host.valid()) throw pluginStopped();
         const handler = this.entries[index].handler;
         if (!handler) throw Error("插件入口已失效");
         return await handler(...args);
@@ -230,6 +239,51 @@ export class PluginHibernation {
         --this.calls;
       }
     };
+  }
+
+  /**
+   * 等待唤醒时让宿主继续读请求体：套接字一停，客户端中途断开主机要等到有人读才看得到，
+   * 唤醒完成后会把已取消的请求照常交给处理器。读下的字节留在请求流里，处理器照常读。
+   */
+  private async waitForWake(signal: AbortSignal | undefined, input: any) {
+    const socket = input?.socket;
+    if (typeof input?.on !== "function" || typeof socket?.resume !== "function") return await this.resume();
+    const probe = () => {
+      try { if (!socket.destroyed && socket.isPaused?.()) socket.resume(); } catch {}
+    };
+    probe();
+    const timer = setInterval(probe, 50);
+    const stop = () => clearInterval(timer);
+    signal?.addEventListener("abort", stop, { once: true });
+    try { await this.resume(); } finally { stop(); signal?.removeEventListener("abort", stop); }
+    await this.settleRequest(signal, input, probe);
+  }
+
+  /**
+   * 唤醒等完了，请求体可能还没收完：这时客户端早就断开的话，宿主也要把余下的字节读进来才看得见。
+   * 收完或看见断开为止（有上限，慢传照旧交出去流式读）；断开后由调用方 throwIfAborted 拦下。
+   * 读缓冲一满、解析器就暂停套接字，所以每来一个 chunk 就马上再 resume 一次：6/8 MiB 待读数据
+   * 十几毫秒就收完（5 ms 一次的探测要 1 秒多，到点就会把请求交出去）。没有新字节时按 5 ms 歇着。
+   */
+  private async settleRequest(signal: AbortSignal | undefined, input: any, probe: () => void) {
+    const deadline = Date.now() + REQUEST_SETTLE_MS;
+    let waited = false;
+    let buffered = -1;
+    while (!signal?.aborted && input.complete === false && Date.now() < deadline) {
+      waited = true;
+      probe();
+      const length = typeof input.readableLength === "number" ? input.readableLength : undefined;
+      if (length === undefined || length === buffered) await new Promise(resolve => setTimeout(resolve, 5));
+      else { buffered = length; await new Promise(resolve => setImmediate(resolve)); }
+    }
+    // 刚读完最后一字节时客户端早就断开的话，断开要到下一轮 I/O 才会被看到（实测约 2 ms）：
+    // 收完后再留一段安静期，期间见到取消就走上面那条 abort 路，不再交给处理器。
+    if (!waited || signal?.aborted) return;
+    const quiet = Date.now() + REQUEST_QUIET_MS;
+    while (!signal?.aborted && Date.now() < quiet) {
+      probe();
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
   }
 
   async collect(now: number, allowed: () => boolean, idleMs: number) {
@@ -257,7 +311,7 @@ export class PluginHibernation {
   }
   async resume(): Promise<void> {
     if (this.stage === "sleeping-pending") await this.transition;
-    if (!this.host.valid()) throw Error("插件已停用");
+    if (!this.host.valid()) throw pluginStopped();
     if (this.stage === "sleeping") {
       this.stage = "waking";
       this.transition = this.wake();
@@ -268,7 +322,7 @@ export class PluginHibernation {
     try {
       this.rebound = 0;
       await this.host.start();
-      if (!this.host.valid()) throw Error("插件已停用");
+      if (!this.host.valid()) throw pluginStopped();
       if (this.pinned || this.rebound !== this.entries.length) throw Error("唤醒时插件入口不一致，请重新加载插件");
       this.started();
     } catch (error) {
