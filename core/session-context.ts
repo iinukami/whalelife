@@ -21,8 +21,6 @@ export type ContextPolicy = {
   include_facts: boolean;
   include_summary: boolean;
   history_scope: "persona" | "session";
-  /** Optional per-session memory recall rule; omitted means starmap global default. */
-  recall_mode?: "native" | "starmap";
 };
 export function contextPolicy(config: any, saved: any = {}): ContextPolicy {
   const legacy = (value: any) => ["recent_lines", "budget_tokens", "include_summary", "long_term_enabled",
@@ -47,11 +45,6 @@ export function contextPolicy(config: any, saved: any = {}): ContextPolicy {
     include_facts: saved.include_facts ?? true,
     include_summary: saved.include_summary ?? config.include_summary ?? true,
     history_scope: saved.history_scope ?? config.history_scope ?? "session",
-    ...(saved.recall_mode === "native" || saved.recall_mode === "starmap"
-      ? { recall_mode: saved.recall_mode }
-      : config.recall_mode === "native" || config.recall_mode === "starmap"
-        ? { recall_mode: config.recall_mode }
-        : {}),
   };
 }
 export function validateContext(input: any): ContextPolicy {
@@ -86,8 +79,6 @@ export function validateContext(input: any): ContextPolicy {
     !["persona", "session"].includes(input.history_scope)
   )
     throw Error("上下文选项无效");
-  if (input.recall_mode !== undefined && !["native", "starmap"].includes(input.recall_mode))
-    throw Error("记忆召回规则模式无效");
   return policy;
 }
 /** Keep a chronological prefix cursor safe: undated/out-of-order recent rows form a barrier. */

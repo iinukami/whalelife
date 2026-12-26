@@ -3,405 +3,276 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { readFile, readdir, mkdir, unlink } from "node:fs/promises";
-import { join, resolve, relative } from "node:path";
-import { createHash, randomBytes } from "node:crypto";
+import { join, dirname } from "node:path";
+import { randomUUID } from "node:crypto";
 import { atomic, type Memory } from "./memory.ts";
-import { estimateTokens, words, type MemoryEngine } from "./memory-engine.ts";
-import { attribution } from "./provenance.ts";
 import {
-  EDGE_KINDS,
-  STAR_KINDS,
-  bigramSimilarity,
-  layoutStarMap,
-  normalizeStarEdge,
-  normalizeStarNode,
-  selectSeedCandidates,
-  suggestStarEdges,
-  type StarEdge,
-  type StarKind,
-  type StarMapDoc,
-  type StarNode,
-  type ScoredCandidate,
-  type SeedCandidate,
+  inferTopic, seedHash, normalizeStarNode, normalizeStarEdge,
+  selectSeedCandidates, suggestStarEdges, layoutStarMap,
+  STAR_KINDS, EDGE_KINDS,
+  type StarNode, type StarEdge, type StarMapDoc, type SeedCandidate,
 } from "./memory-starmap-scene.ts";
 
-export type StarMapConfig = {
-  version: 1;
-  enabled: boolean;
-  defaultRecallMode: "native" | "starmap";
-};
-
-type RecallOpts = {
-  budget?: number;
-  exclude?: string[];
-  revision?: string;
-  recallMode?: "native" | "starmap";
-};
-
 const MAP_ID = /^map_[a-zA-Z0-9]{12,32}$/;
-const SESSION_ID = /^[a-zA-Z0-9_-]{1,100}$/;
-const DEFAULT_CONFIG: StarMapConfig = { version: 1, enabled: false, defaultRecallMode: "native" };
-const MAX_NODES = 2000;
-const MAX_EDGES = 6000;
+const TAB_PATTERN = /^[a-f0-9]{32}$/;
+const TICKET_TTL_MS = 120_000;
+export const CONSOLE_VIEWER = "__console__";
+const CONFIRM_ACTIONS = new Set(["share", "unshare", "join", "leave", "revise", "archive", "restore"]);
+type Ref = { session: string; record: string };
 
-const hash16 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex").slice(0, 20);
-const cut = (text: string, n: number) => Array.from(text).slice(0, n).join("");
+type Ticket = {
+  key: string;
+  tab: string;
+  action: string;
+  target: string;
+  versions: { space: string; states: Record<string, string>; map?: number };
+  expires: number;
+  clear: () => void;
+};
+
+type Suggestion = {
+  id: string;
+  mapId?: string;
+  fromSession: string;
+  kind: "share" | "join" | "revise" | "edge";
+  refs: Ref[];
+  spaceId?: string;
+  sessionIds?: string[];
+  reason: string;
+  createdAt: string;
+  status: "pending" | "applied" | "dismissed";
+};
+
+const invalid = () => Object.assign(Error("确认凭据无效或已过期，请重新预览确认"), { status: 409 });
+const outdated = () => Object.assign(Error("数据已被其他窗口修改，请重新预览确认"), { status: 409 });
+const busyError = () => Object.assign(Error("本页面正在处理上一次操作"), { status: 409 });
 const notFound = (message: string) => Object.assign(Error(message), { status: 404 });
-const conflict = (message: string) => Object.assign(Error(message), { status: 409 });
 
-function nodeIdFor(refType: StarNode["refType"], session: string, refId: string) {
-  return refType === "manual" ? "st_" + randomBytes(10).toString("hex") : "st_" + hash16(`${refType}:${session}:${refId}`);
-}
-
-function shortLabel(text: string, fallback = "星点") {
-  const compact = text.replace(/\s+/g, " ").trim();
-  return compact ? cut(compact, 36) : fallback;
-}
-
+/**
+ * Phase 1 memory starmap: a pure visualization/organization overlay over native shared spaces.
+ * Authorization lives exclusively in `shared/spaces.json` + `memberships`; starmap files contain
+ * references and neutral display metadata only, never a cached copy of private memory text.
+ */
 export class MemoryStarmap {
   private readonly memory: Memory;
-  private readonly engine: MemoryEngine;
-  private readonly maintenance: () => boolean;
-  private readonly updateSessionContext: (id: string, recallMode: "native" | "starmap" | null) => Promise<unknown>;
-  private tail: Promise<unknown> = Promise.resolve();
-  private cachedConfig: StarMapConfig | undefined;
+  private readonly engine: any;
+  private readonly maintenance: (id?: string) => boolean;
+  private tail: Promise<any> = Promise.resolve();
+  private readonly pending = new Map<string, Ticket>();
+  private readonly busy = new Set<string>();
 
-  constructor(deps: {
-    memory: Memory;
-    engine: MemoryEngine;
-    maintenance?: () => boolean;
-    updateSessionContext: (id: string, recallMode: "native" | "starmap" | null) => Promise<unknown>;
-  }) {
-    this.memory = deps.memory;
-    this.engine = deps.engine;
-    this.maintenance = deps.maintenance ?? (() => false);
-    this.updateSessionContext = deps.updateSessionContext;
+  constructor(opts: { memory: Memory; engine: any; maintenance?: (id?: string) => boolean }) {
+    this.memory = opts.memory;
+    this.engine = opts.engine;
+    this.maintenance = opts.maintenance ?? (() => false);
   }
 
-  private rootDir() {
-    const target = resolve(this.memory.root, "starmaps");
-    const rel = relative(resolve(this.memory.root), target);
-    if (rel.startsWith("..") || rel.includes(":")) throw Error("星图目录越界");
-    return target;
-  }
-  private configFile() {
-    return join(this.rootDir(), "config.json");
-  }
-  private mapFile(id: string) {
-    if (typeof id !== "string" || !MAP_ID.test(id)) throw notFound("星图不存在");
-    return join(this.rootDir(), "maps", `${id}.json`);
-  }
   private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(fn);
+    const next = this.tail.then(fn, fn);
     this.tail = next.catch(() => {});
     return next;
   }
   private guard() {
-    if (this.maintenance()) throw conflict("记忆维护或恢复进行中，请稍后重试");
+    if (this.maintenance()) throw Error("记忆维护中，暂不能修改星图");
   }
-
-  async getConfig(): Promise<StarMapConfig> {
-    if (this.cachedConfig) return { ...this.cachedConfig };
-    try {
-      const raw = JSON.parse(await readFile(this.configFile(), "utf8"));
-      this.cachedConfig = {
-        version: 1,
-        enabled: raw.enabled === true,
-        defaultRecallMode: raw.defaultRecallMode === "starmap" ? "starmap" : "native",
-      };
-    } catch (error: any) {
-      if (error.code !== "ENOENT") throw error;
-      this.cachedConfig = { ...DEFAULT_CONFIG };
-    }
-    return { ...this.cachedConfig };
+  private dir() { return join(this.memory.root, "starmaps"); }
+  private mapFile(id: string) {
+    if (typeof id !== "string" || !MAP_ID.test(id)) throw notFound("星图不存在");
+    return join(this.dir(), "maps", `${id}.json`);
   }
-
-  async setConfig(input: any): Promise<StarMapConfig> {
-    if (!input || typeof input !== "object" || Array.isArray(input)) throw Error("星图设置格式无效");
-    const current = await this.getConfig();
-    const next: StarMapConfig = {
-      version: 1,
-      enabled: input.enabled === undefined ? current.enabled : (() => {
-        if (typeof input.enabled !== "boolean") throw Error("星图总开关必须为布尔值");
-        return input.enabled;
-      })(),
-      defaultRecallMode: input.defaultRecallMode === undefined
-        ? current.defaultRecallMode
-        : input.defaultRecallMode === "native" || input.defaultRecallMode === "starmap"
-          ? input.defaultRecallMode
-          : (() => { throw Error("默认召回规则需为 native 或 starmap"); })(),
-    };
-    return this.serial(async () => {
-      this.guard();
-      await mkdir(this.rootDir(), { recursive: true });
-      await atomic(this.configFile(), JSON.stringify(next, null, 2));
-      this.cachedConfig = next;
-      return { ...next };
-    });
-  }
-
+  private suggestionsFile() { return join(this.dir(), "suggestions.json"); }
   private async readDoc(id: string): Promise<StarMapDoc> {
-    try {
-      return JSON.parse(await readFile(this.mapFile(id), "utf8")) as StarMapDoc;
-    } catch (error: any) {
-      if (error.code === "ENOENT") throw notFound("星图不存在");
-      throw error;
-    }
+    let raw: any;
+    try { raw = JSON.parse(await readFile(this.mapFile(id), "utf8")); }
+    catch (error: any) { if (error.code === "ENOENT") throw notFound("星图不存在"); throw error; }
+    if (raw?.version !== 1 || typeof raw.id !== "string" || typeof raw.spaceId !== "string" || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges))
+      throw Error("星图文件损坏或格式无效");
+    return raw;
   }
-
   private async writeDoc(doc: StarMapDoc) {
-    this.guard();
-    if (doc.nodes.length > MAX_NODES || doc.edges.length > MAX_EDGES)
-      throw Error(`星点或连线超出上限（最多${MAX_NODES}颗星、${MAX_EDGES}条连线）`);
-    await mkdir(join(this.rootDir(), "maps"), { recursive: true });
-    await atomic(this.mapFile(doc.id), JSON.stringify(doc, null, 2));
+    if (doc.nodes.length > 2000 || doc.edges.length > 6000) throw Error("星点或连线超出上限");
+    const file = this.mapFile(doc.id);
+    await mkdir(dirname(file), { recursive: true });
+    await atomic(file, JSON.stringify(doc, null, 2));
   }
-
   private async allDocs(): Promise<StarMapDoc[]> {
-    let names: string[] = [];
-    try {
-      names = await readdir(join(this.rootDir(), "maps"));
-    } catch (error: any) {
-      if (error.code === "ENOENT") return [];
-      throw error;
+    let files: string[];
+    try { files = await readdir(join(this.dir(), "maps")); }
+    catch (error: any) { if (error.code === "ENOENT") return []; throw error; }
+    const out: StarMapDoc[] = [];
+    for (const file of files.sort()) {
+      if (!file.endsWith(".json") || !MAP_ID.test(file.slice(0, -5))) continue;
+      try { out.push(await this.readDoc(file.slice(0, -5))); } catch { /* Ignore a single corrupted map. */ }
     }
-    const docs: StarMapDoc[] = [];
-    for (const name of names.sort()) {
-      if (!name.endsWith(".json")) continue;
-      try {
-        docs.push(JSON.parse(await readFile(join(this.rootDir(), "maps", name), "utf8")));
-      } catch { /* Ignore unreadable file here; direct getMap reports corruption. */ }
-    }
-    return docs;
+    return out;
+  }
+  private checkRevision(doc: StarMapDoc, revision: unknown) {
+    if (revision !== undefined && revision !== doc.revision)
+      throw Object.assign(Error("星图已在其他窗口修改，请刷新后重试"), { status: 409 });
+  }
+  private async nextRevision(doc: StarMapDoc): Promise<StarMapDoc> {
+    return { ...doc, revision: doc.revision + 1, updatedAt: new Date().toISOString() };
   }
 
-  private checkRevision(doc: StarMapDoc, revision: unknown) {
-    if (revision !== undefined && revision !== doc.revision) throw conflict("星图已被其他操作修改，请刷新后重试");
+  /** Phase 1 has no recall switch: native recall always applies. */
+  async getConfig() {
+    return { version: 1, overlayOnly: true, nativeRecall: true };
+  }
+
+  async listSessions() {
+    const metas = await this.memory.listSessionMeta();
+    return Object.entries<any>(metas)
+      .filter(([, meta]) => !meta?.deleted)
+      .map(([id, meta]) => ({ id, name: meta?.name || id }));
+  }
+
+  private async readSpacesData(): Promise<{ version: number; spaces: Array<{ id: string; name: string; refs: Ref[] }> }> {
+    try { return JSON.parse(await readFile(join(this.memory.root, "shared", "spaces.json"), "utf8")); }
+    catch { return { version: 1, spaces: [] }; }
+  }
+
+  async listSpaces() {
+    const sessions = await this.listSessions();
+    const memberships = new Map<string, string[]>();
+    for (const s of sessions) {
+      const state = await this.engine.state(s.id);
+      for (const sid of state.memberships || []) {
+        if (!memberships.has(sid)) memberships.set(sid, []);
+        memberships.get(sid)!.push(s.id);
+      }
+    }
+    const spacesData = await this.readSpacesData();
+    const maps = await this.allDocs();
+    return spacesData.spaces.map((space: any) => ({
+      id: space.id,
+      name: space.name,
+      refCount: space.refs.length,
+      members: memberships.get(space.id) || [],
+      maps: maps.filter((m) => m.spaceId === space.id).map((m) => ({ id: m.id, name: m.name, nodeCount: m.nodes.length })),
+    }));
+  }
+
+  /** Resolve live record bodies only through the viewer's native visibility boundary. */
+  private async resolveLive(refs: Ref[], viewer: string): Promise<Map<string, any>> {
+    const out = new Map<string, any>();
+    if (!refs.length) return out;
+    if (viewer !== CONSOLE_VIEWER) {
+      try {
+        for (const item of await this.engine.authorizedRecords(viewer, refs)) out.set(`${item.session}:${item.id}`, item);
+      } catch { /* Invalid viewer -> no records are authorized. */ }
+      return out;
+    }
+    const bySession = new Map<string, string[]>();
+    for (const ref of refs) {
+      if (!bySession.has(ref.session)) bySession.set(ref.session, []);
+      bySession.get(ref.session)!.push(ref.record);
+    }
+    for (const [session, ids] of bySession) {
+      try {
+        for (const item of await this.engine.recordsByIds(session, [...new Set(ids)])) out.set(`${session}:${item.id}`, item);
+      } catch { /* Deleted session -> missing below. */ }
+    }
+    return out;
   }
 
   async listMaps() {
+    const spaces = (await this.readSpacesData()).spaces;
+    const spaceName = new Map(spaces.map((s) => [s.id, s.name]));
     const docs = await this.allDocs();
     return {
       config: await this.getConfig(),
       maps: docs.map((doc) => ({
-        id: doc.id,
-        name: doc.name,
-        description: doc.description,
-        spaceId: doc.spaceId,
-        seed: doc.seed,
-        revision: doc.revision,
-        nodeCount: doc.nodes.length,
-        edgeCount: doc.edges.length,
-        confirmedEdgeCount: doc.edges.filter((edge) => edge.confirmed).length,
-        sessionCount: new Set(doc.nodes.map((node) => node.session)).size,
-        createdAt: doc.createdAt,
-        updatedAt: doc.updatedAt,
+        id: doc.id, name: doc.name, description: doc.description, spaceId: doc.spaceId,
+        spaceName: spaceName.get(doc.spaceId) || doc.spaceId, seed: doc.seed, query: doc.query,
+        revision: doc.revision, nodeCount: doc.nodes.length, edgeCount: doc.edges.length,
+        sharedRefCount: (spaces.find((s) => s.id === doc.spaceId)?.refs || []).length,
+        createdAt: doc.createdAt, updatedAt: doc.updatedAt,
       })).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     };
   }
 
-  async listSessions(mapId?: string) {
-    const doc = mapId ? await this.readDoc(mapId) : undefined;
-    const metas = await this.memory.listSessionMeta();
-    const items: Array<{ id: string; name: string; updatedAt: string; joined: boolean }> = [];
-    for (const [id, meta] of Object.entries<any>(metas)) {
-      if (meta?.deleted) continue;
-      let joined = false;
-      if (doc?.spaceId) {
-        try { joined = (await this.engine.state(id)).memberships.includes(doc.spaceId); }
-        catch { joined = false; }
-      }
-      items.push({ id, name: meta?.name || id, updatedAt: meta?.updatedAt || meta?.createdAt || "", joined });
-    }
-    return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  }
-
-  private async assertLiveSessions(ids: string[]) {
-    if (!Array.isArray(ids) || !ids.length || ids.length > 50) throw Error("需要指定1–50个来源会话");
-    for (const id of ids) {
-      if (!SESSION_ID.test(id) || (await this.memory.sessionMeta(id))?.deleted)
-        throw Error("会话不存在或已删除：" + id);
-    }
-  }
-
-  /** Pool of native recall-eligible long-term records (episode/cognition) from explicit sessions. */
-  private async collectPool(sessionIds: string[]): Promise<SeedCandidate[]> {
-    await this.assertLiveSessions(sessionIds);
-    const pool: SeedCandidate[] = [];
-    for (const session of [...new Set(sessionIds)]) {
-      // Reuse native recall candidates (stored episode/cognition records plus full dialogue
-      // episodes projected by native candidates(); excludes legacy delivery summaries,
-      // tool_trace projections and context_excluded items) so every star is recallable & shareable.
-      const eligibleRecords = await this.engine.recallableRecords(session);
-      for (const record of eligibleRecords as any[]) {
-        if (record.status !== "active" || !record.text || Array.from(record.text.trim()).length < 4) continue;
-        pool.push({
-          refType: "record",
-          session,
-          refId: record.id,
-          label: shortLabel(record.text),
-          text: record.text,
-          kind: record.kind === "cognition" ? "fact" : "event",
-          tags: [],
-          weight: record.pinned ? 6 : 3,
-          ts: record.ts || "",
-          status: record.status,
-          pinned: !!record.pinned,
-        });
-      }
-    }
-    return pool;
-  }
-
-  private nodesFromCandidates(candidates: Array<ScoredCandidate & { pinned?: boolean }>, actor: "auto" | "manual" | "host"): StarNode[] {
-    const now = new Date().toISOString();
-    return candidates.map((item) => ({
-      ...normalizeStarNode({
-        refType: item.refType,
-        session: item.session,
-        refId: item.refId,
-        label: item.label,
-        text: item.text,
-        kind: item.kind,
-        tags: item.tags,
-        weight: item.weight,
-        pinned: !!item.pinned,
-        displayOnly: false,
-        confirmed: true,
-        source: actor,
-      }),
-      id: nodeIdFor(item.refType, item.session, item.refId),
-      createdAt: now,
-      updatedAt: now,
-    }));
-  }
-
-  private ensureCapacity(nodes: StarNode[], extra = 0) {
-    if (nodes.length + extra > MAX_NODES) throw Error(`单张星图最多容纳 ${MAX_NODES} 颗星`);
-  }
-
-  private async ensureSpaceMembership(sessionId: string, spaceId: string, joined: boolean) {
-    const state = await this.engine.state(sessionId);
-    const current: string[] = state.memberships || [];
-    const has = current.includes(spaceId);
-    if (joined === has) return;
-    const next = joined ? [...current, spaceId] : current.filter((id) => id !== spaceId);
-    await this.engine.settings(sessionId, state.settings, next);
-  }
-
-  private async shareNodeToSpace(doc: StarMapDoc, node: StarNode) {
-    if (node.refType !== "record") throw Error("纯星图星点未写入长期记忆，不能跨会话分享；请先勾选写入长期记忆");
-    if (!doc.spaceId || !node.refId) return;
-    const eligible = await this.engine.recordsByIds(node.session, [node.refId]);
-    if (!eligible.length)
-      throw Error("该星点对应的记录按主干规则不参与召回或分享（可能为已投递短摘要、上下文排除项或已删除内容），未写入共享空间");
-    await this.ensureSpaceMembership(node.session, doc.spaceId, true);
-    await this.engine.change(node.session, node.refId, "share", doc.spaceId);
-  }
-
-  private freshEdgeId() {
-    return "se_" + randomBytes(10).toString("hex");
-  }
-
-  async createMap(input: any) {
-    this.guard();
-    if (!input || typeof input !== "object" || Array.isArray(input)) throw Error("新建星图参数无效");
-    const name = typeof input.name === "string" ? input.name.trim() : "";
-    if (!name || Array.from(name).length > 60) throw Error("星图名称需为1–60字符");
-    const description = input.description === undefined ? "" : String(input.description).trim();
-    if (Array.from(description).length > 200) throw Error("星图描述最多200字符");
-    const seed = input.seed === undefined ? "默认" : String(input.seed).slice(0, 120);
-    const targetCount = Math.max(1, Math.min(500, Math.floor(Number(input.targetCount) || 80)));
-    const sourceSessions: string[] = input.sessionIds ?? (input.sessionId ? [input.sessionId] : []);
-    const pool = await this.collectPool(sourceSessions);
-    const selected = selectSeedCandidates({ pool, query: input.query, seed, targetCount });
-    const nodes = this.nodesFromCandidates(selected.candidates, "auto");
-    this.ensureCapacity(nodes);
-    const edges = suggestStarEdges(nodes);
-    // The backing shared space is created by the engine; never inside starmap's own file queue.
-    const spaceId = typeof input.spaceId === "string" && input.spaceId
-      ? input.spaceId
-      : (await this.engine.createSpace(("星图·" + name).slice(0, 58))).id;
-    const now = new Date().toISOString();
-    const doc: StarMapDoc & { ownedSpace?: boolean } = {
-      version: 1,
-      id: "map_" + randomBytes(9).toString("hex"),
-      name,
-      description,
-      spaceId,
-      ownedSpace: !input.spaceId,
-      seed,
-      query: input.query ? String(input.query).slice(0, 200) : "",
-      revision: 1,
-      createdAt: now,
-      updatedAt: now,
-      nodes,
-      edges,
-    };
-    if (Array.isArray(input.joinSessions) && input.joinSessions.length) {
-      for (const sid of new Set<string>(input.joinSessions)) {
-        await this.assertLiveSessions([sid]);
-        await this.ensureSpaceMembership(sid, spaceId, true);
-      }
-    }
-    await this.serial(async () => {
-      this.guard();
-      await this.writeDoc(doc);
-    });
-    return this.getMap(doc.id);
-  }
-
-  async getMap(id: string, options: { viewerSession?: string; layoutSeed?: string } = {}) {
+  async getMap(id: string, viewer: string = CONSOLE_VIEWER) {
     const doc = await this.readDoc(id);
-    const positioned = layoutStarMap(doc, options.layoutSeed);
-    const posMap = new Map(positioned.map((node) => [node.id, node]));
-    const refsBySession = new Map<string, string[]>();
-    for (const node of doc.nodes) {
-      if (node.refType !== "record" || !node.refId) continue;
-      if (!refsBySession.has(node.session)) refsBySession.set(node.session, []);
-      refsBySession.get(node.session)!.push(node.refId);
-    }
-    const found = new Map<string, any>();
-    for (const [session, ids] of refsBySession) {
-      try {
-        for (const item of await this.engine.recordsByIds(session, [...new Set(ids)])) found.set(`${session}:${item.id}`, item);
-      } catch { /* Deleted session -> nodes become missing below. */ }
-    }
-    const space = doc.spaceId ? await this.engine.spaceRefs(doc.spaceId) : null;
-    const sharedKeys = new Set((space?.refs || []).map((ref) => `${ref.session}:${ref.record}`));
-    const sessionIds = [...new Set(doc.nodes.map((node) => node.session))];
+    const positioned = layoutStarMap(doc);
+    const posMap = new Map(positioned.map((n) => [n.id, n]));
+    const refs = doc.nodes.map((n) => ({ session: n.session, record: n.refId }));
+    const found = await this.resolveLive(refs, viewer);
+    const space = await this.engine.spaceRefs(doc.spaceId);
+    const sharedKeys = new Set<string>(((space?.refs || []) as Ref[]).map((r: Ref) => `${r.session}:${r.record}`));
     const sessionNames: Record<string, string> = {};
-    for (const session of sessionIds) {
-      const meta = await this.memory.sessionMeta(session).catch(() => undefined);
-      sessionNames[session] = meta?.deleted ? "已删除会话" : meta?.name || session;
+    for (const sid of new Set(doc.nodes.map((n) => n.session))) {
+      const meta = await this.memory.sessionMeta(sid).catch(() => undefined);
+      sessionNames[sid] = meta?.deleted ? "已删除会话" : meta?.name || sid;
     }
     const live: Record<string, any> = {};
-    for (const node of doc.nodes) {
+    const nodes = doc.nodes.map((node) => {
       const pos = posMap.get(node.id)!;
-      let liveText = node.text, status = "active", missing = false;
-      if (node.refType === "record") {
-        const item = found.get(`${node.session}:${node.refId}`);
-        if (!item) { missing = true; status = "missing"; }
-        else { liveText = item.text; status = item.status; }
-      }
+      const item = found.get(`${node.session}:${node.refId}`);
+      const unauthorized = viewer !== CONSOLE_VIEWER && !item;
+      const missing = viewer === CONSOLE_VIEWER && !item;
+      const status = item?.status || (missing ? "missing" : unauthorized ? "unauthorized" : "active");
       live[node.id] = {
-        text: liveText,
+        ...(item ? { text: item.text } : {}),
         status,
         missing,
-        stale: !missing && node.refType === "record" && liveText !== node.text,
+        unauthorized,
         sharedInSpace: sharedKeys.has(`${node.session}:${node.refId}`),
-        crossSession: options.viewerSession ? node.session !== options.viewerSession : false,
+        crossSession: viewer !== CONSOLE_VIEWER && node.session !== viewer,
         position: { x: pos.x, y: pos.y, z: pos.z },
-        cluster: pos.cluster,
+        cluster: node.cluster,
       };
-    }
+      return { ...node, position: live[node.id].position, status, missing, unauthorized, sharedInSpace: live[node.id].sharedInSpace };
+    });
     return {
       ...doc,
-      layoutSeed: options.layoutSeed ?? doc.seed,
-      live,
+      space: space ? { id: space.id, name: space.name, refCount: space.refs.length } : null,
       sessionNames,
-      spaceAuthorized: space ? space.refs.length : 0,
-      nodes: doc.nodes.map((node) => ({ ...node, liveText: live[node.id].text, position: live[node.id].position, cluster: live[node.id].cluster })),
+      live,
+      nodes,
+      edges: doc.edges,
+    };
+  }
+
+  /** Complete shared-space list with map display status; powers the graph/list toggle. */
+  async getSpaceOverview(spaceId: string, viewer: string = CONSOLE_VIEWER) {
+    const space = await this.engine.spaceRefs(spaceId);
+    if (!space) throw Error("共享空间不存在");
+    const maps = (await this.allDocs()).filter((doc) => doc.spaceId === spaceId);
+    const shown = new Map<string, { mapId: string; nodeId: string; position: { x: number; y: number; z: number } }>();
+    for (const map of maps) {
+      for (const pos of layoutStarMap(map)) {
+        const key = `${pos.session}:${pos.refId}`;
+        if (!shown.has(key)) shown.set(key, { mapId: map.id, nodeId: pos.id, position: { x: pos.x, y: pos.y, z: pos.z } });
+      }
+    }
+    const found = await this.resolveLive(space.refs, viewer);
+    const sessionNames: Record<string, string> = {};
+    const sessions = await this.listSessions();
+    for (const s of sessions) sessionNames[s.id] = s.name;
+    const members: string[] = [];
+    for (const s of sessions) {
+      const state = await this.engine.state(s.id);
+      if ((state.memberships || []).includes(spaceId)) members.push(s.id);
+    }
+    const entries = (space.refs as Ref[]).map((ref: Ref) => {
+      const key = `${ref.session}:${ref.record}`;
+      const item = found.get(key);
+      const unauthorized = viewer !== CONSOLE_VIEWER && !item;
+      return {
+        session: ref.session,
+        sessionName: sessionNames[ref.session] || ref.session,
+        record: ref.record,
+        ...(item ? { text: item.text, status: item.status } : { status: viewer === CONSOLE_VIEWER ? "missing" : "unauthorized", missing: viewer === CONSOLE_VIEWER, unauthorized }),
+        onMap: shown.has(key),
+        ...(shown.has(key) ? { mapId: shown.get(key)!.mapId, nodeId: shown.get(key)!.nodeId, position: shown.get(key)!.position } : {}),
+      };
+    });
+    return {
+      space: { id: space.id, name: space.name, refCount: space.refs.length },
+      members,
+      sessionNames,
+      maps: maps.map((m) => ({ id: m.id, name: m.name, revision: m.revision, nodeCount: m.nodes.length, edgeCount: m.edges.length })),
+      entries,
     };
   }
 
@@ -420,195 +291,192 @@ export class MemoryStarmap {
         if (Array.from(description).length > 200) throw Error("星图描述最多200字符");
         doc.description = description;
       }
-      if (input?.seed !== undefined) {
-        const seed = String(input.seed).slice(0, 120);
-        doc.seed = seed;
-      }
-      doc.revision++;
-      doc.updatedAt = new Date().toISOString();
-      await this.writeDoc(doc);
-      return { id: doc.id, revision: doc.revision };
+      if (input?.seed !== undefined) doc.seed = String(input.seed).slice(0, 120);
+      const next = await this.nextRevision(doc);
+      await this.writeDoc(next);
+      return { id: next.id, revision: next.revision };
     });
   }
 
-  async deleteMap(id: string) {
-    this.guard();
-    await this.readDoc(id);
-    await this.serial(() => unlink(this.mapFile(id)));
-    return { ok: true };
+  private nodeKey(session: string, refId: string) { return `${session}:${refId}`; }
+  private stableNodeId(mapId: string, session: string, refId: string) {
+    return "st_" + seedHash(`${mapId}|${session}:${refId}`).toString(16).padStart(8, "0")
+      + seedHash(refId).toString(16).padStart(8, "0").slice(0, 4);
+  }
+  private async poolForSpace(spaceId: string): Promise<SeedCandidate[]> {
+    const space = await this.engine.spaceRefs(spaceId);
+    if (!space) throw Error("共享空间不存在");
+    const bySession = new Map<string, string[]>();
+    for (const ref of space.refs) {
+      if (!bySession.has(ref.session)) bySession.set(ref.session, []);
+      bySession.get(ref.session)!.push(ref.record);
+    }
+    const pool: SeedCandidate[] = [];
+    for (const [session, ids] of bySession) {
+      let items: any[];
+      try { items = await this.engine.recordsByIds(session, [...new Set(ids)]); } catch { continue; }
+      for (const item of items) {
+        if (item.status !== "active" || (item.kind !== "episode" && item.kind !== "cognition")) continue;
+        pool.push({
+          refType: "record",
+          session,
+          refId: item.id,
+          label: "",
+          text: String(item.text || ""),
+          kind: item.kind === "cognition" ? "conclusion" : "event",
+          tags: Array.isArray(item.tags) ? item.tags.slice(0, 6) : [],
+          weight: item.pinned ? 5 : 3,
+          ts: item.ts || "",
+          status: item.status,
+          pinned: !!item.pinned,
+        });
+      }
+    }
+    return pool;
+  }
+  private candidateToNode(mapId: string, item: SeedCandidate, ordinal: number): StarNode {
+    const now = new Date().toISOString();
+    const topic = inferTopic(item.text, item.tags);
+    return normalizeStarNode({
+      id: this.stableNodeId(mapId, item.session, item.refId),
+      refType: "record",
+      session: item.session,
+      refId: item.refId,
+      label: `${topic}·${String(ordinal).padStart(2, "0")}`,
+      cluster: topic,
+      kind: item.kind,
+      tags: item.tags,
+      weight: item.weight,
+      pinned: !!item.pinned,
+      source: "auto",
+      createdAt: now,
+      updatedAt: now,
+    });
   }
 
-  /** Seed regeneration preserves manual nodes and non-auto edges whose endpoints survive. */
+  /** Create a visualization map bound to an EXISTING shared space; never creates or widens authorization. */
+  async createMap(input: any) {
+    this.guard();
+    const spaceId = String(input?.spaceId || "");
+    const space = await this.engine.spaceRefs(spaceId);
+    if (!space) throw Error("请选择已有共享空间（星图不自行创建或扩大共享范围）");
+    const name = typeof input.name === "string" ? input.name.trim() : space.name;
+    if (!name || Array.from(name).length > 60) throw Error("星图名称需为1–60字符");
+    const description = typeof input.description === "string" ? input.description.trim().slice(0, 200) : "";
+    const seed = String(input.seed || randomUUID().replaceAll("-", "")).slice(0, 120);
+    const query = input.query !== undefined ? String(input.query).slice(0, 200) : undefined;
+    const targetCount = Math.max(1, Math.min(500, Math.floor(Number(input.targetCount) || Math.min(80, Math.max(1, space.refs.length)))));
+    const pool = await this.poolForSpace(spaceId);
+    const selected = selectSeedCandidates({ pool, query, seed, targetCount });
+    const now = new Date().toISOString();
+    const id = "map_" + randomUUID().replaceAll("-", "").slice(0, 20);
+    const nodes = selected.candidates.map((item, idx) => this.candidateToNode(id, item, idx + 1));
+    const doc: StarMapDoc = {
+      version: 1, id, name, description, spaceId, seed, ...(query ? { query } : {}),
+      revision: 1, createdAt: now, updatedAt: now, nodes,
+      edges: suggestStarEdges(nodes),
+    };
+    await this.serial(() => this.writeDoc(doc));
+    return { id: doc.id, spaceId, revision: doc.revision, nodeCount: doc.nodes.length, edgeCount: doc.edges.length, dedupedCount: selected.dedupedCount };
+  }
+
+  /** Regenerate visual nodes from the same bound space's shared refs; never changes space.refs. */
   async regenerateMap(id: string, input: any) {
     this.guard();
-    const doc = await this.readDoc(id);
-    this.checkRevision(doc, input?.revision);
-    const query = input.query !== undefined ? String(input.query) : doc.query || "";
-    const seed = input.seed !== undefined ? String(input.seed).slice(0, 120) : doc.seed;
-    const targetCount = Math.max(1, Math.min(500, Math.floor(Number(input.targetCount) || 80)));
-    const keepManual = input.keepManual !== false;
-    const sessionIds: string[] = input.sessionIds?.length
-      ? input.sessionIds
-      : [...new Set(doc.nodes.map((node) => node.session))];
-    const pool = await this.collectPool(sessionIds);
-    const selected = selectSeedCandidates({ pool, query, seed, targetCount });
-    const autoNodes = this.nodesFromCandidates(selected.candidates, "auto");
-    const manualNodes = keepManual ? doc.nodes.filter((node) => node.source === "manual") : [];
-    const manualKeys = new Set(manualNodes.map((node) => `${node.refType}:${node.session}:${node.refId}`));
-    const merged = [...manualNodes];
-    const byKey = new Map(merged.map((node) => [`${node.refType}:${node.session}:${node.refId}`, node]));
-    const byId = new Map(merged.map((node) => [node.id, node]));
-    for (const node of autoNodes) {
-      const key = `${node.refType}:${node.session}:${node.refId}`;
-      if (manualKeys.has(key)) continue;
-      const existing = byId.get(node.id) || byKey.get(key);
-      if (existing) {
-        const idx = merged.indexOf(existing);
-        merged[idx] = { ...node, label: input.preserveLabels === false ? node.label : existing.label, tags: existing.tags.length ? existing.tags : node.tags, createdAt: existing.createdAt };
-      } else {
-        merged.push(node);
-      }
-      byKey.set(key, node);
-    }
-    this.ensureCapacity(merged);
-    const nodeIds = new Set(merged.map((node) => node.id));
-    const keptEdges = doc.edges.filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to) && (edge.source !== "auto" || input.keepAutoEdges === true));
-    const existingPairs = new Set(keptEdges.map((edge) => [edge.from, edge.to].sort().join("|")));
-    const autoEdges = suggestStarEdges(merged).filter((edge) => !existingPairs.has([edge.from, edge.to].sort().join("|")));
-    const edges = [...keptEdges, ...autoEdges];
-    if (edges.length > MAX_EDGES) throw Error("连线数量超出上限");
-
-    const saved = await this.serial(async () => {
-      const fresh = await this.readDoc(id);
-      this.checkRevision(fresh, doc.revision);
-      const next: StarMapDoc = {
-        ...fresh,
-        seed,
-        query: query.slice(0, 200),
-        revision: fresh.revision + 1,
-        updatedAt: new Date().toISOString(),
-        nodes: merged,
-        edges,
-      };
-      await this.writeDoc(next);
-      return next;
-    });
-    return { id: saved.id, revision: saved.revision, nodeCount: saved.nodes.length, edgeCount: saved.edges.length };
-  }
-
-  async addNode(mapId: string, input: any, actor: "manual" | "host" = "manual") {
-    this.guard();
-    const doc = await this.readDoc(mapId);
-    this.checkRevision(doc, input?.revision);
-    const session = String(input.session || "");
-    await this.assertLiveSessions([session]);
-    let refType = input.refType as StarNode["refType"] | undefined;
-    let refId = typeof input.refId === "string" ? input.refId : "";
-    let text = input.text !== undefined ? String(input.text) : "";
-    if (input.syncRecord === true) {
-      if (!text.trim() || Array.from(text.trim()).length > 500) throw Error("写入长期记忆的正文需为1–500字符");
-      const record = await this.engine.record(session, {
-        kind: "episode",
-        text: text.trim(),
-        source: actor === "host" ? "assistant" : "user",
+    return this.serial(async () => {
+      const doc = await this.readDoc(id);
+      this.checkRevision(doc, input?.revision);
+      const query = input.query !== undefined ? String(input.query).slice(0, 200) : doc.query || "";
+      const seed = input.seed !== undefined ? String(input.seed).slice(0, 120) : doc.seed;
+      const targetCount = Math.max(1, Math.min(500, Math.floor(Number(input.targetCount) || 80)));
+      const pool = await this.poolForSpace(doc.spaceId);
+      const selected = selectSeedCandidates({ pool, query, seed, targetCount });
+      const custom = doc.nodes.filter((node) => node.source !== "auto");
+      const customKeys = new Set(custom.map((n) => this.nodeKey(n.session, n.refId)));
+      const merged = [...custom];
+      const byId = new Map(merged.map((n) => [n.id, n]));
+      const byKey = new Map(merged.map((n) => [this.nodeKey(n.session, n.refId), n]));
+      selected.candidates.forEach((item, idx) => {
+        const key = this.nodeKey(item.session, item.refId);
+        if (customKeys.has(key)) return;
+        const fresh = this.candidateToNode(doc.id, item, idx + 1);
+        const existing = byId.get(fresh.id) || byKey.get(key);
+        if (existing) {
+          const at = merged.indexOf(existing);
+          merged[at] = { ...fresh, label: input.preserveLabels === false ? fresh.label : existing.label, tags: existing.tags.length ? existing.tags : fresh.tags, createdAt: existing.createdAt };
+        } else merged.push(fresh);
       });
-      refType = "record";
-      refId = record.id;
-      text = record.text;
-    } else {
-      refType ??= refId ? "record" : "manual";
-      if (refId && refType !== "record") throw Error("关联已有长期记忆时 refType 必须为 record");
-      if (!refId) refType = "manual";
-      if (!text.trim() && !input.label) throw Error("星点正文或标题不能为空");
-    }
-    const id = nodeIdFor(refType, session, refId);
-    if (doc.nodes.some((node) => node.id === id)) throw conflict("这条记忆已经在本星图中");
-    const node = normalizeStarNode({
-      refType, session, refId,
-      label: input.label ?? shortLabel(text || "星点"),
-      text: text || String(input.label || ""),
-      kind: input.kind ?? (refType === "manual" ? "core" : "event"),
-      tags: input.tags ?? [],
-      weight: input.weight ?? 3,
-      pinned: input.pinned ?? false,
-      displayOnly: input.displayOnly ?? false,
-      confirmed: true,
-      source: actor,
+      const nodeIds = new Set(merged.map((n) => n.id));
+      const keptEdges = doc.edges.filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to) && e.source !== "auto");
+      const autoEdges = suggestStarEdges(merged).filter((e) => !keptEdges.some((k) => k.from === e.from && k.to === e.to));
+      const next = await this.nextRevision({ ...doc, seed, query: query || undefined, nodes: merged, edges: [...keptEdges, ...autoEdges] });
+      await this.writeDoc(next);
+      return { id: next.id, revision: next.revision, nodeCount: next.nodes.length, edgeCount: next.edges.length, sharedRefsAffected: 0 };
     });
-    node.id = id;
-    if (input.shareToSpace === true) await this.shareNodeToSpace({ ...doc }, node);
-    if (node.pinned && node.refId && node.refType === "record") await this.engine.change(node.session, node.refId, "pin");
-    this.ensureCapacity(doc.nodes, 1);
-    const saved = await this.serial(async () => {
-      const fresh = await this.readDoc(mapId);
-      this.checkRevision(fresh, doc.revision);
-      if (fresh.nodes.some((item) => item.id === node.id)) throw conflict("这条记忆已经在本星图中");
-      const nextNode = { ...node, id: node.id };
-      fresh.nodes.push(nextNode);
-      fresh.revision++;
-      fresh.updatedAt = new Date().toISOString();
-      await this.writeDoc(fresh);
-      return nextNode;
-    });
-    return this.getMap(mapId);
   }
 
-  async updateNode(mapId: string, nodeId: string, input: any, actor?: "manual" | "host") {
+  /** Add a star for a record that is already explicitly shared in the bound space. */
+  async addNode(mapId: string, input: any) {
     this.guard();
-    const doc = await this.readDoc(mapId);
-    const current = doc.nodes.find((node) => node.id === nodeId);
-    if (!current) throw notFound("星点不存在");
-    this.checkRevision(doc, input?.revision);
-    const syncedRecord = input.syncText === true && input.text !== undefined;
-    if (input.text !== undefined && input.text !== current.text) {
-      if (current.refType === "record" && !syncedRecord)
-        throw Error("关联长期记忆的星点修改正文需确认同步修改原记忆（syncText: true）");
-      if (syncedRecord && current.refType !== "record")
-        throw Error("只有关联长期记忆的星点支持同步修改原记录正文");
-    }
-    if (syncedRecord) await this.engine.revise(current.session, current.refId, String(input.text));
-    if (input.pinned !== undefined && input.pinned !== current.pinned && current.refId)
-      await this.engine.change(current.session, current.refId, input.pinned ? "pin" : "unpin");
-    const updated = normalizeStarNode({ ...input, text: input.text !== undefined ? input.text : current.text, source: actor ?? current.source }, current);
-    updated.id = current.id;
-    updated.createdAt = current.createdAt;
-    await this.serial(async () => {
-      const fresh = await this.readDoc(mapId);
-      const index = fresh.nodes.findIndex((node) => node.id === nodeId);
-      if (index < 0) throw notFound("星点不存在");
-      fresh.nodes[index] = updated;
-      fresh.revision++;
-      fresh.updatedAt = new Date().toISOString();
-      await this.writeDoc(fresh);
-      return updated;
+    return this.serial(async () => {
+      const doc = await this.readDoc(mapId);
+      this.checkRevision(doc, input?.revision);
+      const space = await this.engine.spaceRefs(doc.spaceId);
+      if (!space || !(space.refs as Ref[]).some((r: Ref) => r.session === input?.session && r.record === input?.refId))
+        throw Error("该记录尚未共享到本星图绑定的空间，请先在控制台确认共享");
+      const existing = doc.nodes.find((n) => n.session === input.session && n.refId === input.refId);
+      if (existing) return { id: doc.id, nodeId: existing.id, revision: doc.revision };
+      const node = normalizeStarNode({
+        id: this.stableNodeId(doc.id, input.session, input.refId),
+        refType: "record",
+        session: input.session,
+        refId: input.refId,
+        label: input.label,
+        cluster: input.cluster,
+        kind: input.kind || "event",
+        tags: input.tags || [],
+        weight: input.weight,
+        pinned: input.pinned,
+        source: input.source === "auto" ? "auto" : "manual",
+      });
+      const next = await this.nextRevision({ ...doc, nodes: [...doc.nodes, node] });
+      await this.writeDoc(next);
+      return { id: next.id, nodeId: node.id, revision: next.revision };
     });
-    if (input.shareToSpace === true) await this.shareNodeToSpace(doc, updated);
-    else if (input.shareToSpace === false && doc.spaceId && current.refId && current.refType === "record") {
-      await this.engine.change(current.session, current.refId, "unshare", doc.spaceId);
-    }
-    return this.getMap(mapId);
   }
 
+  /** Edit star display metadata only; original memory body, pin and archive are never touched. */
+  async updateNode(mapId: string, nodeId: string, input: any) {
+    this.guard();
+    return this.serial(async () => {
+      const doc = await this.readDoc(mapId);
+      this.checkRevision(doc, input?.revision);
+      const idx = doc.nodes.findIndex((n) => n.id === nodeId);
+      if (idx < 0) throw Error("星点不存在");
+      const patch: any = {};
+      for (const key of ["label", "cluster", "tags", "weight", "pinned"]) if (input[key] !== undefined) patch[key] = input[key];
+      const node = normalizeStarNode(patch, doc.nodes[idx]);
+      const nodes = [...doc.nodes];
+      nodes[idx] = node;
+      const next = await this.nextRevision({ ...doc, nodes });
+      await this.writeDoc(next);
+      return { id: next.id, revision: next.revision, sharedRefsAffected: 0 };
+    });
+  }
+
+  /** Remove a star from the graph only; the shared-space reference remains intact. */
   async removeNode(mapId: string, nodeId: string, input: any = {}) {
     this.guard();
-    const doc = await this.readDoc(mapId);
-    const target = doc.nodes.find((node) => node.id === nodeId);
-    if (!target) throw notFound("星点不存在");
-    if (input.archiveRecord === true && target.refId)
-      await this.engine.change(target.session, target.refId, "archive");
-    if (input.revokeShare !== false && target.refId && doc.spaceId && target.refType === "record") {
-      try { await this.engine.change(target.session, target.refId, "unshare", doc.spaceId); }
-      catch { /* Membership already removed or ref missing; cross-session recall is already closed. */ }
-    }
-    await this.serial(async () => {
-      const fresh = await this.readDoc(mapId);
-      fresh.nodes = fresh.nodes.filter((node) => node.id !== nodeId);
-      fresh.edges = fresh.edges.filter((edge) => edge.from !== nodeId && edge.to !== nodeId);
-      fresh.revision++;
-      fresh.updatedAt = new Date().toISOString();
-      await this.writeDoc(fresh);
+    return this.serial(async () => {
+      const doc = await this.readDoc(mapId);
+      this.checkRevision(doc, input?.revision);
+      const nodes = doc.nodes.filter((n) => n.id !== nodeId);
+      if (nodes.length === doc.nodes.length) throw Error("星点不存在");
+      const ids = new Set(nodes.map((n) => n.id));
+      const next = await this.nextRevision({ ...doc, nodes, edges: doc.edges.filter((e) => ids.has(e.from) && ids.has(e.to)) });
+      await this.writeDoc(next);
+      return { ok: true, revision: next.revision, sharedRefsAffected: 0, impact: "仅移出星图展示，原共享引用保留在完整列表中" };
     });
-    return this.getMap(mapId);
   }
 
   /** Double-click / review: increases star weight without touching underlying text. */
@@ -618,329 +486,351 @@ export class MemoryStarmap {
       const doc = await this.readDoc(mapId);
       const node = doc.nodes.find((item) => item.id === nodeId);
       if (!node) throw notFound("星点不存在");
-      if (node.kind !== "core" || node.weight < 9) node.weight = Math.min(9, Math.round((node.weight + 0.2) * 10) / 10);
+      node.weight = Math.min(9, Math.round((node.weight + 0.2) * 10) / 10);
       node.updatedAt = new Date().toISOString();
-      doc.revision++;
-      doc.updatedAt = new Date().toISOString();
-      await this.writeDoc(doc);
+      const next = await this.nextRevision(doc);
+      await this.writeDoc(next);
       return { weight: node.weight };
     });
   }
 
-  async dedupeNodes(mapId: string) {
+  /** Deduplicate visual stars by lexical similarity of live text; never alters space refs. */
+  async dedupeNodes(mapId: string, input: any = {}) {
     this.guard();
     return this.serial(async () => {
       const doc = await this.readDoc(mapId);
-      const keep: StarNode[] = [];
-      const remap = new Map<string, string>();
-      const sorted = [...doc.nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.weight - a.weight || a.createdAt.localeCompare(b.createdAt));
-      for (const node of sorted) {
-        const twin = keep.find((other) => bigramSimilarity(other.text, node.text) >= 0.82 && !node.pinned);
-        if (twin) {
-          remap.set(node.id, twin.id);
-          twin.weight = Math.min(9, Math.round((twin.weight + 0.3) * 10) / 10);
-        } else keep.push({ ...node });
-      }
-      if (remap.size) {
-        doc.nodes = keep;
-        const pairs = new Set<string>();
-        const edges: StarEdge[] = [];
-        for (const edge of doc.edges) {
-          const from = remap.get(edge.from) || edge.from;
-          const to = remap.get(edge.to) || edge.to;
-          if (from === to) continue;
-          const key = [from, to].sort().join("|");
-          if (pairs.has(key)) continue;
-          pairs.add(key);
-          edges.push({ ...edge, from, to });
+      this.checkRevision(doc, input?.revision);
+      const found = await this.resolveLive(doc.nodes.map((n) => ({ session: n.session, record: n.refId })), CONSOLE_VIEWER);
+      const kept: StarNode[] = [];
+      const seen = new Map<string, Set<string>>();
+      let removed = 0;
+      for (const node of doc.nodes) {
+        const text: string = String(found.get(this.nodeKey(node.session, node.refId))?.text || "");
+        const bg = new Set<string>(Array.from(text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "")));
+        let dup: StarNode | undefined;
+        for (const prev of kept) {
+          const prevBg = seen.get(prev.id)!;
+          const inter = [...bg].filter((g) => prevBg.has(g)).length;
+          const dice = bg.size && prevBg.size ? (2 * inter) / (bg.size + prevBg.size) : 0;
+          if (dice >= 0.82) { dup = prev; break; }
         }
-        doc.edges = edges;
-        doc.revision++;
-        doc.updatedAt = new Date().toISOString();
-        await this.writeDoc(doc);
+        if (dup) {
+          removed++;
+          dup.weight = Math.min(9, Math.round((dup.weight + 0.3) * 10) / 10);
+          continue;
+        }
+        kept.push(node);
+        seen.set(node.id, bg);
       }
-      return { merged: remap.size, map: await this.getMap(mapId) };
+      const ids = new Set(kept.map((n) => n.id));
+      const next = await this.nextRevision({ ...doc, nodes: kept, edges: doc.edges.filter((e) => ids.has(e.from) && ids.has(e.to)) });
+      await this.writeDoc(next);
+      return { ok: true, removed, revision: next.revision, sharedRefsAffected: 0, impact: "仅合并星图星点，原共享引用不变" };
     });
   }
 
-  async addEdge(mapId: string, input: any, actor: "manual" | "host" = "manual") {
+  async addEdge(mapId: string, input: any) {
     this.guard();
-    const doc = await this.readDoc(mapId);
-    const edge = normalizeStarEdge({ ...input, source: actor, confirmed: input?.confirmed ?? true }, new Set(doc.nodes.map((node) => node.id)));
-    edge.id = this.freshEdgeId();
-    if (doc.edges.some((item) => (item.from === edge.from && item.to === edge.to) || (item.from === edge.to && item.to === edge.from)))
-      throw conflict("这两个星点之间已有连线");
-    const from = doc.nodes.find((node) => node.id === edge.from)!;
-    const to = doc.nodes.find((node) => node.id === edge.to)!;
-    if (input.authorize === true && edge.confirmed && from.session !== to.session) {
-      await this.shareNodeToSpace(doc, from);
-      await this.shareNodeToSpace(doc, to);
-    }
-    await this.serial(async () => {
-      const fresh = await this.readDoc(mapId);
-      fresh.edges.push(edge);
-      fresh.revision++;
-      fresh.updatedAt = new Date().toISOString();
-      await this.writeDoc(fresh);
+    return this.serial(async () => {
+      const doc = await this.readDoc(mapId);
+      this.checkRevision(doc, input?.revision);
+      const ids = new Set(doc.nodes.map((n) => n.id));
+      const edge = normalizeStarEdge({ from: input.from, to: input.to, kind: input.edgeKind || input.kind, weight: input.weight, note: input.note, source: input.source === "auto" ? "auto" : "manual" }, ids);
+      if (doc.edges.some((e) => (e.from === edge.from && e.to === edge.to) || (e.from === edge.to && e.to === edge.from)))
+        return { id: doc.id, revision: doc.revision, impact: "连线仅表示关联，不授予共享权限" };
+      const next = await this.nextRevision({ ...doc, edges: [...doc.edges, edge] });
+      await this.writeDoc(next);
+      return { id: next.id, edgeId: edge.id, revision: next.revision, impact: "连线仅表示关联，不授予共享权限" };
     });
-    return this.getMap(mapId);
   }
 
   async updateEdge(mapId: string, edgeId: string, input: any) {
     this.guard();
-    const doc = await this.readDoc(mapId);
-    const index = doc.edges.findIndex((edge) => edge.id === edgeId);
-    if (index < 0) throw notFound("连线不存在");
-    const updated = normalizeStarEdge({ ...input, source: input.source ?? doc.edges[index].source }, new Set(doc.nodes.map((node) => node.id)), doc.edges[index]);
-    updated.id = edgeId;
-    const from = doc.nodes.find((node) => node.id === updated.from)!;
-    const to = doc.nodes.find((node) => node.id === updated.to)!;
-    if (input.authorize === true && updated.confirmed && from.session !== to.session) {
-      await this.shareNodeToSpace(doc, from);
-      await this.shareNodeToSpace(doc, to);
-    }
-    await this.serial(async () => {
-      const fresh = await this.readDoc(mapId);
-      const current = fresh.edges.findIndex((edge) => edge.id === edgeId);
-      if (current < 0) throw notFound("连线不存在");
-      fresh.edges[current] = updated;
-      fresh.revision++;
-      fresh.updatedAt = new Date().toISOString();
-      await this.writeDoc(fresh);
+    return this.serial(async () => {
+      const doc = await this.readDoc(mapId);
+      this.checkRevision(doc, input?.revision);
+      const idx = doc.edges.findIndex((e) => e.id === edgeId);
+      if (idx < 0) throw Error("连线不存在");
+      const ids = new Set(doc.nodes.map((n) => n.id));
+      const edge = normalizeStarEdge({ kind: input.kind, weight: input.weight, note: input.note }, ids, doc.edges[idx]);
+      const edges = [...doc.edges];
+      edges[idx] = edge;
+      const next = await this.nextRevision({ ...doc, edges });
+      await this.writeDoc(next);
+      return { id: next.id, revision: next.revision };
     });
-    return this.getMap(mapId);
   }
 
-  async removeEdge(mapId: string, edgeId: string) {
+  async removeEdge(mapId: string, edgeId: string, input: any = {}) {
     this.guard();
-    await this.readDoc(mapId);
-    await this.serial(async () => {
-      const fresh = await this.readDoc(mapId);
-      fresh.edges = fresh.edges.filter((edge) => edge.id !== edgeId);
-      fresh.revision++;
-      fresh.updatedAt = new Date().toISOString();
-      await this.writeDoc(fresh);
+    return this.serial(async () => {
+      const doc = await this.readDoc(mapId);
+      this.checkRevision(doc, input?.revision);
+      const edges = doc.edges.filter((e) => e.id !== edgeId);
+      if (edges.length === doc.edges.length) throw Error("连线不存在");
+      const next = await this.nextRevision({ ...doc, edges });
+      await this.writeDoc(next);
+      return { ok: true, revision: next.revision, impact: "仅删除关联连线，不影响共享授权" };
     });
-    return this.getMap(mapId);
   }
 
-  async setSessionSpaceMembership(mapId: string, sessionId: string, joined: boolean) {
+  /** Delete the visual map only; bound space, members and shared refs stay untouched. */
+  async deleteMap(id: string, input: any = {}) {
     this.guard();
-    if (typeof joined !== "boolean") throw Error("加入状态必须为布尔值");
-    const doc = await this.readDoc(mapId);
-    if (!doc.spaceId) throw Error("星图未绑定共享空间");
-    await this.assertLiveSessions([sessionId]);
-    await this.ensureSpaceMembership(sessionId, doc.spaceId, joined);
-    return { ok: true, joined };
+    const doc = await this.readDoc(id);
+    this.checkRevision(doc, input?.revision);
+    await this.serial(() => unlink(this.mapFile(id)));
+    return { ok: true, spaceId: doc.spaceId, sharedRefsAffected: 0, impact: "仅删除星图视图，共享空间与逐条共享引用完整保留" };
   }
 
-  async setSessionRecallMode(sessionId: string, mode: "native" | "starmap" | null) {
+  private async readSuggestions(): Promise<Suggestion[]> {
+    try { const raw = JSON.parse(await readFile(this.suggestionsFile(), "utf8")); return Array.isArray(raw.suggestions) ? raw.suggestions : []; }
+    catch { return []; }
+  }
+  /** Console-only list of WL proposals (no authorized memory body text stored in suggestions). */
+  async listSuggestions() {
+    return (await this.readSuggestions()).filter((s) => s.status === "pending");
+  }
+  async dismissSuggestion(id: string) {
     this.guard();
-    if (mode !== null && mode !== "native" && mode !== "starmap") throw Error("召回规则需为 native、starmap 或 null");
-    await this.assertLiveSessions([sessionId]);
-    return this.updateSessionContext(sessionId, mode);
-  }
-
-  /**
-   * Spreading activation recall along confirmed (solid) edges, hooked into MemoryEngine.
-   * Returns null to fall back to native recall when switch/mode/membership is off.
-   */
-  async recall(id: string, query: string, opts: RecallOpts = {}): Promise<{ items: any[]; trace: any } | null> {
-    const config = await this.getConfig();
-    if (!config.enabled) return null;
-    const effectiveMode = opts.recallMode ?? config.defaultRecallMode;
-    if (effectiveMode !== "starmap") return null;
-    const state = await this.engine.state(id);
-    const memberships: string[] = state.memberships || [];
-    if (!memberships.length) return null;
-    const docs = (await this.allDocs()).filter((doc) => doc.spaceId && memberships.includes(doc.spaceId));
-    if (!docs.length) return null;
-
-    // Authorization: cross-session refs come only from native spaces this session has joined.
-    const allowedByMap = new Map<string, Set<string>>();
-    const spaceNameById = new Map<string, string>();
-    for (const doc of docs) {
-      const space = doc.spaceId ? await this.engine.spaceRefs(doc.spaceId) : null;
-      allowedByMap.set(doc.id, new Set((space?.refs || []).map((ref) => `${ref.session}:${ref.record}`)));
-      if (space) spaceNameById.set(doc.id, space.name);
-    }
-
-    const nodeMap = new Map<string, StarNode>();
-    const edgeMap = new Map<string, StarEdge>();
-    const nodeMapIds = new Map<string, string[]>(); // nodeId -> joined map ids containing it
-    for (const doc of docs) {
-      for (const node of doc.nodes) {
-        nodeMap.set(node.id, node);
-        if (!nodeMapIds.has(node.id)) nodeMapIds.set(node.id, []);
-        nodeMapIds.get(node.id)!.push(doc.id);
-      }
-      for (const edge of doc.edges) {
-        const key = `${edge.id}:${edge.confirmed ? 1 : 0}`;
-        if (!edgeMap.has(key)) edgeMap.set(key, edge);
-      }
-    }
-
-    const refsBySession = new Map<string, string[]>();
-    for (const node of nodeMap.values()) {
-      if (node.refType !== "record" || !node.refId) continue;
-      if (!refsBySession.has(node.session)) refsBySession.set(node.session, []);
-      refsBySession.get(node.session)!.push(node.refId);
-    }
-    const backing = new Map<string, any>();
-    for (const [session, ids] of refsBySession) {
-      try {
-        for (const item of await this.engine.recordsByIds(session, [...new Set(ids)])) backing.set(`${session}:${item.id}`, item);
-      } catch { /* Deleted session. */ }
-    }
-
-    const exclude = new Set(opts.exclude || []);
-    const halfLife = state.settings.half_life_days || 30;
-    const historical = /以前|过去|当时|去年|上个月|曾经|\d{4}[-年]/.test(query);
-    const queryTerms = words(query);
-    const now = Date.now();
-    const candidates: Array<{ node: StarNode; item: any; text: string; own: boolean; spaceName?: string; reasonHits: string[]; baseScore: number; contextExcluded?: boolean }> = [];
-    const indexed = [...nodeMap.values()].map((node) => {
-      const item = node.refType === "record" ? backing.get(`${node.session}:${node.refId}`) : undefined;
-      const text = item?.text ?? node.text;
-      return { node, item, text, terms: words(text + " " + node.label + " " + node.tags.join(" ")) };
+    return this.serial(async () => {
+      const list = await this.readSuggestions();
+      const item = list.find((s) => s.id === id);
+      if (!item) throw Error("建议不存在");
+      item.status = "dismissed";
+      await this.writeSuggestions(list);
+      return { ok: true };
     });
-    const freq = new Map<string, number>();
-    for (const entry of indexed) for (const term of entry.terms) freq.set(term, (freq.get(term) || 0) + 1);
-
-    const crossSpaceFor = (node: StarNode): { ok: boolean; spaceName?: string } => {
-      for (const mapId of nodeMapIds.get(node.id) || []) {
-        if (allowedByMap.get(mapId)?.has(`${node.session}:${node.refId}`)) {
-          const doc = docs.find((d) => d.id === mapId)!;
-          return { ok: true, spaceName: doc.spaceId ? spaceNameById.get(doc.spaceId) || doc.name : doc.name };
-        }
-      }
-      return { ok: false };
+  }
+  private async writeSuggestions(list: Suggestion[]) {
+    await mkdir(this.dir(), { recursive: true });
+    await atomic(this.suggestionsFile(), JSON.stringify({ version: 1, suggestions: list.slice(-200) }, null, 2));
+  }
+  /** WL proposes an association or sharing action; contains references + reason only, never memory body text. */
+  async suggest(fromSession: string, input: any) {
+    this.guard();
+    if (!fromSession || !/^[a-zA-Z0-9_-]{1,100}$/.test(fromSession)) throw Error("缺少有效来源会话");
+    if (!["share", "join", "revise", "edge"].includes(input?.kind)) throw Error("建议类型无效");
+    const refs: Ref[] = Array.isArray(input.refs) ? input.refs.slice(0, 10).map((r: any) => ({ session: String(r?.session || ""), record: String(r?.record || "") })) : [];
+    if (!refs.length || refs.some((r) => !r.session || !r.record || r.record.length > 200)) throw Error("建议需包含有效记忆引用");
+    const reason = typeof input.reason === "string" ? input.reason.trim().slice(0, 160) : "";
+    if (!reason) throw Error("请填写简短建议理由（不要粘贴记忆正文）");
+    const item: Suggestion = {
+      id: "sg_" + randomUUID().replaceAll("-", "").slice(0, 18),
+      ...(input.mapId ? { mapId: String(input.mapId) } : {}),
+      fromSession,
+      kind: input.kind,
+      refs,
+      ...(input.spaceId ? { spaceId: String(input.spaceId) } : {}),
+      ...(Array.isArray(input.sessionIds) ? { sessionIds: input.sessionIds.slice(0, 10).map(String) } : {}),
+      reason,
+      createdAt: new Date().toISOString(),
+      status: "pending",
     };
-
-    for (const { node, item, text, terms } of indexed) {
-      if (!text) continue;
-      // Context-excluded nodes are not injected again, but still seed/bridge graph diffusion.
-      const contextExcluded = exclude.has(text) || exclude.has(node.text);
-      const own = node.session === id;
-      let spaceName: string | undefined;
-      if (own) {
-        if (item) {
-          if (item.status !== "active") continue;
-          if (opts.revision && (item.persona_revision || item.delivery_id) && item.persona_revision !== opts.revision) continue;
-        } else if (node.refType !== "manual" || !node.confirmed) continue;
-      } else {
-        if (node.refType !== "record") continue;
-        if (item && !["episode", "cognition"].includes(item.kind)) continue;
-        if (!item || item.status !== "active") continue;
-        const grant = crossSpaceFor(node);
-        if (!grant.ok) continue;
-        spaceName = grant.spaceName;
-      }
-      const hits = queryTerms.filter((term) => terms.includes(term));
-      const relevance = hits.reduce((sum, term) =>
-        sum + Math.log(1 + (indexed.length + 1) / ((freq.get(term) || 0) + 0.5)), 0) / Math.sqrt(1 + terms.length / 40);
-      const freshness = node.pinned ? 1 : Math.pow(0.5, Math.max(0, now - (Date.parse(item?.ts || node.createdAt) || now)) / (86400000 * halfLife));
-      const score = relevance * (historical ? 1 : 0.2 + 0.8 * freshness) * (node.pinned ? 1.3 : 1) + (node.label && queryTerms.some((t) => node.label.includes(t)) ? relevance * 0.2 : 0);
-      candidates.push({ node, item, text, own, spaceName, reasonHits: hits, baseScore: score, contextExcluded });
-    }
-
-    const visibleIds = new Set(candidates.map((c) => c.node.id));
-    const adjacency = new Map<string, Array<{ to: string; weight: number }>>();
-    for (const edge of edgeMap.values()) {
-      if (!edge.confirmed || !visibleIds.has(edge.from) || !visibleIds.has(edge.to)) continue;
-      const w = Math.min(1.5, Math.max(0.2, edge.weight));
-      if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
-      if (!adjacency.has(edge.to)) adjacency.set(edge.to, []);
-      adjacency.get(edge.from)!.push({ to: edge.to, weight: w });
-      adjacency.get(edge.to)!.push({ to: edge.from, weight: w });
-    }
-
-    const byNodeId = new Map(candidates.map((c) => [c.node.id, c]));
-    const anchors = candidates.filter((c) => c.baseScore > 0).sort((a, b) => b.baseScore - a.baseScore || a.node.id.localeCompare(b.node.id)).slice(0, 16);
-    const active = new Map<string, { score: number; hop: number }>();
-    for (const anchor of anchors) active.set(anchor.node.id, { score: anchor.baseScore, hop: 0 });
-    // Best-first propagation up to 2 hops; displayOnly nodes bridge activation but are not injected.
-    const frontier: Array<{ id: string; score: number; hop: number }> = anchors.map((a) => ({ id: a.node.id, score: a.baseScore, hop: 0 }));
-    frontier.sort((a, b) => b.score - a.score);
-    while (frontier.length) {
-      const current = frontier.shift()!;
-      if (current.hop >= 2) continue;
-      const factor = current.hop === 0 ? 0.65 : 0.42;
-      for (const next of adjacency.get(current.id) || []) {
-        const score = current.score * factor * next.weight;
-        const prev = active.get(next.to);
-        if (!prev || score > prev.score + 1e-9) {
-          active.set(next.to, { score, hop: current.hop + 1 });
-          frontier.push({ id: next.to, score, hop: current.hop + 1 });
-          frontier.sort((a, b) => b.score - a.score);
-        }
-      }
-    }
-
-    const ranked = [...active.entries()]
-      .filter(([nodeId]) => {
-        const candidate = byNodeId.get(nodeId)!;
-        return !candidate.node.displayOnly && !candidate.contextExcluded && candidate.node.confirmed !== false;
-      })
-      .map(([nodeId, info]) => ({ candidate: byNodeId.get(nodeId)!, info }))
-      .sort((a, b) => b.info.score - a.info.score || a.candidate.node.id.localeCompare(b.candidate.node.id));
-
-    const budget = Math.max(0, Math.min(opts.budget ?? state.settings.recall_tokens, 4000));
-    let used = 0;
-    const selected: any[] = [];
-    for (const { candidate, info } of ranked) {
-      if (selected.length >= 24) break;
-      const positions = queryTerms.map((term) => candidate.text.toLowerCase().indexOf(term)).filter((pos) => pos >= 0);
-      const offset = positions.length ? Math.max(0, Math.min(...positions) - 100) : 0;
-      const reason = info.hop === 0
-        ? `星图命中：${candidate.reasonHits.join("、") || "种子关联"}`
-        : `星图联想：沿实线 ${info.hop} 跳扩散关联`;
-      const snippet: any = {
-        id: candidate.item?.id || candidate.node.id,
-        kind: candidate.item?.kind || (candidate.node.kind === "fact" ? "cognition" : "episode"),
-        source: candidate.item?.source || "user",
-        ...(candidate.own && candidate.item?.speaker ? { speaker: candidate.item.speaker } : {}),
-        ...(candidate.item ? attribution(candidate.item) : {}),
-        ts: candidate.item?.ts || candidate.node.createdAt,
-        ...(candidate.item?.occurred_at ? { occurred_at: candidate.item.occurred_at } : {}),
-        text: (offset ? "…" : "") + cut(candidate.text.slice(offset), 500),
-        outcome: candidate.item?.outcome || undefined,
-        ...(!candidate.own && candidate.spaceName ? { shared_space: candidate.spaceName } : {}),
-        ...(!candidate.own ? { from_session: (await this.sessionLabel(candidate.node.session)) } : {}),
-      };
-      if (snippet.kind === "cognition") snippet.uncertain = candidate.item?.uncertain ?? true;
-      const size = estimateTokens(JSON.stringify(snippet));
-      if (used + size > budget) continue;
-      selected.push({ ...snippet, score: info.score, reason });
-      used += size;
-    }
-    const trace = {
-      query: cut(query, 200),
-      mode: "starmap",
-      starmaps: docs.map((doc) => doc.id),
-      selected: selected.map((item) => ({ id: item.id, reason: item.reason, score: item.score })),
-      estimated_tokens: used,
-      candidates: candidates.length,
-      omitted: ranked.length - selected.length,
-    };
-    return { items: selected, trace };
+    await this.serial(async () => this.writeSuggestions([...(await this.readSuggestions()), item]));
+    return { ok: true, id: item.id, impact: "已提交建议，未改变任何共享授权" };
   }
 
-  private async sessionLabel(sessionId: string): Promise<string> {
+  // ---------- One-time console confirmation tickets (persona-transfer pattern) ----------
+
+  private normalizeTarget(action: string, input: any) {
+    if (!CONFIRM_ACTIONS.has(action)) throw Error("不支持的待确认操作");
+    const cleanRefs = (value: any): Ref[] => {
+      if (!Array.isArray(value) || !value.length || value.length > 500) throw Error("记录引用列表无效");
+      return value.map((r: any) => {
+        const session = String(r?.session || ""), record = String(r?.record || "");
+        if (!/^[a-zA-Z0-9_-]{1,100}$/.test(session) || !/^[A-Za-z0-9_-]{1,200}$/.test(record)) throw Error("记录引用无效");
+        return { session, record };
+      });
+    };
+    const cleanSpaceId = () => {
+      const sid = String(input?.spaceId || "");
+      if (!/^space_[a-f0-9]{32}$/.test(sid)) throw Error("共享空间ID无效");
+      return sid;
+    };
+    const cleanSessions = () => {
+      if (!Array.isArray(input?.sessionIds) || !input.sessionIds.length || input.sessionIds.length > 20) throw Error("会话列表无效");
+      return [...new Set<string>(input.sessionIds.map((x: any) => String(x)))].filter((x: string) => /^[a-zA-Z0-9_-]{1,100}$/.test(x));
+    };
+    if (action === "share" || action === "unshare")
+      return { spaceId: cleanSpaceId(), refs: cleanRefs(input.refs) };
+    if (action === "join" || action === "leave")
+      return { spaceId: cleanSpaceId(), sessionIds: cleanSessions() };
+    if (action === "revise") {
+      const session = String(input?.session || ""), record = String(input?.record || "");
+      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(session) || !/^[A-Za-z0-9_-]{1,200}$/.test(record)) throw Error("记录引用无效");
+      const text = input?.text;
+      if (typeof text !== "string" || !text.trim() || Array.from(text.trim()).length > 500) throw Error("修订正文需为1–500字符");
+      return { session, record, text: text.trim() };
+    }
+    const session = String(input?.session || ""), record = String(input?.record || "");
+    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(session) || !/^[A-Za-z0-9_-]{1,200}$/.test(record)) throw Error("记录引用无效");
+    return { session, record };
+  }
+
+  private async versionsFor(target: any, mapId?: string) {
+    const sessions = new Set<string>();
+    for (const ref of target.refs || []) sessions.add(ref.session);
+    if (target.session) sessions.add(target.session);
+    for (const sid of target.sessionIds || []) sessions.add(sid);
+    const states: Record<string, string> = {};
+    for (const sid of sessions) states[sid] = await this.engine.sessionStateVersion(sid);
+    const map = mapId && MAP_ID.test(mapId) ? (await this.readDoc(mapId)).revision : undefined;
+    return { space: await this.engine.spaceDataVersion(), states, ...(map !== undefined ? { map } : {}) };
+  }
+
+  private take(input: any, tab: string) {
+    const ticket = this.pending.get(tab);
+    if (!ticket || ticket.key !== input?.ticket || ticket.action !== input?.action || ticket.target !== JSON.stringify(input?.target))
+      throw invalid();
+    ticket.clear();
+    if (Date.now() >= ticket.expires) throw invalid();
+    return ticket;
+  }
+
+  private remember(tab: string, action: string, target: any, versions: any): string {
+    if (!TAB_PATTERN.test(tab)) throw Error("控制台标签页标识无效");
+    if (this.busy.has(tab)) throw busyError();
+    const previous = this.pending.get(tab);
+    if (previous) previous.clear();
+    if (this.pending.size >= 64) throw Error("待确认操作过多，请先取消后再试");
+    const key = randomUUID().replaceAll("-", "");
+    const expires = Date.now() + TICKET_TTL_MS;
+    const clear = () => {
+      clearTimeout(timer);
+      this.pending.delete(tab);
+    };
+    const timer = setTimeout(clear, TICKET_TTL_MS).unref();
+    this.pending.set(tab, { key, tab, action, target: JSON.stringify(target), versions, expires, clear });
+    return key;
+  }
+
+  /** Preview an authorization/memory-changing action and bind a one-time ticket to exact target + versions. */
+  async previewConfirm(input: any, tab: string) {
+    this.guard();
+    if (!TAB_PATTERN.test(tab)) throw Error("控制台标签页标识无效");
+    if (this.busy.has(tab)) throw busyError();
+    const action = String(input?.action || "");
+    const target = this.normalizeTarget(action, input);
+    const space = target.spaceId ? await this.engine.spaceRefs(target.spaceId) : null;
+    if (target.spaceId && !space) throw Error("共享空间不存在");
+    let members: string[] = [];
+    if (space) {
+      for (const s of await this.listSessions()) {
+        const st = await this.engine.state(s.id);
+        if ((st.memberships || []).includes(space.id)) members.push(s.id);
+      }
+    }
+    const refs: Ref[] = target.refs || (target.session && target.record ? [{ session: target.session, record: target.record }] : []);
+    if (action === "share" && refs.some((ref) => !members.includes(ref.session)))
+      throw Error("部分来源会话尚未加入该共享空间，请先确认加入空间");
+    const found = await this.resolveLive(refs, CONSOLE_VIEWER);
+    const records = refs.map((ref) => {
+      const item = found.get(this.nodeKey(ref.session, ref.record));
+      return { session: ref.session, record: ref.record, ...(item ? { text: String(item.text).slice(0, 500), status: item.status } : { status: "missing" }) };
+    });
+    if (records.some((r) => r.status === "missing")) throw Error("部分记录已不存在，请刷新后重新选择");
+    const preview: any = {
+      action,
+      target,
+      space: space ? { id: space.id, name: space.name } : null,
+      members,
+      records,
+      ...(target.sessionIds ? { sessionIds: target.sessionIds } : {}),
+      ...(target.text !== undefined ? { proposedText: target.text } : {}),
+      gainsAccess: action === "share" ? members : action === "join" ? target.sessionIds : [],
+      losesAccess: action === "unshare" ? members : action === "leave" ? target.sessionIds : [],
+      warning: action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
+    };
+    const versions = await this.versionsFor(target, input?.mapId);
+    const ticket = this.remember(tab, action, target, versions);
+    return { ticket, ...preview };
+  }
+
+  async cancelConfirm(input: any, tab: string) {
+    const ticket = this.take(input, tab);
+    return { ok: true, action: ticket.action, result: "已取消" };
+  }
+
+  /** Consume a one-time ticket synchronously, verify versions, then execute exactly once. */
+  async confirmAction(input: any, tab: string) {
+    this.guard();
+    const ticket = this.take(input, tab);
+    if (this.busy.has(tab)) throw busyError();
+    this.busy.add(tab);
     try {
-      const meta = await this.memory.sessionMeta(sessionId);
-      return meta?.name ? `${meta.name}（${sessionId}）` : sessionId;
-    } catch { return sessionId; }
+      const target = JSON.parse(ticket.target);
+      const versions = await this.versionsFor(target, input?.mapId);
+      if (versions.space !== ticket.versions.space || JSON.stringify(versions.states) !== JSON.stringify(ticket.versions.states)
+        || (ticket.versions.map !== undefined && versions.map !== ticket.versions.map))
+        throw outdated();
+      const result = await this.executeConfirmed(ticket.action, target);
+      if ((ticket.action === "share" || ticket.action === "unshare") && target.spaceId) {
+        await this.syncBoundMapsAfterShare(target.spaceId, ticket.action, target.refs);
+      }
+      return { ok: true, action: ticket.action, ...result };
+    } finally {
+      this.busy.delete(tab);
+    }
   }
 
-  // Types re-exported for tool & HTTP layers.
+  private async executeConfirmed(action: string, target: any) {
+    if (action === "share" || action === "unshare") {
+      let applied = 0;
+      for (const ref of target.refs) {
+        try { await this.engine.change(ref.session, ref.record, action, target.spaceId); applied++; }
+        catch (e: any) {
+          if (action === "unshare")
+            throw Object.assign(Error(`撤回共享失败（${ref.session}:${ref.record}）：${e.message}。星图星点已保留，请重试`), { status: 409, retryable: true });
+          throw e;
+        }
+      }
+      return { applied, sharedRefsAffected: applied };
+    }
+    if (action === "join" || action === "leave") {
+      let applied = 0;
+      for (const sid of target.sessionIds) {
+        const s = await this.engine.state(sid);
+        const memberships = new Set(s.memberships || []);
+        if (action === "join") memberships.add(target.spaceId);
+        else memberships.delete(target.spaceId);
+        await this.engine.settings(sid, { enabled: s.settings.enabled, half_life_days: s.settings.half_life_days, recall_tokens: s.settings.recall_tokens }, [...memberships]);
+        applied++;
+      }
+      return { applied, membershipsAffected: applied };
+    }
+    if (action === "revise") {
+      await this.engine.revise(target.session, target.record, target.text);
+      return { applied: 1, originalMemoryRevised: true };
+    }
+    await this.engine.change(target.session, target.record, action);
+    return { applied: 1, originalMemoryChanged: action };
+  }
+
+  /** Best-effort visual sync after confirmed share/unshare; never creates or removes authorization. */
+  private async syncBoundMapsAfterShare(spaceId: string, action: "share" | "unshare", refs: Ref[]) {
+    const docs = (await this.allDocs()).filter((d) => d.spaceId === spaceId);
+    for (const doc of docs) {
+      await this.serial(async () => {
+        const current = await this.readDoc(doc.id);
+        let nodes = current.nodes;
+        if (action === "share") {
+          const usable = await this.poolForSpace(spaceId);
+          const byKey = new Map(usable.map((c) => [this.nodeKey(c.session, c.refId), c]));
+          for (const ref of refs) {
+            const key = this.nodeKey(ref.session, ref.record);
+            const item = byKey.get(key);
+            if (!item || nodes.some((n) => this.nodeKey(n.session, n.refId) === key)) continue;
+            nodes = [...nodes, this.candidateToNode(current.id, item, nodes.length + 1)];
+          }
+        }
+        const ids = new Set(nodes.map((n) => n.id));
+        const next = await this.nextRevision({ ...current, nodes, edges: current.edges.filter((e) => ids.has(e.from) && ids.has(e.to)) });
+        await this.writeDoc(next);
+      }).catch(() => { /* Sharing already succeeded; visual sync can be retried by regenerate. */ });
+    }
+  }
+
   static readonly kinds = STAR_KINDS;
   static readonly edgeKinds = EDGE_KINDS;
-  static readonly edgeKindLabels: Record<StarEdge["kind"], string> = {
-    related: "相关",
-    cause: "因果",
-    evolves: "演变",
-    contradicts: "矛盾",
-    "part-of": "组成",
-  };
 }

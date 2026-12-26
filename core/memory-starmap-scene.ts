@@ -9,30 +9,29 @@ export type StarKind = (typeof STAR_KINDS)[number];
 export const EDGE_KINDS = ["related", "cause", "evolves", "contradicts", "part-of"] as const;
 export type StarEdgeKind = (typeof EDGE_KINDS)[number];
 
+/** Persisted star node: a reference plus neutral display metadata, never a cached memory body. */
 export type StarNode = {
   id: string;
-  refType: "record" | "manual";
+  refType: "record";
   session: string;
   refId: string;
   label: string;
-  text: string;
+  cluster: string;
   kind: StarKind;
   tags: string[];
   weight: number;
   pinned: boolean;
-  displayOnly: boolean;
-  confirmed: boolean;
   source: "auto" | "manual" | "host";
   createdAt: string;
   updatedAt: string;
 };
 
+/** An edge is an association only; it never grants or widens sharing authorization. */
 export type StarEdge = {
   id: string;
   from: string;
   to: string;
   kind: StarEdgeKind;
-  confirmed: boolean;
   weight: number;
   note: string;
   source: "auto" | "manual" | "host";
@@ -43,7 +42,7 @@ export type StarMapDoc = {
   id: string;
   name: string;
   description: string;
-  spaceId: string | null;
+  spaceId: string;
   seed: string;
   query?: string;
   revision: number;
@@ -53,8 +52,9 @@ export type StarMapDoc = {
   edges: StarEdge[];
 };
 
+/** In-memory seed selection input; `text` is used only for selection and is never persisted. */
 export type SeedCandidate = {
-  refType: StarNode["refType"];
+  refType: "record";
   session: string;
   refId: string;
   label: string;
@@ -143,39 +143,37 @@ function cleanWeight(value: unknown, min: number, max: number, fallback: number)
 export function normalizeStarNode(raw: any, previous?: StarNode): StarNode {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("星点格式无效");
   const now = new Date().toISOString();
-  const refType = raw.refType ?? previous?.refType ?? "manual";
-  if (!["record", "manual"].includes(refType)) throw Error("星点来源类型无效（仅支持长期记忆 record 或星图内 manual）");
+  if ((raw.refType ?? previous?.refType ?? "record") !== "record") throw Error("星点只能引用主干记忆记录");
   const session = String(raw.session ?? previous?.session ?? "");
   if (!SESSION_PATTERN.test(session)) throw Error("星点所属会话ID无效");
   const refId = String(raw.refId ?? previous?.refId ?? "");
-  if (refId.length > 200 || !/^[A-Za-z0-9_-]*$/.test(refId)) throw Error("星点引用ID无效");
+  if (!refId || refId.length > 200 || !/^[A-Za-z0-9_-]+$/.test(refId)) throw Error("星点引用ID无效");
   const kind = raw.kind ?? previous?.kind ?? "event";
   if (!(STAR_KINDS as readonly string[]).includes(kind)) throw Error("星点类型无效");
   const rawTags = raw.tags ?? previous?.tags ?? [];
   if (!Array.isArray(rawTags) || rawTags.length > 6) throw Error("星点标签最多6个");
   const tags = [...new Set(rawTags.map((tag) => cleanText(tag, 24, "标签")))];
-  const label = raw.label !== undefined ? cleanText(raw.label, 120, "星点标题") : previous?.label ?? "";
-  const text = raw.text !== undefined ? cleanText(raw.text, 16000, "星点正文", true) : previous?.text ?? label;
+  const label = raw.label !== undefined
+    ? cleanText(raw.label, 120, "星点标题")
+    : previous?.label ?? `${inferTopic("", tags)}·${refId.slice(0, 6)}`;
+  const cluster = raw.cluster !== undefined
+    ? cleanText(raw.cluster, 24, "星点主题")
+    : previous?.cluster ?? inferTopic("", tags);
   const source = raw.source ?? previous?.source ?? "manual";
   if (!["auto", "manual", "host"].includes(source)) throw Error("星点来源无效");
-  const bool = (value: unknown, fallback: boolean) => {
-    if (value === undefined) return fallback;
-    if (typeof value !== "boolean") throw Error("星点开关字段需为布尔值");
-    return value;
-  };
+  const pinned = raw.pinned === undefined ? previous?.pinned ?? false : raw.pinned;
+  if (typeof pinned !== "boolean") throw Error("恒星标记需为布尔值");
   return {
     id: previous?.id ?? (typeof raw.id === "string" && ID_PATTERN.test(raw.id) ? raw.id : ""),
-    refType,
+    refType: "record",
     session,
     refId,
-    label: label || Array.from(text).slice(0, 32).join(""),
-    text,
+    label,
+    cluster,
     kind,
     tags,
     weight: cleanWeight(raw.weight, 1, 9, previous?.weight ?? 3),
-    pinned: bool(raw.pinned, previous?.pinned ?? false),
-    displayOnly: bool(raw.displayOnly, previous?.displayOnly ?? false),
-    confirmed: bool(raw.confirmed, previous?.confirmed ?? true),
+    pinned,
     source,
     createdAt: previous?.createdAt ?? now,
     updatedAt: now,
@@ -191,7 +189,6 @@ export function normalizeStarEdge(raw: any, nodeIds: Set<string>, previous?: Sta
   if (from === to) throw Error("星点不能与自己连线");
   const kind = raw.kind ?? previous?.kind ?? "related";
   if (!(EDGE_KINDS as readonly string[]).includes(kind)) throw Error("连线关系类型无效");
-  if (raw.confirmed !== undefined && typeof raw.confirmed !== "boolean") throw Error("连线确认状态需为布尔值");
   const source = raw.source ?? previous?.source ?? "manual";
   if (!["auto", "manual", "host"].includes(source)) throw Error("连线来源无效");
   return {
@@ -199,7 +196,6 @@ export function normalizeStarEdge(raw: any, nodeIds: Set<string>, previous?: Sta
     from,
     to,
     kind,
-    confirmed: raw.confirmed ?? previous?.confirmed ?? true,
     weight: cleanWeight(raw.weight, 0.1, 2, previous?.weight ?? 1),
     note: raw.note === undefined ? previous?.note ?? "" : cleanText(raw.note, 200, "连线备注", true),
     source,
@@ -207,7 +203,6 @@ export function normalizeStarEdge(raw: any, nodeIds: Set<string>, previous?: Sta
 }
 
 function tokensOf(text: string): Set<string> {
-  // Lightweight deterministic lexical tokens: latin/digit runs and CJK bigrams.
   const lower = text.toLowerCase().normalize("NFKC");
   const out = new Set<string>();
   for (const match of lower.matchAll(/[a-z0-9]{2,}/g)) out.add(match[0]);
@@ -241,9 +236,9 @@ export type StarSelection = {
 };
 
 /**
- * Deterministically select pool entries from (seed, query).
- * With query: seed lexical anchors and grow outward along lexical similarity.
- * Without query: stratified deterministic sampling by topic and recency.
+ * Deterministically select pool entries from (seed, query) using in-memory text only.
+ * With query: lexical anchors and growth along similarity.
+ * Without query: stratified deterministic sampling by topic.
  */
 export function selectSeedCandidates(input: {
   pool: ScoredCandidate[];
@@ -267,7 +262,6 @@ export function selectSeedCandidates(input: {
     if (item.text.length > 4000) return false;
     return true;
   });
-  // Deterministic input order before dedupe (independent of caller pool order).
   clean.sort((a, b) => (a.ts || "").localeCompare(b.ts || "") || (a.session + ":" + a.refId).localeCompare(b.session + ":" + b.refId));
   type Kept = ScoredCandidate & { tokens: Set<string>; bg: Set<string>; relScore: number; tieScore: number };
   const kept: Kept[] = [];
@@ -353,28 +347,25 @@ export function selectSeedCandidates(input: {
     }
   }
   return {
-    candidates: chosen.map(({ tokens: _tokens, ...rest }) => rest),
+    candidates: chosen.map(({ tokens: _tokens, bg: _bg, relScore: _r, tieScore: _t, ...rest }) => rest),
     usedQuery: !!queryTokens.size,
     dedupedCount,
   };
 }
 
-/**
- * Build candidate edges from shared lexical content. Auto edges default to dashed
- * (confirmed: false) so visual suggestions never grant cross-session recall by themselves.
- */
+/** Build candidate association edges from neutral metadata (cluster + tags), never from cached body text. */
 export function suggestStarEdges(
   nodes: StarNode[],
   options: { threshold?: number; maxPerNode?: number; includeExisting?: boolean } = {},
 ): StarEdge[] {
-  const threshold = options.threshold ?? 0.18;
+  const threshold = options.threshold ?? 0.2;
   const maxPerNode = Math.max(0, Math.min(8, options.maxPerNode ?? 2));
-  const tokens = new Map(nodes.map((node) => [node.id, tokensOf(node.text + " " + node.tags.join(" "))]));
+  const tokens = new Map(nodes.map((node) => [node.id, tokensOf(`${node.cluster} ${node.tags.join(" ")}`)]));
   const pairs: Array<{ a: StarNode; b: StarNode; score: number }> = [];
   for (let i = 0; i < nodes.length; i++) {
     for (let j = i + 1; j < nodes.length; j++) {
       const a = nodes[i], b = nodes[j];
-      const score = jaccard(tokens.get(a.id)!, tokens.get(b.id)!) + bigramSimilarity(a.text, b.text) * 0.25;
+      const score = jaccard(tokens.get(a.id)!, tokens.get(b.id)!);
       if (score >= threshold) pairs.push({ a, b, score });
     }
   }
@@ -394,7 +385,6 @@ export function suggestStarEdges(
       from: a.id,
       to: b.id,
       kind: "related",
-      confirmed: false,
       weight: Math.round(Math.min(1.6, 0.5 + score * 3) * 100) / 100,
       note: "",
       source: "auto",
@@ -403,11 +393,11 @@ export function suggestStarEdges(
   return edges.slice(0, Math.max(maxPerNode * nodes.length, 0));
 }
 
-export type PositionedStar = StarNode & { x: number; y: number; z: number; cluster: string; text: string };
+export type PositionedStar = StarNode & { x: number; y: number; z: number };
 
 /**
- * Deterministic 3D layout. Same (map.id, seed) always yields identical positions,
- * independent of array ordering of nodes/edges.
+ * Deterministic 3D layout based on neutral cluster metadata.
+ * Same (map.id, seed, nodes) always yields identical positions.
  */
 export function layoutStarMap(
   map: Pick<StarMapDoc, "id" | "seed" | "nodes" | "edges">,
@@ -417,7 +407,7 @@ export function layoutStarMap(
   const ordered = [...map.nodes].sort((a, b) => a.id.localeCompare(b.id));
   const clusters = new Map<string, StarNode[]>();
   for (const node of ordered) {
-    const cluster = inferTopic(node.text, node.tags);
+    const cluster = node.cluster || inferTopic("", node.tags);
     if (!clusters.has(cluster)) clusters.set(cluster, []);
     clusters.get(cluster)!.push(node);
   }
@@ -439,21 +429,19 @@ export function layoutStarMap(
   });
   const out: PositionedStar[] = [];
   for (const node of ordered) {
-    const cluster = inferTopic(node.text, node.tags);
+    const cluster = node.cluster || inferTopic("", node.tags);
     const center = centers.get(cluster)!;
     const rng = createRng(`${map.id}|${seed}|node|${node.id}`);
     const u = rng() * 2 - 1;
     const phi = rng() * Math.PI * 2;
     const s = Math.sqrt(Math.max(0, 1 - u * u));
-    // Heavier and pinned stars sit closer to their cluster's core.
-    const shellFactor = node.pinned ? 0.12 : node.displayOnly ? 0.95 : Math.max(0.2, 1 - (node.weight - 1) / 14);
+    const shellFactor = node.pinned ? 0.12 : Math.max(0.2, 1 - (node.weight - 1) / 14);
     const radius = center.radius * shellFactor * (0.45 + rng() * 0.55);
     out.push({
       ...node,
       x: Math.round((center.x + Math.cos(phi) * s * radius) * 100) / 100,
       y: Math.round((center.y + u * radius * 0.8) * 100) / 100,
       z: Math.round((center.z + Math.sin(phi) * s * radius) * 100) / 100,
-      cluster,
     });
   }
   return out;

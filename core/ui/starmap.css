@@ -3,26 +3,34 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 .starmap-wrap { display: flex; flex-direction: column; gap: 12px; }
-.starmap-controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding: 10px 12px; background: var(--panel-soft, rgba(120,120,120,0.06)); border-radius: 10px; }
+.starmap-controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding: 10px 12px; background: var(--surface, #fff); border: 1px solid var(--line, #e9ebf1); border-radius: 10px; }
 .starmap-controls label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
-.starmap-controls select, .starmap-controls input[type="text"], .starmap-controls input[type="number"] { padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border, rgba(128,128,128,0.35)); background: var(--bg, transparent); color: inherit; max-width: 220px; }
+.starmap-controls select, .starmap-controls input[type="text"], .starmap-controls input[type="number"] { padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line, #e9ebf1); background: var(--bg, #f7f8fc); color: var(--text, #272b39); max-width: 220px; }
+.starmap-controls .btn.active { background: var(--accent, #6158d9); color: #fff; border-color: var(--accent, #6158d9); }
+.starmap-note { font-size: 12px; color: var(--muted, #818696); line-height: 1.6; padding: 0 2px; }
 .starmap-body { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 14px; }
 @media (max-width: 1100px) { .starmap-body { grid-template-columns: 1fr; } }
-.starmap-stage { position: relative; border-radius: 12px; overflow: hidden; background: radial-gradient(circle at 50% 45%, #172442 0%, #0a1020 70%, #060a14 100%); min-height: 560px; }
+/* The starfield is an intentionally dark viewport inset; it inherits the theme accent tint. */
+.starmap-stage { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid var(--line, #e9ebf1); background: radial-gradient(circle at 50% 45%, color-mix(in srgb, var(--accent, #6158d9) 18%, #172442) 0%, #0a1020 70%, #060a14 100%); min-height: 560px; }
 .starmap-stage canvas { display: block; width: 100%; height: 560px; cursor: grab; }
 .starmap-stage canvas.dragging { cursor: grabbing; }
 .starmap-stage canvas.link-mode { cursor: crosshair; }
-.starmap-overlay { position: absolute; left: 12px; top: 10px; right: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; color: #cfd8ea; font-size: 12px; text-shadow: 0 1px 3px rgba(0,0,0,0.8); }
+.starmap-overlay { position: absolute; left: 12px; top: 10px; right: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; color: #e4ecff; font-size: 12px; text-shadow: 0 1px 3px rgba(0,0,0,0.8); }
 .starmap-overlay > * { pointer-events: auto; }
-.starmap-overlay input[type="search"] { background: rgba(12,20,38,0.75); border: 1px solid rgba(160,185,230,0.3); color: #e5edff; border-radius: 6px; padding: 4px 9px; width: 180px; }
-.starmap-overlay button { background: rgba(22,34,60,0.8); color: #d7e3ff; border: 1px solid rgba(160,185,230,0.35); border-radius: 6px; padding: 4px 9px; cursor: pointer; }
-.starmap-overlay button.active { background: #3556a8; color: #fff; }
+.starmap-overlay input[type="search"] { background: color-mix(in srgb, var(--surface, #fff) 14%, #0a1020); border: 1px solid rgba(160,185,230,0.35); color: #e5edff; border-radius: 6px; padding: 4px 9px; width: 180px; }
+.starmap-overlay button { background: color-mix(in srgb, var(--accent, #6158d9) 24%, #162444); color: #e5edff; border: 1px solid rgba(160,185,230,0.35); border-radius: 6px; padding: 4px 9px; cursor: pointer; }
+.starmap-overlay button.active { background: var(--accent, #6158d9); color: #fff; border-color: var(--accent, #6158d9); }
 .starmap-hud { position: absolute; left: 12px; bottom: 10px; color: rgba(215,227,255,0.75); font-size: 12px; text-shadow: 0 1px 2px rgba(0,0,0,0.9); pointer-events: none; }
 .starmap-side { display: flex; flex-direction: column; gap: 12px; max-height: 620px; overflow-y: auto; }
-.starmap-card { border: 1px solid var(--border, rgba(128,128,128,0.25)); border-radius: 10px; padding: 12px; }
+.starmap-card { border: 1px solid var(--line, #e9ebf1); border-radius: 10px; padding: 12px; background: var(--surface, #fff); }
 .starmap-card h3 { margin: 0 0 8px; font-size: 15px; }
-.starmap-detail-text { white-space: pre-wrap; word-break: break-word; background: var(--panel-soft, rgba(120,120,120,0.06)); border-radius: 8px; padding: 8px; max-height: 220px; overflow-y: auto; font-size: 13px; }
+.starmap-detail-text { white-space: pre-wrap; word-break: break-word; background: var(--bg, #f7f8fc); border-radius: 8px; padding: 8px; max-height: 220px; overflow-y: auto; font-size: 13px; }
 .starmap-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.starmap-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; background: rgba(90,120,200,0.18); margin: 2px 4px 2px 0; }
-.starmap-badge.warn { background: rgba(230,160,40,0.2); }
-.starmap-badge.ok { background: rgba(60,180,110,0.2); }
+.starmap-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; background: var(--accent-soft, #f0edfc); color: var(--text, #272b39); margin: 2px 4px 2px 0; }
+.starmap-badge.warn { background: color-mix(in srgb, #e6a028 20%, var(--surface, #fff)); }
+.starmap-badge.ok { background: color-mix(in srgb, var(--green, #2d9d78) 18%, var(--surface, #fff)); }
+.starmap-list { display: flex; flex-direction: column; gap: 10px; }
+.starmap-list-row { border: 1px solid var(--line, #e9ebf1); border-radius: 10px; padding: 12px; background: var(--surface, #fff); }
+.starmap-list-text { margin: 8px 0; padding: 8px; border-radius: 8px; background: var(--bg, #f7f8fc); font-size: 13px; white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow-y: auto; }
+.starmap-preview ul { margin: 6px 0; }
+.starmap-preview p { margin: 6px 0; }

@@ -64,7 +64,6 @@ type SearchOptions = {
   revision?: string;
   archived?: boolean;
   persistTrace?: boolean;
-  recallMode?: "native" | "starmap";
 };
 type MemoryInspection = { session: string; routes?: Map<string, ChannelDeliveryRef> };
 export function estimateTokens(text: string) {
@@ -335,8 +334,6 @@ export class MemoryEngine {
   types = new Map<string, { owner: string; version: number }>();
   maintenance: (id?: string) => boolean = () => false;
   inputEditGuard: (id: string) => (() => void) = () => () => {};
-  // Optional opt-in recall overlay (memory starmap). Returns null to fall back to native search.
-  starmapRecall: ((id: string, query: string, opts: SearchOptions) => Promise<{ items: any[]; trace: any } | null>) | null = null;
   private readonly memoryDefaults: Record<string, unknown>;
   constructor(memory: Memory, memoryDefaults: Record<string, unknown> = {}) {
     this.memory = memory;
@@ -880,7 +877,7 @@ export class MemoryEngine {
   private async searchRecords(id: string, query: string, opts: SearchOptions, inspectBackground: boolean) {
     if (typeof query !== "string" || query.length > 16000)
       throw Error("检索文字无效");
-    const s = await this.state(id);
+    const s = await this.state(id), all = await this.visible(id, inspectBackground);
     if (!opts.manual && !s.settings.enabled)
       return {
         items: [],
@@ -892,17 +889,6 @@ export class MemoryEngine {
           omitted: 0,
         },
       };
-    if (!opts.manual && !inspectBackground && this.starmapRecall) {
-      const mapped = await this.starmapRecall(id, query, opts);
-      if (mapped) {
-        if (opts.persistTrace !== false)
-          await this.update(id, (state) => {
-            state.trace = mapped.trace;
-          });
-        return mapped;
-      }
-    }
-    const all = await this.visible(id, inspectBackground);
     const historical =
       opts.manual || /以前|过去|当时|去年|上个月|曾经|\d{4}[-年]/.test(query);
     const candidates = all.filter(
@@ -1038,6 +1024,32 @@ export class MemoryEngine {
     const data = await this.spaceData();
     const space = data.spaces.find((x: any) => x.id === spaceId);
     return space ? { id: space.id, name: space.name, refs: [...space.refs] } : null;
+  }
+  /** Read requested records strictly through the viewer's native visibility boundary. */
+  async authorizedRecords(viewer: string, refs: Array<{ session: string; record: string }>) {
+    if (!Array.isArray(refs) || refs.length > 2000) throw Error("批量读取记录数量无效");
+    await this.valid(viewer);
+    const wanted = new Set(refs.map((x) => `${x.session}:${x.record}`));
+    const all = await this.visible(viewer);
+    return all
+      .filter((item: any) => wanted.has(`${item.session}:${item.id}`))
+      .map((item: any) => {
+        // Cross-session references never expose private contact details.
+        if (item.session !== viewer) {
+          const { speaker: _localContact, ...shared } = item;
+          return shared;
+        }
+        return item;
+      });
+  }
+  /** Content digest of the shared authorization file (for one-time confirmation tickets). */
+  async spaceDataVersion() {
+    return createHash("sha256").update(await readFile(await this.path("shared", "spaces.json"), "utf8")).digest("hex").slice(0, 32);
+  }
+  /** Content digest of a session's core state (for one-time confirmation tickets). */
+  async sessionStateVersion(id: string) {
+    await this.valid(id);
+    return createHash("sha256").update(await readFile(await this.file(id), "utf8")).digest("hex").slice(0, 32);
   }
   /** Revise the text of a stored long-term record (not raw chat messages). */
   async revise(id: string, recordId: string, text: string) {

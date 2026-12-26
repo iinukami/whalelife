@@ -6,6 +6,7 @@ import { api, escapeHTML as e } from "./api.js";
 
 const EDGE_LABELS = { related: "相关", cause: "因果", evolves: "演变", contradicts: "矛盾", "part-of": "组成" };
 const KIND_LABELS = { fact: "事实", event: "经历", conclusion: "结论", message: "对话", diary: "日记", core: "笔记" };
+const ACTION_LABELS = { share: "发布共享引用", unshare: "撤回共享引用", join: "加入共享空间", leave: "退出共享空间", revise: "修订原记忆正文", archive: "归档原记忆", restore: "恢复原记忆" };
 const PALETTE = ["#6cc8ff", "#9b8cff", "#63e2b7", "#ffca6c", "#ff8da1", "#7de3f0", "#c0a0ff", "#a4e685", "#ffa66c", "#8fb0ff"];
 
 let activeController = null;
@@ -26,41 +27,27 @@ function hashText(text) {
   for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
   return (h >>> 0).toString(36);
 }
-
 function clusterColor(cluster) {
   return PALETTE[parseInt(hashText(String(cluster || "")), 36) % PALETTE.length];
+}
+function freshTab() {
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export function mountStarmap(app, host) {
   if (activeController) activeController.dispose();
   ensureCss();
-  const viewerSession = app.state.memorySession || app.state.session;
   const ctrl = {
-    app,
-    host,
-    viewerSession,
-    maps: [],
-    config: { enabled: false, defaultRecallMode: "native" },
-    sessions: [],
-    map: null,
-    mapId: null,
-    layoutSeed: "",
-    seedInput: "",
-    queryInput: "",
-    targetCount: 80,
-    filter: "",
-    selectedNode: null,
-    selectedEdge: null,
-    focusHops: 0,
-    linkFrom: null,
-    cam: { yaw: 0.5, pitch: 0.25, zoom: 1, panX: 0, panY: 0 },
-    drag: null,
-    hovered: null,
-    disposed: false,
-    raf: 0,
-    stars: [],
-    projected: new Map(),
-    starDust: [],
+    app, host, tab: freshTab(),
+    spaces: [], maps: [], sessions: [], suggestions: [],
+    spaceId: "", mapId: "", map: null, overview: null,
+    view: "graph", layoutSeed: "", seedInput: "", queryInput: "", targetCount: 80,
+    filter: "", selectedNode: null, selectedEdge: null, focusHops: 0,
+    linkFrom: null, linkMode: false, cam: { yaw: 0.5, pitch: 0.25, zoom: 1, panX: 0, panY: 0 },
+    drag: null, hovered: null, disposed: false, projected: new Map(), stars: [],
   };
   activeController = ctrl;
 
@@ -72,19 +59,13 @@ export function mountStarmap(app, host) {
     window.removeEventListener("pointerup", ctrl.onPointerUp);
     if (activeController === ctrl) activeController = null;
   };
-
   ctrl.onPointerMove = (event) => {
     if (!ctrl.canvas || !ctrl.canvas.isConnected) { ctrl.dispose(); return; }
     if (!ctrl.drag) return;
     const dx = event.clientX - ctrl.drag.x, dy = event.clientY - ctrl.drag.y;
     if (ctrl.drag.button === 2 || ctrl.drag.pan || Math.abs(dx) + Math.abs(dy) > 3) ctrl.drag.moved = true;
-    if (ctrl.drag.pan) {
-      ctrl.cam.panX += dx;
-      ctrl.cam.panY += dy;
-    } else {
-      ctrl.cam.yaw -= dx * 0.006;
-      ctrl.cam.pitch = Math.max(-1.45, Math.min(1.45, ctrl.cam.pitch + dy * 0.006));
-    }
+    if (ctrl.drag.pan) { ctrl.cam.panX += dx; ctrl.cam.panY += dy; }
+    else { ctrl.cam.yaw -= dx * 0.006; ctrl.cam.pitch = Math.max(-1.45, Math.min(1.45, ctrl.cam.pitch + dy * 0.006)); }
     ctrl.drag.x = event.clientX;
     ctrl.drag.y = event.clientY;
     draw(ctrl);
@@ -97,39 +78,33 @@ export function mountStarmap(app, host) {
   host.innerHTML = `
     <div class="starmap-wrap">
       <div class="starmap-controls">
-        <label><input type="checkbox" data-st-global-enabled> 启用记忆星图（总开关）</label>
-        <label>全局默认召回规则
-          <select data-st-global-mode>
-            <option value="native">原生规则（会话隔离 + 显式共享空间）</option>
-            <option value="starmap">星图规则（实线拓扑扩散联想）</option>
-          </select>
-        </label>
-        <label>当前会话召回规则
-          <select data-st-session-mode>
-            <option value="">跟随全局默认</option>
-            <option value="native">原生规则</option>
-            <option value="starmap">星图规则</option>
-          </select>
-        </label>
-        <span class="starmap-badge warn" data-st-effective></span>
+        <strong>共享空间管理</strong>
+        <label>空间 <select data-st-space></select></label>
+        <button type="button" class="btn small" data-st-view-graph>星图视图</button>
+        <button type="button" class="btn small" data-st-view-list>完整列表</button>
+        <button type="button" class="btn small" data-st-members>成员与加入</button>
+        <button type="button" class="btn small" data-st-suggestions>建议队列 <span data-st-sg-count></span></button>
+        <span class="spacer"></span>
+        <span class="starmap-badge ok" data-st-effective>原生召回生效中</span>
       </div>
-      <div class="starmap-controls">
+      <div class="starmap-controls" data-st-graph-toolbar>
         <label>星图 <select data-st-select></select></label>
-        <button type="button" class="btn small primary" data-st-create>新建星图</button>
+        <button type="button" class="btn small primary" data-st-create>新建星图视图</button>
         <button type="button" class="btn small" data-st-regen>种子重生成</button>
         <button type="button" class="btn small" data-st-rename>重命名</button>
-        <button type="button" class="btn small danger" data-st-delete>删除星图</button>
+        <button type="button" class="btn small danger" data-st-delete>删除星图视图</button>
         <span class="spacer"></span>
         <label>布局种子 <input type="text" data-st-seed placeholder="留空用星图种子"></label>
         <button type="button" class="btn small" data-st-layout>重排预览</button>
         <button type="button" class="btn small" data-st-save-seed>保存布局种子</button>
       </div>
-      <div class="starmap-body">
+      <div class="starmap-note">连线只表示记忆之间的关联，不授予共享权限。加入空间、发布/撤回记忆、修订或归档原记忆，都需由你预览并确认后才会生效；独立事实不会自动共享，对话始终按原生规则召回。</div>
+      <div class="starmap-body" data-st-graph-body>
         <div class="starmap-stage">
           <div class="starmap-overlay">
-            <input type="search" data-st-filter placeholder="筛选星点文字/标签">
+            <input type="search" data-st-filter placeholder="筛选星点标题/标签">
             <button type="button" data-st-link-toggle>连线模式</button>
-            <button type="button" data-st-dedupe title="合并相似度≥0.82的非恒星重复星点">去重</button>
+            <button type="button" data-st-dedupe title="合并相似度≥0.82的重复星点，不动原共享引用">去重</button>
             <button type="button" data-st-reset-cam>复位视角</button>
           </div>
           <canvas data-st-canvas></canvas>
@@ -140,41 +115,26 @@ export function mountStarmap(app, host) {
           <div class="starmap-card" data-st-detail></div>
         </aside>
       </div>
+      <div class="starmap-list-view" data-st-list-body hidden></div>
     </div>`;
 
   const $ = (sel) => host.querySelector(sel);
   ctrl.canvas = $("[data-st-canvas]");
   bindCanvas(ctrl);
 
-  $("[data-st-global-enabled]").onchange = async (ev) => {
-    try {
-      await api("/api/memory/starmaps/config", { enabled: ev.target.checked });
-      await reloadOverview(ctrl, false);
-      app.toast(ev.target.checked ? "记忆星图总开关已开启" : "记忆星图总开关已关闭，不再参与对话召回");
-    } catch (err) { app.toast(err.message, true); renderPanel(ctrl); }
+  $("[data-st-space]").onchange = async (ev) => {
+    ctrl.spaceId = ev.target.value || "";
+    ctrl.mapId = "";
+    ctrl.selectedNode = null;
+    ctrl.selectedEdge = null;
+    await reloadOverview(ctrl);
   };
-  $("[data-st-global-mode]").onchange = async (ev) => {
-    try {
-      await api("/api/memory/starmaps/config", { defaultRecallMode: ev.target.value });
-      ctrl.config.defaultRecallMode = ev.target.value;
-      renderPanel(ctrl);
-      app.toast("全局默认召回规则已保存");
-    } catch (err) { app.toast(err.message, true); renderPanel(ctrl); }
-  };
-  $("[data-st-session-mode]").onchange = async (ev) => {
-    const value = ev.target.value || null;
-    try {
-      await api("/api/memory/starmaps/session-config", { sessionId: viewerSession, recallMode: value });
-      if (app.state.memoryContext?.policy) {
-        if (value) app.state.memoryContext.policy.recall_mode = value;
-        else delete app.state.memoryContext.policy.recall_mode;
-      }
-      renderPanel(ctrl);
-      app.toast("当前会话召回规则已更新");
-    } catch (err) { app.toast(err.message, true); renderPanel(ctrl); }
-  };
+  $("[data-st-view-graph]").onclick = () => { ctrl.view = "graph"; renderPanel(ctrl); draw(ctrl); };
+  $("[data-st-view-list]").onclick = () => { ctrl.view = "list"; renderPanel(ctrl); };
+  $("[data-st-members]").onclick = () => showMembersDialog(ctrl);
+  $("[data-st-suggestions]").onclick = () => showSuggestionsDialog(ctrl);
   $("[data-st-select]").onchange = async (ev) => {
-    ctrl.mapId = ev.target.value || null;
+    ctrl.mapId = ev.target.value || "";
     ctrl.selectedNode = null;
     ctrl.selectedEdge = null;
     ctrl.layoutSeed = "";
@@ -185,21 +145,15 @@ export function mountStarmap(app, host) {
   $("[data-st-rename]").onclick = () => showRenameDialog(ctrl);
   $("[data-st-delete]").onclick = () => {
     if (!ctrl.map) return;
-    app.dialog("删除记忆星图", `<p>确定删除星图「${e(ctrl.map.name)}」吗？</p><p class="muted">只会删除这张星图的视图和连线，不会删除任何会话的长期记忆或原始对话。</p>`, async () => {
-      await api("/api/memory/starmaps/delete", { id: ctrl.map.id });
-      ctrl.mapId = null;
-      ctrl.map = null;
-      ctrl.selectedNode = null;
-      await reloadOverview(ctrl, true);
-      app.toast("已删除星图（原记忆未受影响）");
-    }, "删除星图", true);
+    app.dialog("删除星图视图", `<p>确定删除星图「${e(ctrl.map.name)}」吗？</p><p class="muted">仅删除这张图的星点与连线；共享空间、成员和逐条共享引用完整保留，可在「完整列表」中继续撤回。</p>`, async () => {
+      const res = await api("/api/memory/starmaps/delete", { id: ctrl.map.id });
+      ctrl.mapId = ""; ctrl.map = null; ctrl.selectedNode = null;
+      await reloadOverview(ctrl);
+      app.toast(res.impact || "已删除星图视图");
+    }, "删除星图视图", true);
   };
   $("[data-st-seed]").oninput = (ev) => { ctrl.seedInput = ev.target.value; };
-  $("[data-st-layout]").onclick = () => {
-    if (!ctrl.map) return;
-    ctrl.layoutSeed = ctrl.seedInput;
-    loadMap(ctrl);
-  };
+  $("[data-st-layout]").onclick = () => { if (!ctrl.map) return; ctrl.layoutSeed = ctrl.seedInput; loadMap(ctrl); };
   $("[data-st-save-seed]").onclick = async () => {
     if (!ctrl.map) return;
     try {
@@ -219,265 +173,335 @@ export function mountStarmap(app, host) {
   $("[data-st-dedupe]").onclick = async () => {
     if (!ctrl.map) return;
     try {
-      const result = await api("/api/memory/starmaps/dedupe", { id: ctrl.map.id });
+      const result = await api("/api/memory/starmaps/dedupe", { id: ctrl.map.id, revision: ctrl.map.revision });
       await loadMap(ctrl);
-      app.toast(`去重完成：合并了 ${result.merged} 颗相似星点`);
+      app.toast(`去重完成：合并 ${result.removed} 颗星点；共享引用未变`);
     } catch (err) { app.toast(err.message, true); }
   };
-  $("[data-st-reset-cam]").onclick = () => {
-    ctrl.cam = { yaw: 0.5, pitch: 0.25, zoom: 1, panX: 0, panY: 0 };
-    draw(ctrl);
-  };
+  $("[data-st-reset-cam]").onclick = () => { ctrl.cam = { yaw: 0.5, pitch: 0.25, zoom: 1, panX: 0, panY: 0 }; draw(ctrl); };
 
-  // Refresh membership / session recall mode when detail panel buttons are clicked via delegation.
   host.addEventListener("click", (event) => {
     const target = event.target.closest?.("[data-st-action]");
     if (!target || ctrl.disposed) return;
     handlePanelAction(ctrl, target.dataset.stAction, target.dataset.stId || "").catch((err) => app.toast(err.message, true));
   });
 
-  reloadOverview(ctrl, true).catch((err) => {
+  reloadOverview(ctrl).catch((err) => {
     if (!ctrl.disposed) host.insertAdjacentHTML("beforeend", `<p class="form-error">星图加载失败：${e(err.message)}</p>`);
   });
 }
 
-async function reloadOverview(ctrl, loadDetail) {
-  const [overview, sessions, context] = await Promise.all([
+async function loadOverviewData(ctrl) {
+  const [spaces, maps, suggestions, sessions] = await Promise.all([
+    api("/api/memory/starmaps/spaces"),
     api("/api/memory/starmaps"),
+    api("/api/memory/starmaps/suggestions").catch(() => []),
     api("/api/memory/starmaps/sessions").catch(() => []),
-    api("/api/session/context?id=" + encodeURIComponent(ctrl.viewerSession)).catch(() => null),
   ]);
   if (ctrl.disposed) return;
-  ctrl.maps = overview.maps || [];
-  ctrl.config = overview.config || ctrl.config;
-  ctrl.sessions = sessions;
-  ctrl.sessionPolicy = context?.policy || appPolicyFallback(ctrl);
-  if (loadDetail && !ctrl.mapId) ctrl.mapId = ctrl.maps[0]?.id || null;
-  if (ctrl.mapId && !ctrl.maps.some((m) => m.id === ctrl.mapId)) ctrl.mapId = ctrl.maps[0]?.id || null;
-  if (loadDetail) await loadMap(ctrl);
-  else { renderPanel(ctrl); draw(ctrl); }
+  ctrl.spaces = spaces || [];
+  ctrl.maps = maps.maps || [];
+  ctrl.suggestions = suggestions || [];
+  ctrl.sessions = sessions || [];
+  if (!ctrl.spaces.some((s) => s.id === ctrl.spaceId)) ctrl.spaceId = ctrl.spaces[0]?.id || "";
+  const mapList = ctrl.maps.filter((m) => m.spaceId === ctrl.spaceId);
+  if (!mapList.some((m) => m.id === ctrl.mapId)) ctrl.mapId = mapList[0]?.id || "";
+  ctrl.overview = ctrl.spaceId
+    ? await api("/api/memory/starmaps/space-detail?spaceId=" + encodeURIComponent(ctrl.spaceId))
+    : null;
+  ctrl.map = ctrl.mapId && ctrl.view === "graph"
+    ? await api("/api/memory/starmaps/detail?id=" + encodeURIComponent(ctrl.mapId))
+    : null;
 }
-function appPolicyFallback() { return {}; }
 
-async function loadMap(ctrl) {
-  if (!ctrl.mapId) { ctrl.map = null; renderPanel(ctrl); draw(ctrl); return; }
-  const params = new URLSearchParams({ id: ctrl.mapId, viewerSession: ctrl.viewerSession });
-  if (ctrl.layoutSeed) params.set("layoutSeed", ctrl.layoutSeed);
-  const map = await api("/api/memory/starmaps/detail?" + params);
-  if (ctrl.disposed) return;
-  ctrl.map = map;
-  ctrl.sessions = await api("/api/memory/starmaps/sessions?mapId=" + encodeURIComponent(ctrl.mapId)).catch(() => ctrl.sessions);
+async function reloadOverview(ctrl) {
+  await loadOverviewData(ctrl);
   renderPanel(ctrl);
   draw(ctrl);
+}
+async function loadMap(ctrl) {
+  await loadOverviewData(ctrl);
+  renderPanel(ctrl);
+  draw(ctrl);
+}
+
+function buildPreviewHtml(preview, names) {
+  const rows = (preview.records || []).map((r) =>
+    `<li><strong>${e(names[r.session] || r.session)}</strong> · ${e(String(r.text || "").slice(0, 120))}</li>`).join("");
+  const access = (preview.gainsAccess || []).concat(preview.losesAccess || []);
+  return `<div class="starmap-preview">
+    <p>操作：<strong>${e(ACTION_LABELS[preview.action] || preview.action)}</strong>${preview.space ? ` · 空间：<strong>${e(preview.space.name)}</strong>` : ""}</p>
+    <p class="muted">涉及记录（${(preview.records || []).length}）：</p><ul class="muted" style="padding-left:18px;max-height:140px;overflow-y:auto">${rows || "<li>（仅成员变更，无记录正文）</li>"}</ul>
+    ${access.length ? `<p class="muted">${preview.gainsAccess?.length ? "将获得访问权的会话" : "将失去访问权的会话"}：${access.map((id) => e(names[id] || id)).join("、") || "无"}</p>` : ""}
+    ${preview.warning ? `<p class="starmap-badge warn">${e(preview.warning)}</p>` : ""}
+    <p class="muted" style="font-size:12px">本次确认绑定以上具体内容与当前数据版本；取消、过期或另一窗口修改后均需重新预览确认。</p>
+  </div>`;
+}
+
+/** Preview → one-time ticket → user-confirmed execution; cancel invalidates server-side. */
+async function confirmWithTicket(ctrl, title, input, label = "确认执行", danger = false) {
+  const preview = await api("/api/memory/starmaps/preview", { ...input, tab: ctrl.tab });
+  const payload = { tab: ctrl.tab, ticket: preview.ticket, action: input.action, target: preview.target };
+  const names = ctrl.overview?.sessionNames || {};
+  return new Promise((resolve, reject) => {
+    let open = true;
+    const invalidate = () => {
+      if (!open) return;
+      open = false;
+      api("/api/memory/starmaps/cancel", payload).catch(() => {});
+      reject(Object.assign(Error("已取消"), { canceled: true }));
+    };
+    ctrl.app.dialog(title, buildPreviewHtml(preview, names), async () => {
+      open = false;
+      try {
+        const res = await api("/api/memory/starmaps/confirm", payload);
+        await reloadOverview(ctrl);
+        ctrl.app.toast("已按你的确认执行");
+        resolve(res);
+        return res;
+      } catch (err) {
+        ctrl.app.toast(err.message, true);
+        reject(err);
+        throw err;
+      }
+    }, label, danger);
+    const cancelBtn = document.getElementById("dialog-cancel");
+    const closeBtn = document.getElementById("dialog-close");
+    const origCancel = cancelBtn?.onclick, origClose = closeBtn?.onclick;
+    if (cancelBtn) cancelBtn.onclick = (ev) => { invalidate(); origCancel?.(ev); };
+    if (closeBtn) closeBtn.onclick = (ev) => { invalidate(); origClose?.(ev); };
+    // Defer one tick so a queued `close` event from the previous dialog cannot cancel this ticket.
+    setTimeout(() => document.getElementById("dialog")?.addEventListener("close", invalidate, { once: true }), 0);
+  });
 }
 
 function renderPanel(ctrl) {
   if (ctrl.disposed || !ctrl.host.isConnected) { ctrl.dispose(); return; }
   const $ = (sel) => ctrl.host.querySelector(sel);
-  if (!$("[data-st-global-enabled]")) return;
-  $("[data-st-global-enabled]").checked = !!ctrl.config.enabled;
-  $("[data-st-global-mode]").value = ctrl.config.defaultRecallMode || "native";
-  const sessionMode = ctrl.sessionPolicy?.recall_mode || "";
-  $("[data-st-session-mode]").value = sessionMode;
-  const effectiveMode = sessionMode || ctrl.config.defaultRecallMode || "native";
-  const eff = $("[data-st-effective]");
-  const activeRecall = ctrl.config.enabled && effectiveMode === "starmap";
-  eff.textContent = activeRecall ? "本星图规则正在生效" : ctrl.config.enabled ? "星图开启 · 原生规则召回中" : "星图总开关关闭 · 纯原生记忆";
-  eff.className = "starmap-badge " + (activeRecall ? "ok" : ctrl.config.enabled ? "" : "warn");
+  if (!$("[data-st-space]")) return;
+  $("[data-st-space]").innerHTML = ctrl.spaces.length
+    ? ctrl.spaces.map((s) => `<option value="${e(s.id)}" ${s.id === ctrl.spaceId ? "selected" : ""}>${e(s.name)}（${s.refCount} 条共享）</option>`).join("")
+    : '<option value="">（还没有共享空间）</option>';
+  $("[data-st-sg-count]").textContent = ctrl.suggestions.length ? `(${ctrl.suggestions.length})` : "";
+  $("[data-st-effective]").textContent = "原生召回生效中";
+  $("[data-st-view-graph]").classList.toggle("active", ctrl.view === "graph");
+  $("[data-st-view-list]").classList.toggle("active", ctrl.view === "list");
+  $("[data-st-graph-toolbar]").hidden = ctrl.view !== "graph";
+  $("[data-st-graph-body]").hidden = ctrl.view !== "graph";
+  $("[data-st-list-body]").hidden = ctrl.view !== "list";
 
+  const spaceMaps = ctrl.maps.filter((m) => m.spaceId === ctrl.spaceId);
   const select = $("[data-st-select]");
-  select.innerHTML = ctrl.maps.length
-    ? ctrl.maps.map((m) => `<option value="${e(m.id)}" ${m.id === ctrl.mapId ? "selected" : ""}>${e(m.name)}（${m.nodeCount}星 · ${m.sessionCount}会话）</option>`).join("")
-    : '<option value="">（暂无星图，点击“新建星图”）</option>';
+  select.innerHTML = spaceMaps.length
+    ? spaceMaps.map((m) => `<option value="${e(m.id)}" ${m.id === ctrl.mapId ? "selected" : ""}>${e(m.name)}（${m.nodeCount} 星 · ${m.edgeCount} 连线）</option>`).join("")
+    : '<option value="">（该空间暂无星图视图）</option>';
 
-  const map = ctrl.map;
-  const infoEl = $("[data-st-map-info]");
-  if (!map) {
-    infoEl.innerHTML = `<h3>尚未选择星图</h3><p class="muted">星图可以把多个会话的记忆用星点和连线组织起来。</p>
-      <ul class="muted" style="padding-left:18px;line-height:1.7">
-        <li><strong>虚线</strong>：自动关键词相似建议，仅用于看图，不参与跨会话召回。</li>
-        <li><strong>实线</strong>：你或宿主确认的关联，星图规则下会沿实线扩散联想。</li>
-        <li><strong>跨会话召回</strong>：除了实线，还要求目标记忆已分享进星图空间、且当前会话加入该空间。</li>
-        <li><strong>恒星（金色）</strong>：高亮置顶星；<strong>仅展示</strong>：参与桥接连线但不注入对话。</li>
-      </ul>`;
-  } else {
-    const joined = ctrl.sessions.filter((s) => s.joined);
-    infoEl.innerHTML = `<h3>${e(map.name)}</h3>
-      <p class="muted" style="margin:4px 0">${e(map.description || "（无描述）")}</p>
-      <div><span class="starmap-badge">${map.nodes.length} 颗星</span><span class="starmap-badge">${map.edges.length} 条连线（实线 ${map.edges.filter((x) => x.confirmed).length}）</span></div>
-      <div style="margin-top:4px"><span class="starmap-badge">种子：${e(map.seed || "默认")}</span>${map.query ? `<span class="starmap-badge">主题词：${e(map.query)}</span>` : ""}</div>
-      <p class="muted" style="margin:6px 0 4px">加入本星图共享空间的会话（${joined.length}）：${joined.map((s) => e(s.name)).join("、") || "暂无"}</p>
-      <div class="starmap-actions">
-        <button type="button" class="btn small" data-st-action="add-node">添加星点</button>
-        <button type="button" class="btn small" data-st-action="manage-sessions">会话与共享空间</button>
+  const infoEl = $("[data-st-map-info]"), detailEl = $("[data-st-detail]");
+  const map = ctrl.map, overview = ctrl.overview;
+  if (ctrl.view === "list") {
+    const entries = overview?.entries || [];
+    $("[data-st-list-body]").innerHTML = `
+      <div class="starmap-card">
+        <h3>${e(overview?.space?.name || "共享空间")} · 完整共享列表（${entries.length} 条）</h3>
+        <p class="muted">这里列出空间内全部逐条共享引用，包括星图上未展示的记录；撤回在确认后生效，不会因星图删点而丢失。</p>
+        <p class="muted">成员会话（${(overview?.members || []).length}）：${(overview?.members || []).map((id) => e(overview.sessionNames[id] || id)).join("、") || "暂无"}</p>
+      </div>
+      <div class="starmap-list">
+        ${entries.map((row) => `<div class="starmap-list-row">
+          <div><span class="starmap-badge ${row.onMap ? "ok" : ""}">${row.onMap ? "图上可见" : "仅列表"}</span> <strong>${e(row.sessionName || row.session)}</strong> <small class="muted">${e(row.record)}</small></div>
+          <div class="starmap-list-text">${e(row.text ? String(row.text).slice(0, 180) : row.unauthorized ? "无权限查看正文" : "来源已不可用")}</div>
+          <div class="starmap-actions">
+            <button type="button" class="btn small danger" data-st-action="unshare-ref" data-st-id="${e(row.session)}|${e(row.record)}">确认撤回共享</button>
+            <button type="button" class="btn small" data-st-action="revise-ref" data-st-id="${e(row.session)}|${e(row.record)}">修订原记忆正文</button>
+          </div>
+        </div>`).join("") || '<p class="muted">该空间暂无共享记录。</p>'}
       </div>`;
-  }
-
-  const detailEl = $("[data-st-detail]");
-  if (!map) {
-    detailEl.innerHTML = `<h3>星点详情</h3><p class="muted">选中一颗星或一条连线后在这里查看和修改。</p>`;
     return;
   }
+
+  if (!map) {
+    infoEl.innerHTML = `<h3>尚未选择星图视图</h3><p class="muted">星图只展示本共享空间里已共享的记忆；完整列表仍可查全并撤回。</p>`;
+    detailEl.innerHTML = `<h3>星点详情</h3><p class="muted">点击画布上的星点查看来源与实时正文。</p>`;
+    return;
+  }
+  infoEl.innerHTML = `<h3>${e(map.name)}</h3>
+    <p class="muted" style="margin:4px 0">${e(map.description || "（无描述）")}</p>
+    <div><span class="starmap-badge">${map.nodes.length} 颗星</span><span class="starmap-badge">${map.edges.length} 条关联连线</span><span class="starmap-badge">空间共享 ${map.space?.refCount ?? 0} 条</span></div>
+    <div style="margin-top:4px"><span class="starmap-badge">种子：${e(map.seed || "默认")}</span>${map.query ? `<span class="starmap-badge">主题词：${e(map.query)}</span>` : ""}</div>
+    <p class="muted" style="margin:6px 0 0">虚线：自动主题关联；实线：手动关联。两者都只表示有关联。</p>`;
+
   const node = ctrl.selectedNode ? map.nodes.find((n) => n.id === ctrl.selectedNode) : null;
   const edge = !node && ctrl.selectedEdge ? map.edges.find((ed) => ed.id === ctrl.selectedEdge) : null;
   if (node) {
     const live = map.live[node.id] || {};
-    const statusLabel = live.missing ? "来源已缺失" : live.status !== "active" ? `原记忆状态：${live.status}` : "原记忆有效";
+    const statusLabel = live.missing ? "来源已删除" : live.unauthorized ? "无权限查看正文" : live.status !== "active" ? `原记忆状态：${live.status}` : "原记忆有效";
     detailEl.innerHTML = `<h3>${e(node.label)}</h3>
-      <div><span class="starmap-badge">${e(KIND_LABELS[node.kind] || node.kind)}</span><span class="starmap-badge">${node.source === "manual" ? "手动" : node.source === "host" ? "宿主AI" : "自动生成"}</span>${node.pinned ? '<span class="starmap-badge ok">恒星</span>' : ""}${node.displayOnly ? '<span class="starmap-badge warn">仅展示不注入</span>' : ""}${live.crossSession ? '<span class="starmap-badge warn">跨会话星点</span>' : ""}</div>
+      <div><span class="starmap-badge">${e(KIND_LABELS[node.kind] || node.kind)}</span><span class="starmap-badge">${node.source === "manual" ? "手动" : "自动生成"}</span>${node.pinned ? '<span class="starmap-badge ok">恒星</span>' : ""}</div>
       <p class="muted" style="margin:6px 0 2px">来源会话：${e(map.sessionNames[node.session] || node.session)}</p>
-      <div class="starmap-detail-text">${e(live.text ?? node.text)}</div>
-      ${live.stale ? '<p class="muted" style="font-size:12px">注：星点缓存与最新记忆正文不同，当前显示的是实时正文。</p>' : ""}
+      <div class="starmap-detail-text">${e(live.text !== undefined ? live.text : statusLabel)}</div>
       <p class="muted" style="font-size:12px">状态：${e(statusLabel)} · 权重 ${node.weight} · 标签：${node.tags.map(e).join("、") || "无"}</p>
-      <p class="muted" style="font-size:12px">跨会话共享引用：${live.sharedInSpace ? "已写入共享空间" : "未写入共享空间（仅本会话或看图可用）"}</p>
+      <p class="muted" style="font-size:12px">共享引用：${live.sharedInSpace ? "已在本空间共享" : "未共享（请到完整列表确认发布）"}</p>
       <div class="starmap-actions">
         <button type="button" class="btn small" data-st-action="focus-1" data-st-id="${e(node.id)}">1跳聚焦</button>
         <button type="button" class="btn small" data-st-action="focus-2" data-st-id="${e(node.id)}">2跳聚焦</button>
         <button type="button" class="btn small" data-st-action="focus-all">全景</button>
       </div>
       <div class="starmap-actions">
-        <button type="button" class="btn small" data-st-action="edit-node" data-st-id="${e(node.id)}">编辑</button>
+        <button type="button" class="btn small" data-st-action="edit-node" data-st-id="${e(node.id)}">编辑星点标签</button>
         <button type="button" class="btn small" data-st-action="pin-node" data-st-id="${e(node.id)}">${node.pinned ? "取消恒星" : "设为恒星"}</button>
-        <button type="button" class="btn small" data-st-action="display-node" data-st-id="${e(node.id)}">${node.displayOnly ? "取消仅展示" : "设为仅展示"}</button>
-        <button type="button" class="btn small" data-st-action="share-node" data-st-id="${e(node.id)}">${live.sharedInSpace ? "撤回共享引用" : "授权共享引用"}</button>
-      </div>
-      <div class="starmap-actions">
         <button type="button" class="btn small" data-st-action="link-start" data-st-id="${e(node.id)}">从这颗星连线…</button>
         <button type="button" class="btn small danger" data-st-action="remove-node" data-st-id="${e(node.id)}">移出星图</button>
+      </div>
+      <div class="starmap-actions">
+        <button type="button" class="btn small" data-st-action="unshare-node" data-st-id="${e(node.id)}">确认撤回共享</button>
+        <button type="button" class="btn small" data-st-action="revise-node" data-st-id="${e(node.id)}">修订原记忆正文</button>
         <button type="button" class="btn small danger" data-st-action="archive-node" data-st-id="${e(node.id)}">归档原记忆</button>
       </div>`;
   } else if (edge) {
     const fromNode = map.nodes.find((n) => n.id === edge.from), toNode = map.nodes.find((n) => n.id === edge.to);
-    detailEl.innerHTML = `<h3>星间连线</h3>
+    detailEl.innerHTML = `<h3>星间关联</h3>
       <p>${e(fromNode?.label || edge.from)} <span class="muted">→</span> ${e(toNode?.label || edge.to)}</p>
-      <div><span class="starmap-badge ${edge.confirmed ? "ok" : "warn"}">${edge.confirmed ? "实线（参与联想）" : "虚线（仅可视化）"}</span><span class="starmap-badge">${e(EDGE_LABELS[edge.kind] || edge.kind)}</span><span class="starmap-badge">强度 ${edge.weight}</span></div>
+      <div><span class="starmap-badge ${edge.source === "auto" ? "" : "ok"}">${edge.source === "auto" ? "自动主题关联（虚线）" : "手动关联（实线）"}</span><span class="starmap-badge">${e(EDGE_LABELS[edge.kind] || edge.kind)}</span><span class="starmap-badge">强度 ${edge.weight}</span></div>
       ${edge.note ? `<p class="muted">${e(edge.note)}</p>` : ""}
+      <p class="muted" style="font-size:12px">连线仅表示关联，不改变共享权限。</p>
       <div class="starmap-actions">
-        <button type="button" class="btn small" data-st-action="toggle-edge" data-st-id="${e(edge.id)}">${edge.confirmed ? "转为虚线" : "确认为实线"}</button>
-        <button type="button" class="btn small" data-st-action="edit-edge" data-st-id="${e(edge.id)}">编辑关系</button>
+        <button type="button" class="btn small" data-st-action="edit-edge" data-st-id="${e(edge.id)}">编辑关联</button>
         <button type="button" class="btn small danger" data-st-action="remove-edge" data-st-id="${e(edge.id)}">删除连线</button>
       </div>`;
   } else {
-    detailEl.innerHTML = `<h3>星点详情</h3><p class="muted">点击画布上的星点查看来源、编辑内容或建立跨会话连接。双击星点可复习加权。</p>`;
+    detailEl.innerHTML = `<h3>星点详情</h3><p class="muted">点击画布上的星点查看来源与实时正文；双击星点可复习加权。连线只表示关联。</p>`;
   }
 }
 
 async function handlePanelAction(ctrl, action, id) {
-  const { app, map } = ctrl;
-  if (action === "add-node") return showNodeDialog(ctrl);
-  if (action === "manage-sessions") return showSessionsDialog(ctrl);
-  if (!map) return;
-  if (action === "focus-1" || action === "focus-2") { ctrl.focusNode = id; ctrl.focusHops = action === "focus-1" ? 1 : 2; draw(ctrl); }
-  if (action === "focus-all") { ctrl.focusNode = null; ctrl.focusHops = 0; draw(ctrl); }
-  const node = map.nodes.find((n) => n.id === id);
-  if (action === "edit-node" && node) return showNodeDialog(ctrl, node);
-  if (action === "pin-node" && node) {
-    await api("/api/memory/starmaps/node/update", { mapId: map.id, nodeId: node.id, pinned: !node.pinned });
+  const { app, map, overview } = ctrl;
+  if (action === "focus-1" || action === "focus-2") { ctrl.focusNode = id; ctrl.focusHops = action === "focus-1" ? 1 : 2; draw(ctrl); return; }
+  if (action === "focus-all") { ctrl.focusNode = null; ctrl.focusHops = 0; draw(ctrl); return; }
+  if (!map && !overview) return;
+  if (action === "edit-node" && map) return showNodeDialog(ctrl, map.nodes.find((n) => n.id === id));
+  if (action === "pin-node" && map) {
+    const node = map.nodes.find((n) => n.id === id);
+    if (!node) return;
+    await api("/api/memory/starmaps/node/update", { mapId: map.id, nodeId: node.id, pinned: !node.pinned, revision: map.revision });
     await loadMap(ctrl);
+    return;
   }
-  if (action === "display-node" && node) {
-    await api("/api/memory/starmaps/node/update", { mapId: map.id, nodeId: node.id, displayOnly: !node.displayOnly });
-    await loadMap(ctrl);
-  }
-  if (action === "share-node" && node) {
-    const granted = !!map.live[node.id]?.sharedInSpace;
-    await api("/api/memory/starmaps/node/update", { mapId: map.id, nodeId: node.id, shareToSpace: !granted });
-    await loadMap(ctrl);
-  }
-  if (action === "link-start" && node) {
+  if (action === "link-start" && map) {
     ctrl.linkMode = true;
-    ctrl.linkFrom = node.id;
+    ctrl.linkFrom = id;
     ctrl.host.querySelector("[data-st-link-toggle]")?.classList.add("active");
     ctrl.canvas.classList.add("link-mode");
-    app.toast("请点击另一颗星以建立连线");
+    app.toast("请点击另一颗星以建立关联连线（不授予共享权限）");
     draw(ctrl);
+    return;
   }
-  if (action === "remove-node" && node) {
-    app.dialog("把星点移出星图", `<p>只把「${e(node.label)}」从本星图移除，并撤回它在星图共享空间中的引用。原记忆保持不变。</p>`, async () => {
-      await api("/api/memory/starmaps/node/remove", { mapId: map.id, nodeId: node.id, archiveRecord: false });
+  if (action === "remove-node" && map) {
+    const node = map.nodes.find((n) => n.id === id);
+    if (!node) return;
+    app.dialog("把星点移出星图", `<p>只把「${e(node.label)}」从本星图移除，<strong>不撤回共享引用</strong>，也不改动原记忆。完整列表中仍可查到并撤回。</p>`, async () => {
+      const res = await api("/api/memory/starmaps/node/remove", { mapId: map.id, nodeId: node.id, revision: map.revision });
       ctrl.selectedNode = null;
-      await reloadOverview(ctrl, false);
-      await loadMap(ctrl);
-      app.toast("已移出星图（原记忆未改动）");
+      await reloadOverview(ctrl);
+      app.toast(res.impact || "已移出星图展示");
     }, "移出星图");
+    return;
   }
-  if (action === "archive-node" && node) {
-    app.dialog("归档原记忆并移出星图", `<p>将调用主干归档接口归档「${e(node.label)}」，使它退出日常召回并移出星图。可随时在记忆检索中恢复。</p>`, async () => {
-      await api("/api/memory/starmaps/node/remove", { mapId: map.id, nodeId: node.id, archiveRecord: true });
-      ctrl.selectedNode = null;
-      await reloadOverview(ctrl, false);
-      await loadMap(ctrl);
-      app.toast("已归档原记忆并移出星图");
-    }, "归档原记忆", true);
+  if (action === "unshare-node" && map) {
+    const node = map.nodes.find((n) => n.id === id);
+    if (!node) return;
+    return confirmWithTicket(ctrl, "确认撤回共享引用", {
+      action: "unshare", spaceId: map.spaceId, refs: [{ session: node.session, record: node.refId }],
+    }, "确认撤回", true);
   }
-  const edge = map.edges.find((ed) => ed.id === id);
-  if (action === "toggle-edge" && edge) {
-    await api("/api/memory/starmaps/edge/update", { mapId: map.id, edgeId: edge.id, confirmed: !edge.confirmed });
-    await loadMap(ctrl);
+  if (action === "unshare-ref") {
+    const [session, record] = id.split("|");
+    return confirmWithTicket(ctrl, "确认撤回共享引用", {
+      action: "unshare", spaceId: ctrl.spaceId, refs: [{ session, record }],
+    }, "确认撤回", true);
   }
-  if (action === "edit-edge" && edge) return showEdgeDialog(ctrl, edge);
-  if (action === "remove-edge" && edge) {
-    await api("/api/memory/starmaps/edge/remove", { mapId: map.id, edgeId: edge.id });
+  if (action === "revise-node" && map) {
+    const node = map.nodes.find((n) => n.id === id);
+    if (!node) return;
+    return showReviseDialog(ctrl, node.session, node.refId);
+  }
+  if (action === "revise-ref") {
+    const [session, record] = id.split("|");
+    return showReviseDialog(ctrl, session, record);
+  }
+  if (action === "archive-node" && map) {
+    const node = map.nodes.find((n) => n.id === id);
+    if (!node) return;
+    return confirmWithTicket(ctrl, "确认归档原记忆", {
+      action: "archive", session: node.session, record: node.refId,
+    }, "确认归档", true);
+  }
+  if (action === "edit-edge" && map) return showEdgeDialog(ctrl, map.edges.find((ed) => ed.id === id));
+  if (action === "remove-edge" && map) {
+    await api("/api/memory/starmaps/edge/remove", { mapId: map.id, edgeId: id, revision: map.revision });
     ctrl.selectedEdge = null;
     await loadMap(ctrl);
   }
 }
 
-function nodeOptionsHtml(sessions, selected) {
-  return (sessions || []).map((s) => `<option value="${e(s.id)}" ${s.id === selected ? "selected" : ""}>${e(s.name)}（${e(s.id.slice(0, 14))}…）</option>`).join("");
+function showReviseDialog(ctrl, session, record) {
+  const entry = ctrl.overview?.entries?.find((x) => x.session === session && x.record === record);
+  const original = entry?.text || "";
+  ctrl.app.dialog("修订原记忆正文（需确认）", `
+    <p class="muted">此处修改的是主干长期记忆正文，不是星点标签。若该记录被日记引用，日记将按来源版本规则失效待重建。</p>
+    <label>原正文<textarea rows="3" readonly style="width:100%">${e(original || "（无法读取原文，请刷新）")}</textarea></label>
+    <label>新正文（1–500字）<textarea name="text" rows="4" maxlength="500" required style="width:100%">${e(original)}</textarea></label>`,
+  async (data) => {
+    // Release the first dialog's busy lock so the confirmation preview can replace it.
+    ctrl.app.dialogBusy = false;
+    try {
+      return await confirmWithTicket(ctrl, "确认修订原记忆", {
+        action: "revise", session, record, text: data.get("text"),
+      }, "预览并确认修订");
+    } catch (err) {
+      if (err?.canceled) return;
+      throw err;
+    }
+  }, "下一步：预览");
 }
 
 function showCreateDialog(ctrl) {
-  const defaultSession = ctrl.viewerSession;
-  const sessionBoxes = (ctrl.sessions || []).map((s) =>
-    `<label style="display:flex;gap:6px;align-items:center;padding:2px 0"><input type="checkbox" name="sessionIds" value="${e(s.id)}" ${s.id === defaultSession || ctrl.sessions.length === 1 ? "checked" : ""}> ${e(s.name)}</label>`).join("");
-  ctrl.app.dialog("新建记忆星图", `
-    <p class="muted">从选定的会话记忆中提取星点。同一批记忆 + 相同种子词 + 相同随机种子 = 完全可复现的特定星图。</p>
-    <label>星图名称<input name="name" maxlength="60" required value="跨会话记忆星图"></label>
-    <label>描述（可选）<input name="description" maxlength="200" placeholder="这张星图想呈现什么关系"></label>
-    <label>种子词 / 主题（可选）<input name="query" maxlength="200" placeholder="例如：生日、喜欢吃什么、代码。留空则按主题分层抽样"></label>
+  const spaces = ctrl.spaces || [];
+  if (!spaces.length) { ctrl.app.toast("请先建立至少一个共享空间", true); return; }
+  ctrl.app.dialog("新建星图视图", `
+    <p class="muted">星图只呈现所选共享空间中已共享的记忆；不会新建空间，也不会改变成员或授权范围。</p>
+    <label>绑定共享空间<select name="spaceId">${spaces.map((s) => `<option value="${e(s.id)}" ${s.id === ctrl.spaceId ? "selected" : ""}>${e(s.name)}（${s.refCount} 条共享）</option>`).join("")}</select></label>
+    <label>星图名称<input name="name" maxlength="60" required value="${e(ctrl.overview?.space?.name || "记忆星图")}"></label>
+    <label>描述（可选）<input name="description" maxlength="200"></label>
+    <label>种子词 / 主题（可选）<input name="query" maxlength="200" placeholder="留空则按主题分层抽样"></label>
     <label>随机种子<input name="seed" maxlength="120" value="2026"></label>
-    <label>目标星点数量<input name="targetCount" type="number" min="1" max="500" value="80"></label>
-    <div style="margin-top:8px"><strong>来源会话（选择从哪些会话取记忆）</strong><div style="max-height:150px;overflow-y:auto;margin-top:4px">${sessionBoxes || '<p class="muted">暂无会话</p>'}</div></div>
-    <label style="margin-top:8px"><input type="checkbox" name="joinChecked" checked> 让勾选来源会话同时加入本星图的共享空间</label>`,
+    <label>目标星点数量<input name="targetCount" type="number" min="1" max="500" value="80"></label>`,
   async (data) => {
-    const sessionIds = data.getAll("sessionIds").map(String);
-    if (!sessionIds.length) throw Error("请至少勾选一个来源会话");
     const created = await api("/api/memory/starmaps/create", {
-      name: data.get("name"), description: data.get("description"),
-      query: data.get("query") || "", seed: data.get("seed") || "默认",
-      targetCount: Number(data.get("targetCount")) || 80,
-      sessionIds, joinSessions: data.get("joinChecked") ? sessionIds : [],
+      spaceId: data.get("spaceId"), name: data.get("name"), description: data.get("description"),
+      query: data.get("query") || "", seed: data.get("seed") || "默认", targetCount: Number(data.get("targetCount")) || 80,
     });
-    ctrl.mapId = created.id || null;
-    await reloadOverview(ctrl, false);
+    ctrl.spaceId = created.spaceId;
     ctrl.mapId = created.id;
-    await loadMap(ctrl);
-    ctrl.app.toast("星图已生成");
-  }, "生成星图");
+    ctrl.view = "graph";
+    await reloadOverview(ctrl);
+    ctrl.app.toast("星图视图已生成（共享授权未变）");
+  }, "生成星图视图");
 }
 
 function showRegenerateDialog(ctrl) {
   if (!ctrl.map) return;
-  const sessions = ctrl.sessions || [];
-  ctrl.app.dialog("按种子重新生成星图", `
-    <p class="muted">默认保留手动添加的星点，只替换自动生成的星点；手动连线和关系连线只要两端星点还在就会保留。</p>
-    <label>种子词 / 主题<input name="query" maxlength="200" value="${e(ctrl.map.query || "")}" placeholder="例如：秋分、旅行约定"></label>
+  ctrl.app.dialog("按种子重新生成星图视图", `
+    <p class="muted">只重排本空间已共享记忆的星点与自动关联；保留手动星点与手动连线，不改动共享引用。</p>
+    <label>种子词 / 主题<input name="query" maxlength="200" value="${e(ctrl.map.query || "")}"></label>
     <label>随机种子<input name="seed" maxlength="120" value="${e(ctrl.map.seed || "2026")}"></label>
-    <label>目标星点数量<input name="targetCount" type="number" min="1" max="500" value="${Math.min(200, Math.max(20, ctrl.map.nodes.length || 60))}"></label>
-    <div style="margin-top:6px"><strong>来源会话</strong><div style="max-height:130px;overflow-y:auto">${sessions.map((s) => `<label style="display:block"><input type="checkbox" name="sessionIds" value="${e(s.id)}" ${ctrl.map.nodes.some((n) => n.session === s.id) ? "checked" : ""}> ${e(s.name)}</label>`).join("")}</div></div>
-    <label style="margin-top:6px"><input type="checkbox" name="keepManual" checked> 保留手动添加的星点</label>`,
+    <label>目标星点数量<input name="targetCount" type="number" min="1" max="500" value="${Math.min(200, Math.max(20, ctrl.map.nodes.length || 60))}"></label>`,
   async (data) => {
-    const sessionIds = data.getAll("sessionIds").map(String);
-    await api("/api/memory/starmaps/regenerate", {
+    const res = await api("/api/memory/starmaps/regenerate", {
       id: ctrl.map.id, query: data.get("query"), seed: data.get("seed"),
-      targetCount: Number(data.get("targetCount")) || 80,
-      sessionIds: sessionIds.length ? sessionIds : undefined,
-      keepManual: data.has("keepManual"), revision: ctrl.map.revision,
+      targetCount: Number(data.get("targetCount")) || 80, revision: ctrl.map.revision,
     });
-    await reloadOverview(ctrl, false);
-    await loadMap(ctrl);
-    ctrl.app.toast("已按种子重新生成星图");
+    await reloadOverview(ctrl);
+    ctrl.app.toast(`已重生成（仅视图变化，共享引用 ${res.sharedRefsAffected} 条受影响）`);
   }, "重新生成");
 }
 
@@ -488,94 +512,104 @@ function showRenameDialog(ctrl) {
     <label>描述<input name="description" maxlength="200" value="${e(ctrl.map.description || "")}"></label>`,
   async (data) => {
     await api("/api/memory/starmaps/update", { id: ctrl.map.id, name: data.get("name"), description: data.get("description"), revision: ctrl.map.revision });
-    await reloadOverview(ctrl, false);
-    await loadMap(ctrl);
+    await reloadOverview(ctrl);
   }, "保存");
 }
 
 function showNodeDialog(ctrl, existing) {
-  const sessions = ctrl.sessions || [];
-  const defaultSession = existing?.session || ctrl.viewerSession;
-  ctrl.app.dialog(existing ? "编辑星点" : "添加星点", `
-    ${existing && existing.refType === "record" ? '<p class="muted">此星点关联长期记忆，修改正文会同步修订原记录；若已被日记引用，日记将按主干来源版本规则失效待重建。原聊天消息不可改写。</p>' : '<p class="muted">可添加纯星图星点，或勾选“写入长期记忆”同步创建一条真实的会话经历记录。</p>'}
-    <label>所属会话<select name="session" ${existing ? "disabled" : ""}>${nodeOptionsHtml(sessions, defaultSession)}</select></label>
-    <label>星点标题（简短）<input name="label" maxlength="120" value="${e(existing?.label || "")}" placeholder="留空自动取正文前36字"></label>
-    <label>正文<textarea name="text" rows="4" maxlength="16000" style="width:100%" required>${e(existing?.text || "")}</textarea></label>
-    <label>标签（用逗号分隔，最多6个）<input name="tags" value="${e((existing?.tags || []).join("，"))}" placeholder="例如：生日，约定"></label>
-    <label>权重（1–9）<input name="weight" type="number" min="1" max="9" step="0.1" value="${existing?.weight ?? 3}"></label>
-    <div class="row" style="flex-wrap:wrap;gap:12px;margin-top:6px">
-      <label><input type="checkbox" name="pinned" ${existing?.pinned ? "checked" : ""}> 恒星（高亮置顶）</label>
-      <label><input type="checkbox" name="displayOnly" ${existing?.displayOnly ? "checked" : ""}> 仅展示不注入</label>
-    </div>
-    ${!existing ? `<label style="margin-top:6px"><input type="checkbox" name="syncRecord"> 同步写入主干长期记忆（创建真实经历记录，不超过500字）</label>
-    <label><input type="checkbox" name="shareToSpace"> 授权共享到本星图空间（允许跨会话按规则召回）</label>` : ""}`,
+  if (!existing) { ctrl.app.toast("请从「完整列表」确认发布共享后再添加星点，或按种子重生成星图"); return; }
+  ctrl.app.dialog("编辑星点标签（不改原记忆）", `
+    <p class="muted">这里只修改星图上的标题、主题、标签、权重与恒星标记；修改原记忆正文请使用「修订原记忆正文」并单独确认。</p>
+    <label>星点标题<input name="label" maxlength="120" value="${e(existing.label || "")}"></label>
+    <label>主题簇<input name="cluster" maxlength="24" value="${e(existing.cluster || "")}"></label>
+    <label>标签（逗号分隔，最多6个）<input name="tags" value="${e((existing.tags || []).join("，"))}"></label>
+    <label>权重（1–9）<input name="weight" type="number" min="1" max="9" step="0.1" value="${existing.weight ?? 3}"></label>
+    <label><input type="checkbox" name="pinned" ${existing.pinned ? "checked" : ""}> 恒星（高亮置顶）</label>`,
   async (data) => {
     const tags = String(data.get("tags") || "").split(/[,，\n]/).map((s) => s.trim()).filter(Boolean).slice(0, 6);
-    if (existing) {
-      const changedText = String(data.get("text") || "") !== existing.text;
-      await api("/api/memory/starmaps/node/update", {
-        mapId: ctrl.map.id, nodeId: existing.id,
-        label: data.get("label") || undefined, text: data.get("text"), tags, weight: Number(data.get("weight")) || 3,
-        pinned: data.has("pinned"), displayOnly: data.has("displayOnly"),
-        syncText: changedText && existing.refType === "record",
-      });
-    } else {
-      await api("/api/memory/starmaps/node/add", {
-        mapId: ctrl.map.id, session: data.get("session"), text: data.get("text"),
-        label: data.get("label") || undefined, tags, weight: Number(data.get("weight")) || 3,
-        pinned: data.has("pinned"), displayOnly: data.has("displayOnly"),
-        syncRecord: data.has("syncRecord"), shareToSpace: data.has("shareToSpace"),
-      });
-    }
+    await api("/api/memory/starmaps/node/update", {
+      mapId: ctrl.map.id, nodeId: existing.id, label: data.get("label"), cluster: data.get("cluster"),
+      tags, weight: Number(data.get("weight")) || 3, pinned: data.has("pinned"), revision: ctrl.map.revision,
+    });
     await loadMap(ctrl);
-    ctrl.app.toast("星点已保存");
-  }, "保存星点");
+    ctrl.app.toast("星点标签已保存（原记忆未改动）");
+  }, "保存标签");
 }
 
 function showEdgeDialog(ctrl, edge) {
-  ctrl.app.dialog("编辑星间关系", `
+  ctrl.app.dialog("编辑星间关联", `
+    <p class="muted">连线只表示关联，不授予共享权限。</p>
     <label>关系类型<select name="kind">${Object.entries(EDGE_LABELS).map(([k, label]) => `<option value="${k}" ${edge.kind === k ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-    <label>连线强度（0.1–2，影响星图规则下的联想衰减）<input name="weight" type="number" min="0.1" max="2" step="0.05" value="${edge.weight}"></label>
-    <label>备注（可选）<input name="note" maxlength="200" value="${e(edge.note || "")}"></label>
-    <label><input type="checkbox" name="confirmed" ${edge.confirmed ? "checked" : ""}> 实线（确认的关联，参与星图规则召回）</label>
-    <label><input type="checkbox" name="authorize"> 若两端来自不同会话，同时将两端记忆分享进本星图共享空间（显式授权跨会话引用）</label>`,
+    <label>连线强度（0.1–2）<input name="weight" type="number" min="0.1" max="2" step="0.05" value="${edge.weight}"></label>
+    <label>备注（可选）<input name="note" maxlength="200" value="${e(edge.note || "")}"></label>`,
   async (data) => {
     await api("/api/memory/starmaps/edge/update", {
-      mapId: ctrl.map.id, edgeId: edge.id, kind: data.get("kind"), weight: Number(data.get("weight")) || 1,
-      note: data.get("note"), confirmed: data.has("confirmed"), authorize: data.has("authorize"),
+      mapId: ctrl.map.id, edgeId: edge.id, kind: data.get("kind"),
+      weight: Number(data.get("weight")) || 1, note: data.get("note"), revision: ctrl.map.revision,
     });
     await loadMap(ctrl);
-    ctrl.app.toast("连线已更新");
-  }, "保存连线");
+  }, "保存关联");
 }
 
-function showSessionsDialog(ctrl) {
-  if (!ctrl.map) return;
-  ctrl.app.dialog("星图覆盖会话与共享空间", `
-    <p class="muted">会话加入本星图共享空间后，在「星图规则」下可使用这张图的跨会话记忆。这里的加入/退出与主干「共享空间」机制同步。</p>
+function showMembersDialog(ctrl) {
+  const space = ctrl.spaces.find((s) => s.id === ctrl.spaceId);
+  if (!space) return;
+  const memberSet = new Set(space.members || []);
+  ctrl.app.dialog("共享空间成员（加入需逐一确认）", `
+    <p class="muted">会话加入空间后，可按原生规则读取该空间内已共享的记忆；独立事实不会自动共享。退出只改变所选会话的检索范围，不删除空间内的记录。每次加入或退出都需你逐条预览确认。</p>
     <div style="max-height:280px;overflow-y:auto">
-    ${(ctrl.sessions || []).map((s) => `<label style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.12)">
-      <span>${e(s.name)} <small class="muted">${e(s.id.slice(0, 16))}…</small></span>
-      <input type="checkbox" name="joined:${e(s.id)}" ${s.joined ? "checked" : ""}>
+    ${(ctrl.sessions || []).map((s) => `<label style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)">
+      <span>${e(s.name)}</span>
+      <span>${memberSet.has(s.id) ? `<button type="button" class="btn small danger" data-st-action="leave-member" data-st-id="${e(s.id)}">退出空间</button>` : `<button type="button" class="btn small" data-st-action="join-member" data-st-id="${e(s.id)}">加入空间</button>`}</span>
     </label>`).join("")}
     </div>`,
-  async (data) => {
-    for (const s of ctrl.sessions || []) {
-      const next = data.has("joined:" + s.id);
-      if (next !== s.joined) await api("/api/memory/starmaps/membership", { mapId: ctrl.map.id, sessionId: s.id, joined: next });
+  async () => { ctrl.app.closeDialog(); return null; }, "关闭");
+  const content = document.getElementById("dialog-content");
+  content?.addEventListener("click", (event) => {
+    const btn = event.target.closest?.("[data-st-action]");
+    if (!btn) return;
+    const action = btn.dataset.stAction === "join-member" ? "join" : "leave";
+    ctrl.app.closeDialog();
+    confirmWithTicket(ctrl, action === "join" ? "确认加入共享空间" : "确认退出共享空间", {
+      action, spaceId: ctrl.spaceId, sessionIds: [btn.dataset.stId],
+    }, "确认").catch((err) => { if (!err?.canceled) ctrl.app.toast(err.message, true); });
+  });
+}
+
+function showSuggestionsDialog(ctrl) {
+  const list = ctrl.suggestions || [];
+  ctrl.app.dialog("共享建议（尚未授权）", list.length
+    ? `<p class="muted">这些只是 WL 在已有权限内提出的建议，<strong>没有改变任何共享授权，也不包含建议目标的正文</strong>。确认具体内容和目标空间后才会生效。</p>
+       <div style="max-height:320px;overflow-y:auto">${list.map((s) => `<div class="starmap-card" style="margin-bottom:8px">
+         <p><span class="starmap-badge warn">${e(s.kind)}</span> 来自：${e(ctrl.sessions.find((x) => x.id === s.fromSession)?.name || s.fromSession)} · ${e(s.reason)}</p>
+         <p class="muted" style="font-size:12px">引用 ${s.refs.length} 条${s.spaceId ? " · 目标空间：" + e(s.spaceId) : ""}</p>
+         ${s.kind === "share" && s.spaceId ? `<button type="button" class="btn small" data-st-action="suggest-preview" data-st-id="${e(s.id)}">预览并确认共享</button>` : ""}
+         <button type="button" class="btn small danger" data-st-action="suggest-dismiss" data-st-id="${e(s.id)}">忽略建议</button>
+       </div>`).join("")}</div>`
+    : '<p class="muted">当前没有待处理的共享建议。</p>',
+  async () => { ctrl.app.closeDialog(); return null; }, "关闭");
+  const content = document.getElementById("dialog-content");
+  content?.addEventListener("click", (event) => {
+    const btn = event.target.closest?.("[data-st-action]");
+    if (!btn) return;
+    const id = btn.dataset.stId;
+    ctrl.app.closeDialog();
+    if (btn.dataset.stAction === "suggest-dismiss") {
+      api("/api/memory/starmaps/suggestion/dismiss", { id }).then(() => reloadOverview(ctrl)).catch((err) => ctrl.app.toast(err.message, true));
+    } else {
+      const s = list.find((x) => x.id === id);
+      if (s) confirmWithTicket(ctrl, "确认共享建议", { action: "share", spaceId: s.spaceId, refs: s.refs }, "预览并确认").catch((err) => { if (!err?.canceled) ctrl.app.toast(err.message, true); });
     }
-    await loadMap(ctrl);
-    ctrl.app.toast("会话与星图空间的加入关系已保存");
-  }, "保存加入关系");
+  });
 }
 
 function visibleNeighborSet(ctrl) {
-  if (!ctrl.focusNode || !ctrl.focusHops) return null;
+  if (!ctrl.focusNode || !ctrl.focusHops || !ctrl.map) return null;
   const allowed = new Set([ctrl.focusNode]);
   let frontier = [ctrl.focusNode];
   for (let hop = 0; hop < ctrl.focusHops; hop++) {
     const next = [];
-    for (const edge of ctrl.map?.edges || []) {
+    for (const edge of ctrl.map.edges) {
       if (frontier.includes(edge.from) && !allowed.has(edge.to)) { allowed.add(edge.to); next.push(edge.to); }
       if (frontier.includes(edge.to) && !allowed.has(edge.from)) { allowed.add(edge.from); next.push(edge.from); }
     }
@@ -601,14 +635,14 @@ function projectNodes(ctrl) {
     ctrl.projected.set(node.id, {
       x: width / 2 + x1 * factor + ctrl.cam.panX,
       y: height / 2 + y1 * factor + ctrl.cam.panY,
-      depth: z2,
-      scale: factor,
+      depth: z2, scale: factor,
     });
   }
 }
 
 function draw(ctrl) {
   if (ctrl.disposed || !ctrl.canvas || !ctrl.canvas.isConnected) { ctrl.dispose(); return; }
+  if (ctrl.view !== "graph") return;
   const canvas = ctrl.canvas;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const width = canvas.clientWidth || 800, height = 560;
@@ -619,91 +653,68 @@ function draw(ctrl) {
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
-
   if (!ctrl.stars.length) {
     for (let i = 0; i < 120; i++) ctrl.stars.push({ x: Math.random(), y: Math.random(), r: 0.4 + Math.random() * 1.1, a: 0.15 + Math.random() * 0.4 });
   }
   for (const s of ctrl.stars) {
     ctx.fillStyle = `rgba(210,225,255,${s.a})`;
-    ctx.beginPath();
-    ctx.arc(s.x * width, s.y * height, s.r, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.beginPath(); ctx.arc(s.x * width, s.y * height, s.r, 0, Math.PI * 2); ctx.fill();
   }
   if (!ctrl.map) return;
-
   projectNodes(ctrl);
   const nodeById = new Map(ctrl.map.nodes.map((n) => [n.id, n]));
   const focusSet = visibleNeighborSet(ctrl);
   const filter = ctrl.filter;
-
-  // Edges: draw unconfirmed (dashed) first, then confirmed solid edges on top.
-  const orderedEdges = [...ctrl.map.edges].sort((a, b) => Number(a.confirmed) - Number(b.confirmed));
+  const orderedEdges = [...ctrl.map.edges].sort((a, b) => Number(a.source !== "auto") - Number(b.source !== "auto"));
   for (const edge of orderedEdges) {
     const pa = ctrl.projected.get(edge.from), pb = ctrl.projected.get(edge.to);
     if (!pa || !pb) continue;
     const dim = focusSet && !(focusSet.has(edge.from) && focusSet.has(edge.to));
     const selected = ctrl.selectedEdge === edge.id;
+    const manual = edge.source !== "auto";
     const cross = nodeById.get(edge.from)?.session !== nodeById.get(edge.to)?.session;
     ctx.beginPath();
-    ctx.setLineDash(edge.confirmed ? [] : [4, 5]);
-    ctx.lineWidth = selected ? 3 : edge.confirmed ? Math.min(3, 0.8 + edge.weight * 0.8) : 1;
-    ctx.strokeStyle = selected
-      ? "rgba(255,220,120,0.95)"
-      : edge.confirmed
-        ? cross ? "rgba(255,186,120,0.52)" : `rgba(150,190,255,${0.28 + edge.weight * 0.2})`
-        : "rgba(150,175,220,0.18)";
+    ctx.setLineDash(manual ? [] : [4, 5]);
+    ctx.lineWidth = selected ? 3 : manual ? Math.min(3, 0.8 + edge.weight * 0.8) : 1;
+    ctx.strokeStyle = selected ? "rgba(255,220,120,0.95)"
+      : manual ? cross ? "rgba(255,186,120,0.52)" : `rgba(150,190,255,${0.28 + edge.weight * 0.2})`
+        : "rgba(150,175,220,0.2)";
     if (dim) ctx.globalAlpha = 0.12;
-    ctx.moveTo(pa.x, pa.y);
-    ctx.lineTo(pb.x, pb.y);
-    ctx.stroke();
+    ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
     ctx.globalAlpha = 1;
   }
   ctx.setLineDash([]);
-
   const sortedNodes = [...ctrl.map.nodes].sort((a, b) => (ctrl.projected.get(a.id)?.depth || 0) - (ctrl.projected.get(b.id)?.depth || 0));
   for (const node of sortedNodes) {
     const p = ctrl.projected.get(node.id);
     if (!p) continue;
     const live = ctrl.map.live[node.id] || {};
-    const dim = (focusSet && !focusSet.has(node.id)) || (filter && !(node.label + " " + live.text + " " + node.tags.join(" ")).toLowerCase().includes(filter));
+    const dim = (focusSet && !focusSet.has(node.id)) || (filter && !(node.label + " " + (live.text || "") + " " + node.tags.join(" ")).toLowerCase().includes(filter));
     const radius = Math.max(2.5, Math.min(16, (node.pinned ? 7 : 3.2 + node.weight * 0.6) * p.scale));
-    ctx.globalAlpha = dim ? 0.16 : live.missing || live.status !== "active" ? 0.35 : node.displayOnly ? 0.65 : 0.95;
+    ctx.globalAlpha = dim ? 0.16 : (live.missing || live.unauthorized || live.status !== "active") ? 0.35 : 0.95;
     const color = node.pinned ? "#ffd76a" : clusterColor(node.cluster);
     const glow = ctx.createRadialGradient(p.x, p.y, radius * 0.2, p.x, p.y, radius * 3.2);
-    glow.addColorStop(0, color);
-    glow.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, radius * 3.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
-    ctx.fill();
+    glow.addColorStop(0, color); glow.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(p.x, p.y, radius * 3.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = color; ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, Math.PI * 2); ctx.fill();
     if (node.pinned) {
-      ctx.strokeStyle = "rgba(255,235,170,0.85)";
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = "rgba(255,235,170,0.85)"; ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(p.x - radius * 2.1, p.y); ctx.lineTo(p.x + radius * 2.1, p.y);
       ctx.moveTo(p.x, p.y - radius * 2.1); ctx.lineTo(p.x, p.y + radius * 2.1);
       ctx.stroke();
     }
     if (ctrl.selectedNode === node.id || ctrl.hovered === node.id || ctrl.linkFrom === node.id) {
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, radius + 4, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(p.x, p.y, radius + 4, 0, Math.PI * 2); ctx.stroke();
     }
     const showLabel = !dim && (node.pinned || ctrl.selectedNode === node.id || ctrl.hovered === node.id || (focusSet && focusSet.has(node.id)) || (node.weight >= 5 && ctrl.cam.zoom >= 0.7));
     if (showLabel) {
-      ctx.font = "12px system-ui, sans-serif";
-      ctx.lineWidth = 3;
+      ctx.font = "12px system-ui, sans-serif"; ctx.lineWidth = 3;
       ctx.strokeStyle = "rgba(5,10,22,0.85)";
       const label = node.label.length > 16 ? node.label.slice(0, 16) + "…" : node.label;
       ctx.strokeText(label, p.x + radius + 5, p.y + 4);
-      ctx.fillStyle = "#eef4ff";
-      ctx.fillText(label, p.x + radius + 5, p.y + 4);
+      ctx.fillStyle = "#eef4ff"; ctx.fillText(label, p.x + radius + 5, p.y + 4);
     }
     ctx.globalAlpha = 1;
   }
@@ -720,7 +731,6 @@ function bindCanvas(ctrl) {
       if (dist < Math.max(12, 12 * p.scale) && dist < bestDist) { best = id; bestDist = dist; }
     }
     if (best) return { kind: "node", id: best };
-    // Check segment proximity for edges.
     const nodeById = new Map(ctrl.map?.nodes.map((n) => [n.id, n]) || []);
     let bestEdge = null, bestEdgeDist = 8;
     for (const edge of ctrl.map?.edges || []) {
@@ -729,9 +739,8 @@ function bindCanvas(ctrl) {
       const dx = pb.x - pa.x, dy = pb.y - pa.y, len2 = dx * dx + dy * dy;
       if (!len2) continue;
       const t = Math.max(0, Math.min(1, ((mx - pa.x) * dx + (my - pa.y) * dy) / len2));
-      const dist = Math.hypot(mx - (pa.x + t * dx), my - (pa.y + t * dy));
-      if (dist < bestEdgeDist) {
-        if (nodeById.has(edge.from) && nodeById.has(edge.to)) { bestEdge = edge.id; bestEdgeDist = dist; }
+      if (Math.hypot(mx - (pa.x + t * dx), my - (pa.y + t * dy)) < bestEdgeDist && nodeById.has(edge.from) && nodeById.has(edge.to)) {
+        bestEdge = edge.id;
       }
     }
     return bestEdge ? { kind: "edge", id: bestEdge } : null;
@@ -753,8 +762,7 @@ function bindCanvas(ctrl) {
     if (hovered !== ctrl.hovered) { ctrl.hovered = hovered; draw(ctrl); }
   });
   canvas.onpointerup = async (event) => {
-    if (!ctrl.drag || ctrl.drag.moved) return;
-    if (!ctrl.map) return;
+    if (!ctrl.drag || ctrl.drag.moved || !ctrl.map) return;
     const hit = pickNode(event);
     if (ctrl.linkMode && hit?.kind === "node") {
       if (!ctrl.linkFrom) { ctrl.linkFrom = hit.id; draw(ctrl); return; }
@@ -781,8 +789,7 @@ function bindCanvas(ctrl) {
   };
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.1 : 0.9;
-    ctrl.cam.zoom = Math.max(0.35, Math.min(6, ctrl.cam.zoom * factor));
+    ctrl.cam.zoom = Math.max(0.35, Math.min(6, ctrl.cam.zoom * (event.deltaY < 0 ? 1.1 : 0.9)));
     draw(ctrl);
   }, { passive: false });
 }
@@ -791,24 +798,22 @@ function openNewEdgeDialog(ctrl, fromId, toId) {
   const map = ctrl.map;
   const fromNode = map.nodes.find((n) => n.id === fromId), toNode = map.nodes.find((n) => n.id === toId);
   const cross = fromNode && toNode && fromNode.session !== toNode.session;
-  ctrl.app.dialog("连接两颗星", `
+  ctrl.app.dialog("建立星间关联", `
     <p>${e(fromNode?.label || fromId)} <span class="muted">→</span> ${e(toNode?.label || toId)}</p>
-    ${cross ? '<p class="starmap-badge warn">这是一条跨会话连线</p>' : ""}
+    ${cross ? '<p class="starmap-badge warn">跨会话关联</p>' : ""}
+    <p class="muted">连线只表示有关联，不会让另一会话看到任何记忆正文，也不会修改共享权限。</p>
     <label>关系类型<select name="kind">${Object.entries(EDGE_LABELS).map(([k, label]) => `<option value="${k}">${label}</option>`).join("")}</select></label>
     <label>连线强度（0.1–2）<input name="weight" type="number" min="0.1" max="2" step="0.1" value="1"></label>
-    <label>备注（可选）<input name="note" maxlength="200" placeholder="这两个记忆之间是什么关系？"></label>
-    <label><input type="checkbox" name="confirmed" checked> 实线（确认的关联，参与星图规则下的联想扩散）</label>
-    <label><input type="checkbox" name="authorize" ${cross ? "checked" : ""}> ${cross ? "同时把两端记忆显式分享进本星图共享空间（跨会话召回所需）" : "同时把两端记忆分享进本星图共享空间"}</label>`,
+    <label>备注（可选）<input name="note" maxlength="200"></label>`,
   async (data) => {
     await api("/api/memory/starmaps/edge/add", {
       mapId: map.id, from: fromId, to: toId, kind: data.get("kind"),
-      weight: Number(data.get("weight")) || 1, note: data.get("note"),
-      confirmed: data.has("confirmed"), authorize: data.has("authorize"),
+      weight: Number(data.get("weight")) || 1, note: data.get("note"), revision: map.revision,
     });
     ctrl.linkMode = false;
     ctrl.host.querySelector("[data-st-link-toggle]")?.classList.remove("active");
     ctrl.canvas.classList.remove("link-mode");
     await loadMap(ctrl);
-    ctrl.app.toast("已建立星间连线");
-  }, "确认连线");
+    ctrl.app.toast("已建立关联连线（共享授权未变）");
+  }, "建立关联");
 }
