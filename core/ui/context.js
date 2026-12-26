@@ -250,6 +250,7 @@ export function bindContextSettings(app, reload) {
           history_enabled: data.has("history_enabled"),
           include_facts: data.has("include_facts"),
           history_scope: data.get("history_scope"),
+          ...(app.state.memoryContext?.policy?.recall_mode ? { recall_mode: app.state.memoryContext.policy.recall_mode } : {}),
           diary_enabled: data.has("diary_enabled"),
           ...(data.has("diary_retry_on_length") ? { diary_retry_on_length: true } : {}),
           compression_trigger_percent: Number(data.get("compression_trigger_percent") ?? 80),

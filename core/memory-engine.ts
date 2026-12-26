@@ -64,6 +64,7 @@ type SearchOptions = {
   revision?: string;
   archived?: boolean;
   persistTrace?: boolean;
+  recallMode?: "native" | "starmap";
 };
 type MemoryInspection = { session: string; routes?: Map<string, ChannelDeliveryRef> };
 export function estimateTokens(text: string) {
@@ -299,7 +300,7 @@ const aliases: Record<string, string> = {
   哔哩哔哩: "b站",
 };
 const tokenCache = new Map<string, string[]>();
-function words(text: string) {
+export function words(text: string) {
   const key = hash(text),
     cached = tokenCache.get(key);
   if (cached) return cached;
@@ -334,6 +335,8 @@ export class MemoryEngine {
   types = new Map<string, { owner: string; version: number }>();
   maintenance: (id?: string) => boolean = () => false;
   inputEditGuard: (id: string) => (() => void) = () => () => {};
+  // Optional opt-in recall overlay (memory starmap). Returns null to fall back to native search.
+  starmapRecall: ((id: string, query: string, opts: SearchOptions) => Promise<{ items: any[]; trace: any } | null>) | null = null;
   private readonly memoryDefaults: Record<string, unknown>;
   constructor(memory: Memory, memoryDefaults: Record<string, unknown> = {}) {
     this.memory = memory;
@@ -877,7 +880,7 @@ export class MemoryEngine {
   private async searchRecords(id: string, query: string, opts: SearchOptions, inspectBackground: boolean) {
     if (typeof query !== "string" || query.length > 16000)
       throw Error("检索文字无效");
-    const s = await this.state(id), all = await this.visible(id, inspectBackground);
+    const s = await this.state(id);
     if (!opts.manual && !s.settings.enabled)
       return {
         items: [],
@@ -889,6 +892,17 @@ export class MemoryEngine {
           omitted: 0,
         },
       };
+    if (!opts.manual && !inspectBackground && this.starmapRecall) {
+      const mapped = await this.starmapRecall(id, query, opts);
+      if (mapped) {
+        if (opts.persistTrace !== false)
+          await this.update(id, (state) => {
+            state.trace = mapped.trace;
+          });
+        return mapped;
+      }
+    }
+    const all = await this.visible(id, inspectBackground);
     const historical =
       opts.manual || /以前|过去|当时|去年|上个月|曾经|\d{4}[-年]/.test(query);
     const candidates = all.filter(
@@ -1006,11 +1020,64 @@ export class MemoryEngine {
       memberships: s.memberships,
     };
   }
+  /** Active episode/cognition candidates eligible for native recall (shared space + starmap pool). */
+  async recallableRecords(id: string) {
+    await this.valid(id);
+    return (await this.candidates(id)).filter((item) => item.status === "active" && (item.kind === "episode" || item.kind === "cognition"));
+  }
+  /** Explicit node lookups using the same eligibility filters as native recall. */
+  async recordsByIds(id: string, recordIds: string[]) {
+    if (!Array.isArray(recordIds) || recordIds.length > 2000) throw Error("批量读取记录数量无效");
+    await this.valid(id);
+    const wanted = new Set(recordIds);
+    return (await this.candidates(id)).filter((item) => wanted.has(item.id));
+  }
+  /** Read a shared space's explicit record references for authorization checks. */
+  async spaceRefs(spaceId: string): Promise<{ id: string; name: string; refs: Array<{ session: string; record: string }> } | null> {
+    if (typeof spaceId !== "string" || !spaceId) return null;
+    const data = await this.spaceData();
+    const space = data.spaces.find((x: any) => x.id === spaceId);
+    return space ? { id: space.id, name: space.name, refs: [...space.refs] } : null;
+  }
+  /** Revise the text of a stored long-term record (not raw chat messages). */
+  async revise(id: string, recordId: string, text: string) {
+    if (typeof recordId !== "string" || !recordId || recordId.length > 200) throw Error("记录ID无效");
+    if (typeof text !== "string" || !text.trim() || Array.from(text).length > 500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text))
+      throw Error("记录正文需为1–500个字符且不含控制字符");
+    await this.valid(id);
+    const release = this.inputEditGuard(id);
+    try {
+      return await this.update(id, (s) => {
+        const item: any = s.records.find((x: any) => x.id === recordId);
+        if (!item) throw Error("只有长期记忆记录支持修改正文，原始聊天消息不可改写");
+        if (!["episode", "cognition"].includes(item.kind) || item.tool_trace)
+          throw Error("仅支持修改普通经历或认知记录正文");
+        const limit = item.kind === "cognition" ? 80 : 500;
+        if (Array.from(text.trim()).length > limit) throw Error(`正文最多${limit}个字符`);
+        item.text = text.trim();
+        item.edited_at = new Date().toISOString();
+        return item;
+      });
+    } finally { release(); }
+  }
   async change(id: string, recordId: string, action: string, spaceId?: string) {
-    if (!["pin", "unpin", "archive", "restore", "share", "undo"].includes(action))
+    if (!["pin", "unpin", "archive", "restore", "share", "unshare", "undo"].includes(action))
       throw Error("记忆操作无效");
     const record = (await this.candidates(id)).find((x) => x.id === recordId);
     if (!record) throw Error("记录不属于当前会话");
+    if (action === "unshare")
+      return this.memory.serial(async () => {
+        await this.valid(id);
+        const data = await this.spaceData();
+        const space = data.spaces.find((x: any) => x.id === spaceId);
+        if (!space) throw Error("共享空间不存在");
+        space.refs = space.refs.filter((x: any) => !(x.session === id && x.record === recordId));
+        await atomic(
+          await this.path("shared", "spaces.json"),
+          JSON.stringify(data, null, 2),
+        );
+        return { ok: true };
+      });
     if (action === "share")
       return this.memory.serial(async () => {
         await this.valid(id);

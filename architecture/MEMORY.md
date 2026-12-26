@@ -76,6 +76,8 @@ memory/
     extensions/<owner-hash>/*.json    按需创建的插件私有数据
     extensions/<owner-hash>/documents/<key>.json  不参与检索的会话文档；intents 是插件可选的文件名
   shared/spaces.json                  显式共享空间与记录引用
+  starmaps/config.json                记忆星图总开关与全局默认召回规则（按需创建）
+  starmaps/maps/<map-id>.json         跨会话记忆星图：星点引用、持久化连线与布局种子
   trash/                             删除会话后的可恢复档案
 ```
 
@@ -166,7 +168,7 @@ flowchart LR
 
 默认 `history_scope=session`，同一会话内不同人格共用历史。显式选择 `persona` 时，只使用当前人格版本可见的历史；日记也须属于相同范围并通过来源校验。独立事实仍属于会话，不属于人格。
 
-本地检索使用中文分词、少量别名、词稀有度和鲜活度排序；普通自动召回最多 6 条，默认约 800 估算 token。只截取相关原文附近片段，不把整个目录或所有历史版本发给模型。模型可使用 `recall_memory` 主动查找旧事，但仍受范围与结果预算限制。
+本地检索使用中文分词、少量别名、词稀有度和鲜活度排序；普通自动召回最多 6 条，默认约 800 估算 token。只截取相关原文附近片段，不把整个目录或所有历史版本发给模型。模型可使用 `recall_memory` 主动查找旧事，但仍受范围与结果预算限制。用户显式开启记忆星图总开关并把召回规则切到 `starmap` 时，自动召回改为星图拓扑扩散规则（见下文「记忆星图」），默认仍为原生规则。
 
 普通经历默认按 30 天半衰期降低召回排序，不物理删除。置顶可以抵抗时间降权；明确追问历史时不使用时间降权。相关性不足时返回空结果。Embedding 配置与接口测试已存在，但当前记忆检索不调用 Embedding。
 
@@ -298,6 +300,27 @@ key 为1–64个小写字母、数字、下划线或连字符，以字母开头�
 
 共享空间保存记录引用而非复制所有会话。加入空间不会自动发布记忆；只有用户明确分享的记录才能被其他成员检索。已分享旧认知被替代后退出普通召回，新认知不会自动继承分享授权，需另行分享。
 
+## 记忆星图（跨会话星图与召回规则开关）
+
+记忆星图是可选的跨会话记忆组织与可视化层，可让用户和宿主 AI 把多个会话的记忆组织成星点与连线，并选择是否让对话召回按星图拓扑规则工作。它不替换原文流水、日记或共享空间存储，不读取或改写插件私有数据，也不覆盖任何插件。
+
+- **开关与召回规则（默认全部关闭/原生，不影响既有会话）**：
+  - 总开关 `memory/starmaps/config.json` 的 `enabled` 默认 `false`。关闭时星图不参与任何对话召回，管理工具拒绝写入，仅可查看列表；星图文件与已建立的共享空间引用原样保留。
+  - 召回规则 `recall_mode`（`"native" | "starmap"`）支持在 `config.memory.recall_mode` 设置全局默认，在控制台「记忆星图」按会话覆盖（存于会话元数据 `context.recall_mode`）。会话未显式设置时使用星图配置的 `defaultRecallMode`。有效规则解析为 `starmap` 且总开关 `enabled` 为 `true` 时，会话自动召回才走星图规则；临时/隔离上下文、手动 `recall_memory` 和关闭「启用自动记忆召回」的会话均不走星图规则。
+- **存储与引用**：
+  - 星图存放在 `memory/starmaps/`，每张图绑定一个共享空间（默认新建专属 `spaceId`，用户显式绑定其他空间时不占有该空间）。主干全量备份和恢复覆盖整个 `memory/` 目录，星图随之备份、恢复；删除星图只删图文件，不删除长期记忆或共享空间本身。
+  - 星点保存 `{ refType, session, refId, label, text, kind, tags, weight, pinned, displayOnly, source }`。`refType: "record"` 对齐主干原生召回候选（`candidates()` 中 `status === "active"` 的 `episode` / `cognition`，既包括 `state.records` 长期记忆，也包括主干按有效对话原文投影出的经历），`refType: "manual"` 为星图内手动星点。种子生成池直接取 `recallableRecords()`（复用原生候选过滤），不含旧投递短摘要、旧工具回执投影或 `context_excluded` 项，确保每颗星都在主干召回口径内、可分享。`record` 星点展示与注入时经 `recordsByIds` 回读实时候选状态，已归档/替代/来源会话已删除的候选自动跳过注入并在界面标暗；`manual` 星点（未 `syncRecord` 写入主干时）仅在本会话注入，不参与跨会话分享。
+- **跨会话授权（两层缺一不可）**：
+  - 数据授权层沿用主干共享空间：跨会话星点必须已经通过显式 `share` 写入星图所属空间的 `space.refs`，且当前会话的 `memberships` 包含该 `spaceId`。跨会话片段去除联系人 `speaker` 字段，并附带 `from_session` 与 `shared_space` 来源标识。
+  - 拓扑授权层看星图持久化连线 `edges`：只有 `confirmed: true` 的实线参与召回扩散；自动相似度生成或手动标为虚线（`confirmed: false`）的连线仅用于可视化，不单独触发跨会话联想。撤回空间共享引用（`unshare`）或把连线改回虚线都会立即关闭对应跨会话联想路径。
+- **星图规则的召回算法**：先用当前输入按原生分词、词稀有度与鲜活度（含置顶加成）对当前会话可见且已授权的星点打分取得锚点，再沿实线做最多 2 跳扩散（1 跳系数 0.65、2 跳系数 0.42 并乘连线权重）。`displayOnly`（仅展示）星点以及因 `exclude`（已在本轮上下文中）而不重复注入的星点，都可以作为种子或中间桥传递激活，但自身绝不进入注入列表。最终按激活分排序，在原生 `recall_tokens` 估算 token 预算内截取（不再受原生 6 条条数硬限，单次最多 24 条），并在会话 `trace` 记录 `mode: "starmap"`。
+- **编辑与主干长期记忆的同步边界**：
+  - 新增星点默认只写入星图；用户/宿主显式选择 `syncRecord: true` 时才在指定会话写入真实 `episode` 长期记忆（≤500 字）。
+  - 修改 `state.records` 中存储的长期记忆星点正文需显式确认（`syncText: true`），调用 `MemoryEngine.revise` 在会话编辑锁与状态校验下更新 `state.records` 正文（`episode` ≤500 字，`cognition` ≤80 字）。`episodes/*.jsonl` 原始聊天消息投影出的星点不存于 `state.records`，正文不可改写（`MemoryEngine.revise` 直接拒绝）。若被修改记录已被某篇日记引用，该日记按既有 `source_revision` 校验自动失效、退回未覆盖原文，不删除原文。
+  - 星图上的恒星/置顶、归档会同步调用原生 `pin` / `archive`（归档可逆，不物理删除记录）。「移出星图」只删图内节点和边并撤回本图空间引用（`revokeShare` 可配置）；「删除整张星图」从不归档或删除原记忆。
+- **宿主 AI 工具**：内置 `manage_starmap`（`danger: "safe"`），支持 `list/get/create/generate/add_node/update_node/remove_node/add_edge/remove_edge/set_recall_mode`。总开关关闭时只读操作可用、写入拒绝；`transientContext` 临时轮次禁止一切写操作；`manage_starmap` 本身不生成 `tool_trace` 经历。
+- **种子生成**：纯本地计算，不调用模型。`seed` 决定确定性随机序列、星点抽样平局顺序与三维聚簇布局（同输入同 seed 可复现）；`query` 种子词先选出词法锚点，再沿词法相似向外生长到目标规模。建池按相似度 ≥0.82 跨会话去重（用预计算二元组倒排索引剪枝，避免大池全量两两比较）。重生成默认保留 `source: "manual"` 的手动星点和手动/宿主连线。
+
 ## 已知边界与后续方向
 
 - 当前是本地文字召回。完全不同措辞可能找不到相关旧认知，因而漏掉矛盾；本轮不宣称完整语义检索或自动事实核查。
@@ -330,8 +353,11 @@ key 为1–64个小写字母、数字、下划线或连字符，以字母开头�
 | `core/diary-runner.ts`、`core/diary-timeout.ts` | 后台分批、跨日续写及日记请求超时 |
 | `core/memory-lifecycle.ts` | 内部legacy短期/长期整理兼容 |
 | `core/memory-tools.ts` | AI 可调用的有限记忆工具 |
+| `core/memory-starmap.ts` | 跨会话记忆星图存储、共享空间授权同步、拓扑扩散召回 |
+| `core/memory-starmap-scene.ts` | 星图种子抽样、相似去重、自动虚线边与确定性三维布局 |
+| `core/memory-starmap-tools.ts` | AI 可调用的 `manage_starmap` 工具 |
 | `core/memory-admin.ts` | 备份、恢复、档案管理 |
-| `core/ui/memory.js` | 记忆控制台 |
+| `core/ui/memory.js`、`core/ui/starmap.js` | 记忆控制台与记忆星图标签页 |
 
 2026-11-14直接出站历史修复已通过14项专项回归和7项QQ→Web模拟链路验证；本条不代表全量、独立兼容或正式部署已完成。此前自动日记开关校正的44项相关专项及类型检查、逐篇日记实现的509项全量测试和两次真实模型隔离合成验收保留为历史证据，不能冒充本轮检查。最新兼容检查与部署边界统一维护在[STATUS.md第6节](STATUS.md#6-现有验证与证据边界)。仓库回归使用临时目录和模拟模型，不调用真实供应商、不写正式记忆，不将本机凭据或私人资料加入仓库。Node.js 24 环境下，相关专项可执行：
 

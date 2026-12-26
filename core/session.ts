@@ -263,6 +263,7 @@ export class Sessions {
     const recalled = engine ? await engine.search(id, query, { persistTrace: false,
       exclude: [...selected.map((row: any) => String(row.text)), ...facts],
       revision: policy.history_scope === "persona" ? p.revision : undefined,
+      recallMode: policy.recall_mode,
       budget: Math.min(state?.settings.recall_tokens ?? 800, Math.floor(policy.budget_tokens / 3)) }) : { items: [] };
     const overview = legacy && policy.history_enabled ? (engine ? await engine.readSummary(id, summaryKey) : await this.services.memory.readSummary(summaryKey)) : "";
     const previewAt = new Date().toISOString();
@@ -712,6 +713,7 @@ export class Sessions {
         persistTrace: !transient,
         exclude: [...provisional.map((x: any) => x.content), text, ...facts],
         revision: policy.history_scope === "persona" ? p.revision : undefined,
+        recallMode: policy.recall_mode,
         budget: Math.min(memoryState.settings.recall_tokens, Math.floor(budget / 3)),
       }) : { items: [] };
       const snippets = recalledMaterial(recalled.items, zone);

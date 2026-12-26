@@ -62,6 +62,8 @@ export function historyEntries(rows: any[], format: HistoryFormat) {
 
 export function recalledMaterial(items: any[], zone: string) {
   return items.map(x => ({ id: x.id, kind: x.kind, text: x.text, source: x.source, ts: x.ts, outcome: x.outcome,
+    ...(x.from_session ? { from_session: x.from_session } : {}),
+    ...(x.shared_space ? { shared_space: x.shared_space } : {}),
     recorded_time: timeLabel(x.ts, zone),
     ...(x.source === "user" && x.speaker ? { speaker: x.speaker } : {}),
     ...(x.source === "user" || x.source === "assistant" ? { message_time: messageTime(x, zone) } : {}),

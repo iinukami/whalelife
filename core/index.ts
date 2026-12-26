@@ -24,6 +24,9 @@ import { ModelConfig, resolveModel } from "./model-config.ts";
 import { PersonaFiles } from "./persona-config.ts";
 import { MemoryEngine } from "./memory-engine.ts";
 import { registerMemoryTools } from "./memory-tools.ts";
+import { MemoryStarmap } from "./memory-starmap.ts";
+import { registerStarmapTools } from "./memory-starmap-tools.ts";
+import { contextPolicy } from "./session-context.ts";
 import { pluginServices } from "./plugin-services.ts";
 import { ExecutionArchive, registerExecutionTools } from "./execution-archive.ts";
 import type { HostUpdates } from "./host-updates.ts";
@@ -177,6 +180,18 @@ async function initialize(
   };
   const sessions = new Sessions(root, config, services);
   services.sessions = sessions;
+  const memoryStarmap = new MemoryStarmap({
+    memory,
+    engine: memoryEngine,
+    maintenance: () => sessions.memoryMaintenance,
+    updateSessionContext: async (id, recallMode) => {
+      const meta = await memory.sessionMeta(id);
+      const current = contextPolicy(config.memory, meta?.context);
+      return sessions.updateContext(id, { ...current, recall_mode: recallMode ?? undefined });
+    },
+  });
+  services.memoryStarmap = memoryStarmap;
+  memoryEngine.starmapRecall = (id, query, opts) => memoryStarmap.recall(id, query, opts);
   services.channels = new Channels(memory, sessions, config);
   memory.onChange = (name, payload) => runtime.events.emit(name, payload);
   const extensionServices = pluginServices(config, modelConfig, sessions, memory);
@@ -186,6 +201,9 @@ async function initialize(
   await runtime.builtin("permission", { approval });
   await runtime.builtin("facts", {}, (ctx) =>
     registerMemoryTools(ctx.tools, memoryEngine),
+  );
+  await runtime.builtin("memory_starmap", {}, (ctx) =>
+    registerStarmapTools(ctx.tools, memoryStarmap),
   );
   await runtime.builtin("execution_archive", {}, (ctx) => registerExecutionTools(ctx.tools, executionArchive));
   memoryEngine.maintenance = (id) =>
@@ -203,7 +221,7 @@ async function initialize(
     if (
       !event.session?.id ||
       (event.transient && event.result === null) ||
-      ["recall_memory", "remember_fact", "edit_facts"].includes(event.name)
+      ["recall_memory", "remember_fact", "edit_facts", "manage_starmap"].includes(event.name)
     )
       return;
     await memoryEngine.experience(event.session.id, event.source, {
