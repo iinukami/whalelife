@@ -22,13 +22,36 @@ test("plugin management opens the store drawer and public catalog links still wo
   const shell = await fetch(base);
   assert.equal(shell.status, 200);
   const shellHTML = await shell.text();
-  assert.match(shellHTML, /<dialog\b[^>]*\bid="store-drawer"/);
-  const sidebar = shellHTML.match(/<aside\b[^>]*\bid="sidebar"[^>]*>[\s\S]*?<\/aside>/)?.[0];
-  assert.ok(sidebar);
-  assert.doesNotMatch(sidebar, /href="#market"/);
+  // 默认入口仍是旧版控制台，并保留主动切换到新版的可见入口。
+  assert.match(shellHTML, /<script\b[^>]*\bsrc="\/ui\/app\.js"/);
+  assert.match(shellHTML, /<dialog id="store-drawer"/);
+  assert.match(shellHTML, /id="switch-new-console"[^>]*href="\/new"/);
+  assert.doesNotMatch(shellHTML, /\/ui\/console\.js/);
+  const modern = await fetch(base + "/new");
+  assert.equal(modern.status, 200);
+  const modernHTML = await modern.text();
+  // 新版入口：静态 shell 只挂载 Vue 应用，侧边栏由客户端渲染。
+  assert.match(modernHTML, /<script\b[^>]*\bsrc="\/ui\/console\.js"/);
+  assert.match(modernHTML, /<link\b[^>]*\bhref="\/ui\/style\.css"/);
+  assert.match(modernHTML, /<div id="app"><\/div>/);
+  // 侧边栏不再提供插件市场的直达链接（商店仍从插件管理页打开）。
+  const bundle = await (await fetch(base + "/ui/console.js")).text();
+  assert.doesNotMatch(bundle, /#market/);
+  assert.match(bundle, /切回旧版控制台/);
   const store = await fetch(base + "/ui/plugin-store.js");
   assert.equal(store.status, 200);
   assert.match(store.headers.get("content-type") || "", /javascript/);
+  for (const [asset, mime] of [["plugin-base.css", "text/css"], ["plugin-theme.js", "text/javascript"]]) {
+    const published = await fetch(base + "/ui/" + asset);
+    assert.equal(published.status, 200, asset);
+    assert.match(published.headers.get("content-type") || "", new RegExp(mime), asset);
+  }
+  const pluginBase = await (await fetch(base + "/ui/plugin-base.css")).text();
+  assert.match(pluginBase, /--wl-primary/);
+  assert.match(pluginBase, /@media\s*\(max-width:\s*640px\)/);
+  const pluginTheme = await (await fetch(base + "/ui/plugin-theme.js")).text();
+  assert.match(pluginTheme, /whalelife:theme/);
+  assert.match(bundle, /whalelife:theme/);
   const market = new URL("/market/", base);
   const page = await fetch(market);
   assert.equal(page.status, 200);

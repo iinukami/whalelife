@@ -182,6 +182,12 @@ class ConsoleApp {
     };
     $("login-password-eye").onclick = event => togglePassword($("password"), event.currentTarget, "访问密码");
     $("refresh").onclick = () => this.reload();
+    $("switch-new-console")?.addEventListener("click", (event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (!this.hasUnsentComposer()) return;
+      event.preventDefault();
+      this.confirmSwitchConsole("/new");
+    });
     $("menu-toggle").onclick = () => {
       if (innerWidth <= 760) {
         document.body.classList.toggle("sidebar-open");
@@ -1507,6 +1513,68 @@ class ConsoleApp {
   composerImages() {
     return [...(this.state.pendingImages || [])];
   }
+  // 换版（整页跳转）会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件、未保存的人格修改。
+  switchLoss() {
+    const items = [];
+    const box = $("chat-input");
+    const text = (box && box.value) || this.state.chatDraft || "";
+    if (String(text).trim() || this.composerImages().length ||
+        (this.chatDrafts && [...this.chatDrafts.values()].some(value => String(value || "").trim()))) {
+      items.push("未发送的配文或图片");
+    }
+    if (this.pendingAttachmentsAtRisk()) items.push("只在当前页面可恢复的待确认附件");
+    // 建议 1：只有待确认补充消息未落盘时，明确提示补充消息而不是「配文或图片」。
+    if (this.pendingNudgesAtRisk()) {
+      if (items.length === 1 && items[0] === "未发送的配文或图片") items.pop();
+      items.push("待确认的补充消息");
+    }
+    const drafts = this.state.personaDrafts || {};
+    // 建议 2：只有实际输入了内容的新建草稿才提示；空白新建不误报。
+    const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
+      if (!draft?.dirty) return false;
+      if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim()) return false;
+      return true;
+    });
+    if (hasDirtyDraft) items.push("未保存的人格修改");
+    return items;
+  }
+  // 内存中的待确认补充未写入 sessionStorage（配额不足等）时，换版后无法恢复或取回。
+  pendingNudgesAtRisk() {
+    const list = (this.nudges || []).filter((entry) => entry && entry.text && entry.status !== "accepted");
+    if (!list.length) return false;
+    try {
+      const stored = JSON.parse(sessionStorage.getItem("whalelife.pendingNudges") || "[]");
+      return list.some((entry) => !stored.some((row) => row?.messageId === entry.messageId && row?.text === entry.text));
+    } catch {
+      return true;
+    }
+  }
+  // 待确认附件只在内存里（已降级）或写入会话存储失败：换版后无法恢复。
+  pendingAttachmentsAtRisk() {
+    const entries = this.state.pendingAttachmentsBySession || {};
+    for (const list of Object.values(entries)) {
+      for (const entry of list || []) {
+        if (!entry?.images?.length) continue;
+        if (entry.imagesDegraded === true || this.pendingAttachmentsSaveFailed) return true;
+      }
+    }
+    return false;
+  }
+  // 换到新版控制台（整页跳转）前检查有没有会丢失的内容。
+  hasUnsentComposer() {
+    return this.switchLoss().length > 0;
+  }
+  confirmSwitchConsole(href) {
+    const items = this.switchLoss();
+    const what = items.length ? items.join("、") : "未发送的配文或图片";
+    this.dialog(
+      "切换控制台",
+      '<p class="hint">当前有' + e(what) + '，切换控制台后会丢失。确定要继续切换吗？</p>',
+      async () => { location.href = href; },
+      "继续切换",
+      true,
+    );
+  }
   rememberPendingAttachments(pending) {
     if (!pending?.images.length) return;
     const { session, text, images, clientId } = pending;
@@ -1712,6 +1780,9 @@ class ConsoleApp {
     this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl) });
     // 记下这一条，服务端没接住时好把原文放回输入框
     this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };
+    // 必修 4：图文发出后立即落盘为待确认保护候选（不额外发消息）；收到 done 或历史对账命中 clientId 时自动清除。
+    // 未确认期间换版若存储完整可直接恢复，若存储失败则提示可取消并在待确认栏保留图片。
+    this.rememberPendingAttachments(this.pendingSend);
     this.state.chatBusy = true;
     this.state.chatDraft = "";
     this.state.pendingImages = [];
