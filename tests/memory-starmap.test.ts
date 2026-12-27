@@ -560,3 +560,77 @@ test("concurrent leave+join merge safely, fresh empty session join and atomic ba
   await assert.rejects(() => starmaps.cancelConfirm({ tab: TAB_A, ticket: old.ticket, action: old.action, target: old.target }, TAB_A), (e: any) => e.status === 409);
   assert.equal((await starmaps.confirmAction({ tab: TAB_A, ticket: recent.ticket, action: recent.action, target: recent.target }, TAB_A)).ok, true);
 });
+
+test("map annotations require owning-space membership even when bodies remain readable via another space", async (t) => {
+  const { starmaps, engine, tools, space, rA, rA2 } = await fixture(t);
+  const second = await engine.createSpace("第二个共享空间");
+  const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
+  await engine.settings("sessA", defaults, [space.id, second.id]);
+  await engine.change("sessA", rA.id, "share", second.id);
+  await engine.change("sessA", rA2.id, "share", second.id);
+  await engine.settings("sessB", defaults, [space.id, second.id]);
+  const created = await starmaps.createMap({ spaceId: space.id, seed: "space-one", targetCount: 10 });
+  const mapId = created.id;
+  const before = await starmaps.getMap(mapId);
+  const [a, b] = before.nodes.filter((n: any) => [rA.id, rA2.id].includes(n.refId));
+  assert.ok(a && b);
+  await starmaps.addEdge(mapId, { revision: before.revision, from: a.id, to: b.id, note: "原有关系", kind: "cause" });
+  const call = (arg: any) => tools.call("manage_starmap", arg, { id: "sessB", permission: "ask" });
+  assert.equal(((await call({ action: "get", mapId })) as any).result.nodes.length, 3);
+
+  const leave = await starmaps.previewConfirm({ action: "leave", spaceId: space.id, sessionIds: ["sessB"] }, TAB_A);
+  assert.equal((await starmaps.confirmAction({ tab: TAB_A, ticket: leave.ticket, action: leave.action, target: leave.target }, TAB_A)).ok, true);
+  let map = await starmaps.getMap(mapId);
+  await starmaps.updateNode(mapId, a.id, { revision: map.revision, label: "退出后才写入的专属标签", tags: ["离开后新增的说明"] });
+  map = await starmaps.getMap(mapId);
+  await starmaps.updateEdge(mapId, map.edges[0].id, { revision: map.revision, note: "一小时前没有的关系备注" });
+
+  const detail = (await call({ action: "get", mapId })) as any;
+  assert.equal(detail.ok, true);
+  assert.deepEqual(detail.result.nodes, []);
+  assert.deepEqual(detail.result.edges, []);
+  const body = JSON.stringify(detail.result);
+  assert.equal(body.includes("退出后才写入的专属标签"), false);
+  assert.equal(body.includes("离开后新增的说明"), false);
+  assert.equal(body.includes("一小时前没有的关系备注"), false);
+  assert.equal((await starmaps.getSpaceOverview(space.id, "sessB")).entries.length, 0);
+  // Legitimate access to the underlying body through the second space is untouched.
+  assert.equal((await engine.authorizedRecords("sessB", [{ session: "sessA", record: rA.id }])).length, 1);
+  // Console management keeps full visibility.
+  const consoleText = JSON.stringify(await starmaps.getMap(mapId));
+  assert.equal(consoleText.includes("退出后才写入的专属标签"), true);
+  assert.equal(consoleText.includes("一小时前没有的关系备注"), true);
+});
+
+test("revision preview binds the edit-session baseline and refuses stale-draft overwrite", async (t) => {
+  const { starmaps, engine, tools, space } = await fixture(t);
+  const longText = "这是很长的合成航行记录。".repeat(13);
+  const rec = await engine.record("sessA", { kind: "episode", text: longText + "初始备注", source: "user" });
+  await engine.change("sessA", rec.id, "share", space.id);
+  const baseline = longText + "初始备注";
+  const pB = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rec.id, text: baseline + "乙窗末尾确认", baseText: baseline }, TAB_B);
+  assert.equal(pB.conflict, undefined);
+  assert.equal((await starmaps.confirmAction({ tab: TAB_B, ticket: pB.ticket, action: pB.action, target: pB.target }, TAB_B)).ok, true);
+  const bText = baseline + "乙窗末尾确认";
+  const pA = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rec.id, text: "甲窗开头。" + baseline, baseText: baseline }, TAB_A);
+  assert.equal(pA.conflict, true);
+  assert.equal(pA.baseText, baseline);
+  assert.equal(pA.oldText, bText, "conflict preview must expose the complete current text");
+  await assert.rejects(() => starmaps.confirmAction({ tab: TAB_A, ticket: pA.ticket, action: pA.action, target: pA.target }, TAB_A), (e: any) => e.status === 409);
+  assert.equal((await engine.recordsByIds("sessA", [rec.id]))[0].text, bText, "stale draft never overwrites the later edit");
+  assert.equal((await tools.call("manage_starmap", { action: "get", mapId: "" }, { id: "sessB", permission: "ask" }))?.ok, false);
+  const pFresh = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rec.id, text: "甲窗开头。" + bText, baseText: bText }, TAB_A);
+  assert.equal(pFresh.conflict, undefined);
+  assert.equal((await starmaps.confirmAction({ tab: TAB_A, ticket: pFresh.ticket, action: pFresh.action, target: pFresh.target }, TAB_A)).ok, true);
+});
+
+test("suggestion reason rejects arbitrary body fragments, not just the first eight characters", async (t) => {
+  const { tools, space, rA } = await fixture(t);
+  const call = (reason: string, extra: any = {}) =>
+    tools.call("manage_starmap", { action: "suggest_share", refs: [{ session: "sessA", record: rA.id }], reason, ...extra }, { id: "sessB", permission: "ask" });
+  assert.equal(((await call(rA.text.slice(-8))) as any).ok, false, "trailing 8-char body fragment is rejected");
+  assert.equal(((await call(rA.text.slice(6, 14))) as any).ok, false, "middle 8-char body fragment is rejected");
+  assert.equal(((await call("这两条记忆适合放在一起")) as any).ok, true, "short neutral reason still works");
+  const join = await tools.call("manage_starmap", { action: "suggest_join", spaceId: space.id, reason: rA.text.slice(-8) }, { id: "sessB", permission: "ask" });
+  assert.equal(join.ok, false, "join without refs also rejects readable body fragments");
+});

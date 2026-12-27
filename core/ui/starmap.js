@@ -11,7 +11,37 @@ const PALETTE = ["#6cc8ff", "#9b8cff", "#63e2b7", "#ffca6c", "#ff8da1", "#7de3f0
 
 let activeController = null;
 let activeConfirm = null;
+let dialogHooksBound = null;
 let cssLoaded = false;
+
+/**
+ * Every deliberate dismissal of the active dialog (cancel button, close button,
+ * Esc/native cancel, backdrop click via app.closeDialog) invalidates its one-time
+ * confirmation ticket. Listening to the queued `close` event is avoided on purpose:
+ * an old dialog's close event can arrive after a newer preview is shown.
+ */
+function bindDialogCancelHook(app) {
+  if (dialogHooksBound === app) return;
+  dialogHooksBound = app;
+  const invalidateActive = () => {
+    if (app.dialogBusy) return;
+    activeConfirm?.invalidate();
+  };
+  const origCloseDialog = app.closeDialog.bind(app);
+  app.closeDialog = () => { invalidateActive(); return origCloseDialog(); };
+  document.getElementById("dialog")?.addEventListener("cancel", invalidateActive, true);
+}
+
+function diffSummary(base, current) {
+  let prefix = 0;
+  while (prefix < base.length && prefix < current.length && base[prefix] === current[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < base.length - prefix && suffix < current.length - prefix
+    && base[base.length - 1 - suffix] === current[current.length - 1 - suffix]) suffix++;
+  const before = base.slice(prefix, base.length - suffix) || "（无）";
+  const after = current.slice(prefix, current.length - suffix) || "（无）";
+  return `共同前缀 ${prefix} 字、共同后缀 ${suffix} 字；变动片段：${e(before)} → ${e(after)}`;
+}
 
 function ensureCss() {
   if (cssLoaded || document.querySelector('link[data-starmap-css]')) return;
@@ -40,6 +70,7 @@ function freshTab() {
 
 export function mountStarmap(app, host) {
   if (activeController) activeController.dispose();
+  bindDialogCancelHook(app);
   ensureCss();
   const ctrl = {
     app, host, tab: freshTab(),
@@ -55,6 +86,7 @@ export function mountStarmap(app, host) {
   ctrl.dispose = () => {
     if (ctrl.disposed) return;
     ctrl.disposed = true;
+    activeConfirm?.invalidate();
     cancelAnimationFrame(ctrl.raf);
     window.removeEventListener("pointermove", ctrl.onPointerMove);
     window.removeEventListener("pointerup", ctrl.onPointerUp);
@@ -240,15 +272,24 @@ async function loadMap(ctrl) {
 }
 
 function buildPreviewHtml(preview, names) {
+  const limit = preview.action === "revise" ? 500 : 120;
   const rows = (preview.records || []).map((r) =>
-    `<li><strong>${e(names[r.session] || r.session)}</strong> · ${e(String(r.text || "").slice(0, 120))}</li>`).join("");
+    `<li><strong>${e(names[r.session] || r.session)}</strong>${preview.conflict ? "" : ` · ${e(String(r.text || "").slice(0, limit))}`}</li>`).join("");
   const access = [...new Set((preview.gainsAccess || []).concat(preview.losesAccess || []))];
   const spaces = (preview.affectedSpaces || []).map((s) => e(s.name)).join("、");
   const affected = (preview.affectedSessions || []).map((id) => e(names[id] || id)).join("、");
+  const conflict = preview.conflict ? `<div class="starmap-conflict">
+    <p class="starmap-badge warn">编辑基线已过期：你开始编辑时的原文与其他窗口的写入不同，草稿已保留但直接确认会被拒绝</p>
+    <p class="muted" style="font-size:12px">${diffSummary(String(preview.baseText || ""), String(preview.oldText || ""))}</p>
+    <p><strong>开始编辑时的原文（基线）</strong></p><pre style="white-space:pre-wrap;max-height:120px;overflow-y:auto">${e(preview.baseText || "")}</pre>
+    <p><strong>当前最新正文（另一窗口已写入）</strong></p><pre style="white-space:pre-wrap;max-height:120px;overflow-y:auto">${e(preview.oldText || "")}</pre>
+    <button type="button" id="starmap-reload-latest" class="btn small">载入最新正文并重新编辑</button>
+  </div>` : "";
   return `<div class="starmap-preview">
     <p>操作：<strong>${e(ACTION_LABELS[preview.action] || preview.action)}</strong>${preview.space ? ` · 空间：<strong>${e(preview.space.name)}</strong>` : ""}</p>
     <p class="muted">涉及记录（${(preview.records || []).length}）：</p><ul class="muted" style="padding-left:18px;max-height:140px;overflow-y:auto">${rows || "<li>（无记录正文受影响）</li>"}</ul>
-    ${preview.proposedText !== undefined ? `<p><strong>拟写入新正文</strong>：${e(preview.proposedText)}</p>` : ""}
+    ${conflict}
+    ${preview.proposedText !== undefined ? `<p><strong>拟写入新正文（你的草稿）</strong>：${e(preview.proposedText)}</p>` : ""}
     ${spaces ? `<p class="muted">受影响空间：${spaces}${affected ? ` · 受影响会话：${affected}` : ""}</p>` : ""}
     ${access.length ? `<p class="muted">${preview.gainsAccess?.length ? "将获得访问权的会话" : "将失去访问权的会话"}：${access.map((id) => e(names[id] || id)).join("、") || "无"}</p>` : ""}
     ${preview.warning ? `<p class="starmap-badge warn">${e(preview.warning)}</p>` : ""}
@@ -256,24 +297,23 @@ function buildPreviewHtml(preview, names) {
   </div>`;
 }
 
-/** Preview → one-time ticket → user-confirmed execution; cancel invalidates only its own ticket. */
-async function confirmWithTicket(ctrl, title, input, label = "确认执行", danger = false) {
-  const preview = await api("/api/memory/starmaps/preview", { ...input, tab: ctrl.tab });
+/** Preview → one-time ticket → user-confirmed execution; every dismissal invalidates its own ticket. */
+async function confirmWithTicket(ctrl, title, input, label = "确认执行", danger = false, extra = {}) {
+  const preview = await api("/api/memory/starmaps/preview", { ...input, ...extra, tab: ctrl.tab });
   const payload = { tab: ctrl.tab, ticket: preview.ticket, action: input.action, target: preview.target };
   const names = ctrl.overview?.sessionNames || {};
   const token = Symbol("starmap-confirm");
   return new Promise((resolve, reject) => {
     let open = true;
     const invalidate = () => {
-      if (!open || activeConfirm !== token) return;
+      if (!open || activeConfirm?.token !== token) return;
       open = false;
       activeConfirm = null;
       api("/api/memory/starmaps/cancel", payload).catch(() => {});
       reject(Object.assign(Error("已取消"), { canceled: true }));
     };
-    activeConfirm = token;
     ctrl.app.dialog(title, buildPreviewHtml(preview, names), async () => {
-      if (activeConfirm !== token) return;
+      if (activeConfirm?.token !== token) return;
       open = false;
       activeConfirm = null;
       try {
@@ -288,13 +328,13 @@ async function confirmWithTicket(ctrl, title, input, label = "确认执行", dan
         throw err;
       }
     }, label, danger);
-    const cancelBtn = document.getElementById("dialog-cancel");
-    const closeBtn = document.getElementById("dialog-close");
-    const origCancel = cancelBtn?.onclick, origClose = closeBtn?.onclick;
-    if (cancelBtn) cancelBtn.onclick = (ev) => { invalidate(); origCancel?.(ev); };
-    if (closeBtn) closeBtn.onclick = (ev) => { invalidate(); origClose?.(ev); };
-    // Do not listen to the <dialog> close event: its queued delivery from a previous
-    // dialog can arrive after the next preview and cancel the new ticket.
+    activeConfirm = { token, invalidate };
+    const reloadBtn = document.getElementById("starmap-reload-latest");
+    if (reloadBtn) reloadBtn.onclick = async () => {
+      invalidate();
+      await reloadOverview(ctrl);
+      showReviseDialog(ctrl, String(input.session || ""), String(input.record || ""));
+    };
   });
 }
 
@@ -479,7 +519,7 @@ function showReviseDialog(ctrl, session, record) {
     try {
       return await confirmWithTicket(ctrl, "确认修订原记忆", {
         action: "revise", session, record, text: data.get("text"),
-      }, "预览并确认修订");
+      }, "预览并确认修订", false, { baseText: original });
     } catch (err) {
       if (err?.canceled) return;
       throw err;

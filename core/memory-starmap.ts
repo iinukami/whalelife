@@ -33,6 +33,8 @@ type Ticket = {
   action: string;
   target: string;
   versions: Versions;
+  /** Edit-session baseline for `revise`: must match the live body at confirmation time. */
+  baseText?: string;
   expires: number;
   clear: () => void;
 };
@@ -55,6 +57,15 @@ const invalid = () => Object.assign(Error("确认凭据无效或已过期，请�
 const outdated = () => Object.assign(Error("数据已被其他窗口修改，请重新预览确认"), { status: 409 });
 const busyError = () => Object.assign(Error("本页面正在处理上一次操作"), { status: 409 });
 const notFound = (message: string) => Object.assign(Error(message), { status: 404 });
+
+/** Detect any 8-character continuous fragment of a memory body inside a short reason. */
+function containsBodyFragment(reason: string, body: string): boolean {
+  const clean = (s: string) => String(s || "").toLowerCase().replace(/\s+/g, "");
+  const hay = clean(reason), text = clean(body), size = 8;
+  if (text.length < size) return text.length >= 4 && hay.includes(text);
+  for (let i = 0; i + size <= text.length; i++) if (hay.includes(text.slice(i, i + size))) return true;
+  return false;
+}
 
 /**
  * Phase 1 memory starmap: a pure visualization/organization overlay over native shared spaces.
@@ -228,6 +239,19 @@ export class MemoryStarmap {
     const isConsole = viewer === CONSOLE_VIEWER;
     const memberships = await this.viewerMemberships(viewer);
     const isMember = isConsole || memberships.has(doc.spaceId);
+    if (!isMember) {
+      // Map annotations belong to the map's owning space, not to visibility of the
+      // underlying records through another space. Keep the console out of this branch.
+      const space = await this.engine.spaceRefs(doc.spaceId).catch(() => null);
+      return {
+        id: doc.id, name: "共享空间星图", description: "", spaceId: doc.spaceId,
+        space: space ? { id: space.id, name: "共享空间", refCount: 0 } : null,
+        seed: "", query: undefined, revision: doc.revision,
+        sessionNames: {} as Record<string, string>, live: {} as Record<string, any>, nodes: [], edges: [],
+        hiddenNodeCount: doc.nodes.length, hiddenEdgeCount: doc.edges.length,
+        restricted: true,
+      };
+    }
     const positioned = layoutStarMap(doc);
     const posMap = new Map(positioned.map((n) => [n.id, n]));
     const refs = doc.nodes.map((n) => ({ session: n.session, record: n.refId }));
@@ -262,8 +286,7 @@ export class MemoryStarmap {
     });
     return {
       ...doc,
-      ...(isMember ? {} : { name: "共享空间星图", description: "", seed: "", query: undefined }),
-      space: space ? { id: space.id, name: isMember ? space.name : "共享空间", refCount: isMember ? space.refs.length : 0 } : null,
+      space: space ? { id: space.id, name: space.name, refCount: space.refs.length } : null,
       sessionNames,
       live,
       nodes,
@@ -279,6 +302,13 @@ export class MemoryStarmap {
     const isConsole = viewer === CONSOLE_VIEWER;
     const memberships = await this.viewerMemberships(viewer);
     const isMember = isConsole || memberships.has(spaceId);
+    if (!isMember) {
+      return {
+        space: { id: space.id, name: "共享空间", refCount: 0 },
+        members: [], sessionNames: {} as Record<string, string>, maps: [], entries: [],
+        restricted: true,
+      };
+    }
     const maps = (await this.allDocs()).filter((doc) => doc.spaceId === spaceId);
     const shown = new Map<string, { mapId: string; nodeId: string; position: { x: number; y: number; z: number } }>();
     for (const map of maps) {
@@ -666,11 +696,21 @@ export class MemoryStarmap {
     const readable = await this.resolveLive(refs, fromSession);
     if (refs.some((r) => !readable.has(`${r.session}:${r.record}`)))
       throw Error("来源会话无权读取所引用的记忆，不能提交建议");
-    for (const item of readable.values()) {
-      const text = String(item.text || "");
-      if (text.length >= 8 && reason.includes(text.slice(0, 8)))
-        throw Error("建议理由不能包含记忆正文，请只写简短说明");
+    const bodies = [...readable.values()].map((item) => String(item.text || ""));
+    if (input.kind === "join" && !refs.length) {
+      // Without explicit refs, still reject body fragments from records this session can read.
+      try {
+        const state = await this.engine.state(fromSession);
+        const own = (state.records || []).map((r: any) => ({ session: fromSession, record: r.id }));
+        const shared = (await this.readSpacesData()).spaces
+          .filter((s: any) => (state.memberships || []).includes(s.id))
+          .flatMap((s: any) => s.refs || []);
+        const all = await this.engine.authorizedRecords(fromSession, [...own, ...shared].slice(0, 2000));
+        bodies.push(...all.map((item: any) => String(item.text || "")));
+      } catch { /* Unreadable sessions have no extra bodies to check. */ }
     }
+    if (bodies.some((text) => containsBodyFragment(reason, text)))
+      throw Error("建议理由不能包含记忆正文片段，请只写简短说明");
     const item: Suggestion = {
       id: "sg_" + randomUUID().replaceAll("-", "").slice(0, 18),
       ...(input.mapId ? { mapId: String(input.mapId) } : {}),
@@ -812,7 +852,7 @@ export class MemoryStarmap {
     return ticket;
   }
 
-  private remember(tab: string, action: string, target: any, versions: Versions): string {
+  private remember(tab: string, action: string, target: any, versions: Versions, baseText?: string): string {
     if (!TAB_PATTERN.test(tab)) throw Error("控制台标签页标识无效");
     if (this.busy.has(tab)) throw busyError();
     const previous = this.pending.get(tab);
@@ -825,7 +865,7 @@ export class MemoryStarmap {
       this.pending.delete(tab);
     };
     const timer = setTimeout(clear, TICKET_TTL_MS).unref();
-    this.pending.set(tab, { key, tab, action, target: JSON.stringify(target), versions, expires, clear });
+    this.pending.set(tab, { key, tab, action, target: JSON.stringify(target), versions, ...(baseText !== undefined ? { baseText } : {}), expires, clear });
     return key;
   }
 
@@ -855,6 +895,14 @@ export class MemoryStarmap {
     });
     if (action !== "join" && action !== "leave" && records.some((r) => r.status === "missing"))
       throw Error("部分记录已不存在，请刷新后重新选择");
+    // A revision draft is written against the body the user saw when they opened the
+    // editor. Include that baseline in the ticket so a change made *before* preview
+    // cannot silently overwrite another window's later edit.
+    const baseText = action === "revise" && typeof input?.baseText === "string" ? input.baseText : undefined;
+    const currentText = action === "revise"
+      ? String((found.get(this.nodeKey(String(target.session), String(target.record))) as any)?.text ?? "")
+      : undefined;
+    const conflict = baseText !== undefined && baseText !== currentText;
     const affectedSpaces = action === "revise" || action === "archive" || action === "restore"
       ? (await this.readSpacesData()).spaces.filter((s: any) => (s.refs || []).some((r: Ref) => r.session === target.session && r.record === target.record))
       : space ? [space] : [];
@@ -870,12 +918,14 @@ export class MemoryStarmap {
       affectedSpaces: affectedSpaces.map((s: any) => ({ id: s.id, name: s.name })),
       affectedSessions,
       ...(target.sessionIds ? { sessionIds: target.sessionIds } : {}),
-      ...(target.text !== undefined ? { proposedText: target.text, oldText: (records[0] as any)?.text } : {}),
+      ...(target.text !== undefined ? { proposedText: target.text, oldText: currentText ?? (records[0] as any)?.text } : {}),
+      ...(conflict ? { conflict: true, baseText } : {}),
       gainsAccess: action === "share" ? members : action === "join" ? target.sessionIds : [],
       losesAccess: action === "unshare" ? members : action === "leave" ? target.sessionIds : [],
-      warning: action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
+      warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：请对照完整差异并重新载入最新正文；直接确认将被拒绝，避免旧稿覆盖新内容"
+        : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
     };
-    const ticket = this.remember(tab, action, target, versions);
+    const ticket = this.remember(tab, action, target, versions, baseText);
     return { ticket, ...preview };
   }
 
@@ -893,6 +943,13 @@ export class MemoryStarmap {
     try {
       const target = JSON.parse(ticket.target);
       return await this.confirmSerial(async () => {
+        if (ticket.baseText !== undefined) {
+          const ref = { session: String(target.session), record: String(target.record) };
+          const now = await this.resolveLive([ref], CONSOLE_VIEWER);
+          const currentText = String((now.get(this.nodeKey(ref.session, ref.record)) as any)?.text ?? "");
+          if (currentText !== ticket.baseText)
+            throw Object.assign(Error("开始编辑后原记忆正文已被修改，请查看完整差异并重新确认"), { status: 409, retryable: true });
+        }
         const versions = await this.versionsFor(target, input?.mapId);
         if (!this.versionsMatch(ticket.versions, versions, ticket.action, target)) throw outdated();
         const result: Record<string, any> = await this.executeConfirmed(ticket.action, target);
