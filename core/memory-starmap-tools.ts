@@ -17,8 +17,8 @@ export function registerStarmapTools(tools: any, starmaps: MemoryStarmap) {
     name: "manage_starmap",
     description:
       "查看共享空间星图，或向用户提出关联/共享建议。只读与建议工具，不授予任何共享权限：" +
-      "get 只返回调用会话按主干权限可见的星点正文；跨会话连线仅表示关联，不扩大可见范围。" +
-      "suggest_* 只写入引用与简短理由（不含记忆正文），由用户在控制台预览并确认后才会改变共享授权；" +
+      "list/get 只返回调用会话按主干权限可见的星图内容；未授权的会话名、星点标签、引用、连线与备注均不返回，跨会话连线仅表示关联，不扩大可见范围。" +
+      "suggest_* 只写入引用与简短理由（不含记忆正文），且逐条核对来源会话对引用的读取权限，由用户在控制台预览并确认后才会改变共享授权；" +
       "不可自行加入空间、发布记忆、改写或归档原记忆、切换召回规则。",
     schema: {
       type: "object",
@@ -57,18 +57,20 @@ export function registerStarmapTools(tools: any, starmaps: MemoryStarmap) {
         throw Error("本轮含临时资料，不能提交星图建议");
       switch (action) {
         case "list":
-          return starmaps.listMaps();
+          return starmaps.listMaps(sid || "");
         case "get": {
           if (!args.mapId) throw Error("缺少 mapId");
           const map = await starmaps.getMap(args.mapId, sid || "");
           return {
-            id: map.id, name: map.name, description: map.description, seed: map.seed,
+            id: map.id, name: map.name, description: map.description,
+            ...(map.seed ? { seed: map.seed } : {}),
+            ...(map.query ? { query: map.query } : {}),
             spaceId: map.spaceId, space: map.space, revision: map.revision,
             sessionNames: map.sessionNames,
             nodes: map.nodes.map((n: any) => ({
               id: n.id, session: n.session, refId: n.refId, label: n.label, cluster: n.cluster,
               tags: n.tags, weight: n.weight, pinned: n.pinned, source: n.source,
-              status: n.status, missing: n.missing, unauthorized: n.unauthorized,
+              status: n.status, missing: n.missing,
               sharedInSpace: n.sharedInSpace, crossSession: map.live[n.id]?.crossSession ?? false,
               ...(map.live[n.id]?.text !== undefined ? { text: map.live[n.id].text } : {}),
             })),

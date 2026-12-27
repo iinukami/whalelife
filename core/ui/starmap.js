@@ -10,6 +10,7 @@ const ACTION_LABELS = { share: "发布共享引用", unshare: "撤回共享引�
 const PALETTE = ["#6cc8ff", "#9b8cff", "#63e2b7", "#ffca6c", "#ff8da1", "#7de3f0", "#c0a0ff", "#a4e685", "#ffa66c", "#8fb0ff"];
 
 let activeController = null;
+let activeConfirm = null;
 let cssLoaded = false;
 
 function ensureCss() {
@@ -79,6 +80,7 @@ export function mountStarmap(app, host) {
     <div class="starmap-wrap">
       <div class="starmap-controls">
         <strong>共享空间管理</strong>
+        <button type="button" class="btn small primary" data-space-create>新建共享空间</button>
         <label>空间 <select data-st-space></select></label>
         <button type="button" class="btn small" data-st-view-graph>星图视图</button>
         <button type="button" class="btn small" data-st-view-list>完整列表</button>
@@ -129,6 +131,18 @@ export function mountStarmap(app, host) {
     ctrl.selectedEdge = null;
     await reloadOverview(ctrl);
   };
+  $("[data-space-create]").onclick = () => app.dialog(
+    "新建共享空间",
+    '<label>空间名称<input name="name" required maxlength="60" placeholder="例如：共同项目"></label><p class="muted">创建后再选择需要加入的会话，并到「成员与加入」逐一确认。星图视图只绑定已有空间。</p>',
+    async (data) => {
+      const created = await api("/api/memory/spaces", { name: data.get("name") });
+      ctrl.spaceId = created.id;
+      ctrl.mapId = "";
+      await reloadOverview(ctrl);
+      app.toast("共享空间已创建");
+    },
+    "创建空间",
+  );
   $("[data-st-view-graph]").onclick = () => { ctrl.view = "graph"; renderPanel(ctrl); draw(ctrl); };
   $("[data-st-view-list]").onclick = () => { ctrl.view = "list"; renderPanel(ctrl); };
   $("[data-st-members]").onclick = () => showMembersDialog(ctrl);
@@ -228,35 +242,44 @@ async function loadMap(ctrl) {
 function buildPreviewHtml(preview, names) {
   const rows = (preview.records || []).map((r) =>
     `<li><strong>${e(names[r.session] || r.session)}</strong> · ${e(String(r.text || "").slice(0, 120))}</li>`).join("");
-  const access = (preview.gainsAccess || []).concat(preview.losesAccess || []);
+  const access = [...new Set((preview.gainsAccess || []).concat(preview.losesAccess || []))];
+  const spaces = (preview.affectedSpaces || []).map((s) => e(s.name)).join("、");
+  const affected = (preview.affectedSessions || []).map((id) => e(names[id] || id)).join("、");
   return `<div class="starmap-preview">
     <p>操作：<strong>${e(ACTION_LABELS[preview.action] || preview.action)}</strong>${preview.space ? ` · 空间：<strong>${e(preview.space.name)}</strong>` : ""}</p>
-    <p class="muted">涉及记录（${(preview.records || []).length}）：</p><ul class="muted" style="padding-left:18px;max-height:140px;overflow-y:auto">${rows || "<li>（仅成员变更，无记录正文）</li>"}</ul>
+    <p class="muted">涉及记录（${(preview.records || []).length}）：</p><ul class="muted" style="padding-left:18px;max-height:140px;overflow-y:auto">${rows || "<li>（无记录正文受影响）</li>"}</ul>
+    ${preview.proposedText !== undefined ? `<p><strong>拟写入新正文</strong>：${e(preview.proposedText)}</p>` : ""}
+    ${spaces ? `<p class="muted">受影响空间：${spaces}${affected ? ` · 受影响会话：${affected}` : ""}</p>` : ""}
     ${access.length ? `<p class="muted">${preview.gainsAccess?.length ? "将获得访问权的会话" : "将失去访问权的会话"}：${access.map((id) => e(names[id] || id)).join("、") || "无"}</p>` : ""}
     ${preview.warning ? `<p class="starmap-badge warn">${e(preview.warning)}</p>` : ""}
-    <p class="muted" style="font-size:12px">本次确认绑定以上具体内容与当前数据版本；取消、过期或另一窗口修改后均需重新预览确认。</p>
+    <p class="muted" style="font-size:12px">本次确认绑定以上具体记录、读者与当前数据版本；取消、过期或另一窗口修改后均需重新预览确认。</p>
   </div>`;
 }
 
-/** Preview → one-time ticket → user-confirmed execution; cancel invalidates server-side. */
+/** Preview → one-time ticket → user-confirmed execution; cancel invalidates only its own ticket. */
 async function confirmWithTicket(ctrl, title, input, label = "确认执行", danger = false) {
   const preview = await api("/api/memory/starmaps/preview", { ...input, tab: ctrl.tab });
   const payload = { tab: ctrl.tab, ticket: preview.ticket, action: input.action, target: preview.target };
   const names = ctrl.overview?.sessionNames || {};
+  const token = Symbol("starmap-confirm");
   return new Promise((resolve, reject) => {
     let open = true;
     const invalidate = () => {
-      if (!open) return;
+      if (!open || activeConfirm !== token) return;
       open = false;
+      activeConfirm = null;
       api("/api/memory/starmaps/cancel", payload).catch(() => {});
       reject(Object.assign(Error("已取消"), { canceled: true }));
     };
+    activeConfirm = token;
     ctrl.app.dialog(title, buildPreviewHtml(preview, names), async () => {
+      if (activeConfirm !== token) return;
       open = false;
+      activeConfirm = null;
       try {
         const res = await api("/api/memory/starmaps/confirm", payload);
         await reloadOverview(ctrl);
-        ctrl.app.toast("已按你的确认执行");
+        ctrl.app.toast(res.visualSync?.warnings?.length ? "已按你的确认执行（星图同步有警告，可重生成视图）" : "已按你的确认执行");
         resolve(res);
         return res;
       } catch (err) {
@@ -270,8 +293,8 @@ async function confirmWithTicket(ctrl, title, input, label = "确认执行", dan
     const origCancel = cancelBtn?.onclick, origClose = closeBtn?.onclick;
     if (cancelBtn) cancelBtn.onclick = (ev) => { invalidate(); origCancel?.(ev); };
     if (closeBtn) closeBtn.onclick = (ev) => { invalidate(); origClose?.(ev); };
-    // Defer one tick so a queued `close` event from the previous dialog cannot cancel this ticket.
-    setTimeout(() => document.getElementById("dialog")?.addEventListener("close", invalidate, { once: true }), 0);
+    // Do not listen to the <dialog> close event: its queued delivery from a previous
+    // dialog can arrive after the next preview and cancel the new ticket.
   });
 }
 
@@ -565,7 +588,7 @@ function showMembersDialog(ctrl) {
     </div>`,
   async () => { ctrl.app.closeDialog(); return null; }, "关闭");
   const content = document.getElementById("dialog-content");
-  content?.addEventListener("click", (event) => {
+  if (content) content.onclick = (event) => {
     const btn = event.target.closest?.("[data-st-action]");
     if (!btn) return;
     const action = btn.dataset.stAction === "join-member" ? "join" : "leave";
@@ -573,7 +596,7 @@ function showMembersDialog(ctrl) {
     confirmWithTicket(ctrl, action === "join" ? "确认加入共享空间" : "确认退出共享空间", {
       action, spaceId: ctrl.spaceId, sessionIds: [btn.dataset.stId],
     }, "确认").catch((err) => { if (!err?.canceled) ctrl.app.toast(err.message, true); });
-  });
+  };
 }
 
 function showSuggestionsDialog(ctrl) {
@@ -582,14 +605,14 @@ function showSuggestionsDialog(ctrl) {
     ? `<p class="muted">这些只是 WL 在已有权限内提出的建议，<strong>没有改变任何共享授权，也不包含建议目标的正文</strong>。确认具体内容和目标空间后才会生效。</p>
        <div style="max-height:320px;overflow-y:auto">${list.map((s) => `<div class="starmap-card" style="margin-bottom:8px">
          <p><span class="starmap-badge warn">${e(s.kind)}</span> 来自：${e(ctrl.sessions.find((x) => x.id === s.fromSession)?.name || s.fromSession)} · ${e(s.reason)}</p>
-         <p class="muted" style="font-size:12px">引用 ${s.refs.length} 条${s.spaceId ? " · 目标空间：" + e(s.spaceId) : ""}</p>
+         <p class="muted" style="font-size:12px">引用 ${s.refs.length} 条${s.edgeKind ? " · 关系：" + e(EDGE_LABELS[s.edgeKind] || s.edgeKind) : ""}${s.spaceId ? " · 目标空间：" + e(s.spaceId) : ""}</p>
          ${s.kind === "share" && s.spaceId ? `<button type="button" class="btn small" data-st-action="suggest-preview" data-st-id="${e(s.id)}">预览并确认共享</button>` : ""}
          <button type="button" class="btn small danger" data-st-action="suggest-dismiss" data-st-id="${e(s.id)}">忽略建议</button>
        </div>`).join("")}</div>`
     : '<p class="muted">当前没有待处理的共享建议。</p>',
   async () => { ctrl.app.closeDialog(); return null; }, "关闭");
   const content = document.getElementById("dialog-content");
-  content?.addEventListener("click", (event) => {
+  if (content) content.onclick = (event) => {
     const btn = event.target.closest?.("[data-st-action]");
     if (!btn) return;
     const id = btn.dataset.stId;
@@ -600,7 +623,7 @@ function showSuggestionsDialog(ctrl) {
       const s = list.find((x) => x.id === id);
       if (s) confirmWithTicket(ctrl, "确认共享建议", { action: "share", spaceId: s.spaceId, refs: s.refs }, "预览并确认").catch((err) => { if (!err?.canceled) ctrl.app.toast(err.message, true); });
     }
-  });
+  };
 }
 
 function visibleNeighborSet(ctrl) {

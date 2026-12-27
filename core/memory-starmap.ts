@@ -4,7 +4,7 @@
  */
 import { readFile, readdir, mkdir, unlink } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { atomic, type Memory } from "./memory.ts";
 import {
   inferTopic, seedHash, normalizeStarNode, normalizeStarEdge,
@@ -20,12 +20,19 @@ export const CONSOLE_VIEWER = "__console__";
 const CONFIRM_ACTIONS = new Set(["share", "unshare", "join", "leave", "revise", "archive", "restore"]);
 type Ref = { session: string; record: string };
 
+type Versions = {
+  space: string;
+  bodies: Record<string, string>;
+  memberships: Record<string, string[]>;
+  map?: number;
+};
+
 type Ticket = {
   key: string;
   tab: string;
   action: string;
   target: string;
-  versions: { space: string; states: Record<string, string>; map?: number };
+  versions: Versions;
   expires: number;
   clear: () => void;
 };
@@ -38,6 +45,7 @@ type Suggestion = {
   refs: Ref[];
   spaceId?: string;
   sessionIds?: string[];
+  edgeKind?: string;
   reason: string;
   createdAt: string;
   status: "pending" | "applied" | "dismissed";
@@ -58,6 +66,7 @@ export class MemoryStarmap {
   private readonly engine: any;
   private readonly maintenance: (id?: string) => boolean;
   private tail: Promise<any> = Promise.resolve();
+  private confirmTail: Promise<any> = Promise.resolve();
   private readonly pending = new Map<string, Ticket>();
   private readonly busy = new Set<string>();
 
@@ -70,6 +79,12 @@ export class MemoryStarmap {
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.tail.then(fn, fn);
     this.tail = next.catch(() => {});
+    return next;
+  }
+  /** Global confirmation queue: no two tabs may interleave version checks and writes. */
+  private confirmSerial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.confirmTail.then(fn, fn);
+    this.confirmTail = next.catch(() => {});
     return next;
   }
   private guard() {
@@ -175,61 +190,85 @@ export class MemoryStarmap {
     return out;
   }
 
-  async listMaps() {
+  private async viewerMemberships(viewer: string): Promise<Set<string>> {
+    if (viewer === CONSOLE_VIEWER) return new Set();
+    try { return new Set<string>((await this.engine.state(viewer)).memberships || []); }
+    catch { return new Set(); }
+  }
+
+  /** Console sees management metadata; a session only ever sees its own native visibility range. */
+  async listMaps(viewer: string = CONSOLE_VIEWER) {
+    const isConsole = viewer === CONSOLE_VIEWER;
+    const memberships = await this.viewerMemberships(viewer);
     const spaces = (await this.readSpacesData()).spaces;
     const spaceName = new Map(spaces.map((s) => [s.id, s.name]));
-    const docs = await this.allDocs();
+    const docs = (await this.allDocs()).filter((doc) => isConsole || memberships.has(doc.spaceId));
+    const maps = [];
+    for (const doc of docs) {
+      const visible = isConsole ? null : await this.getMap(doc.id, viewer);
+      maps.push({
+        id: doc.id, name: doc.name, spaceId: doc.spaceId,
+        spaceName: spaceName.get(doc.spaceId) || doc.spaceId,
+        ...(isConsole ? { description: doc.description, seed: doc.seed, query: doc.query } : {}),
+        revision: doc.revision,
+        nodeCount: visible ? visible.nodes.length : doc.nodes.length,
+        edgeCount: visible ? visible.edges.length : doc.edges.length,
+        sharedRefCount: isConsole || memberships.has(doc.spaceId) ? (spaces.find((s) => s.id === doc.spaceId)?.refs || []).length : 0,
+        createdAt: doc.createdAt, updatedAt: doc.updatedAt,
+      });
+    }
     return {
       config: await this.getConfig(),
-      maps: docs.map((doc) => ({
-        id: doc.id, name: doc.name, description: doc.description, spaceId: doc.spaceId,
-        spaceName: spaceName.get(doc.spaceId) || doc.spaceId, seed: doc.seed, query: doc.query,
-        revision: doc.revision, nodeCount: doc.nodes.length, edgeCount: doc.edges.length,
-        sharedRefCount: (spaces.find((s) => s.id === doc.spaceId)?.refs || []).length,
-        createdAt: doc.createdAt, updatedAt: doc.updatedAt,
-      })).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+      maps: maps.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     };
   }
 
   async getMap(id: string, viewer: string = CONSOLE_VIEWER) {
     const doc = await this.readDoc(id);
+    const isConsole = viewer === CONSOLE_VIEWER;
+    const memberships = await this.viewerMemberships(viewer);
+    const isMember = isConsole || memberships.has(doc.spaceId);
     const positioned = layoutStarMap(doc);
     const posMap = new Map(positioned.map((n) => [n.id, n]));
     const refs = doc.nodes.map((n) => ({ session: n.session, record: n.refId }));
     const found = await this.resolveLive(refs, viewer);
+    // Non-console viewers never receive unauthorized nodes, edge endpoints, labels or session names.
+    const visibleDocs = isConsole ? doc.nodes : doc.nodes.filter((n) => found.has(`${n.session}:${n.refId}`));
+    const visibleIds = new Set(visibleDocs.map((n) => n.id));
+    const visibleEdges = isConsole ? doc.edges : doc.edges.filter((e) => visibleIds.has(e.from) && visibleIds.has(e.to));
     const space = await this.engine.spaceRefs(doc.spaceId);
     const sharedKeys = new Set<string>(((space?.refs || []) as Ref[]).map((r: Ref) => `${r.session}:${r.record}`));
     const sessionNames: Record<string, string> = {};
-    for (const sid of new Set(doc.nodes.map((n) => n.session))) {
+    for (const sid of new Set(visibleDocs.map((n) => n.session))) {
       const meta = await this.memory.sessionMeta(sid).catch(() => undefined);
       sessionNames[sid] = meta?.deleted ? "已删除会话" : meta?.name || sid;
     }
     const live: Record<string, any> = {};
-    const nodes = doc.nodes.map((node) => {
+    const nodes = visibleDocs.map((node) => {
       const pos = posMap.get(node.id)!;
       const item = found.get(`${node.session}:${node.refId}`);
-      const unauthorized = viewer !== CONSOLE_VIEWER && !item;
-      const missing = viewer === CONSOLE_VIEWER && !item;
-      const status = item?.status || (missing ? "missing" : unauthorized ? "unauthorized" : "active");
+      const missing = isConsole && !item;
+      const status = item?.status || (missing ? "missing" : "active");
       live[node.id] = {
         ...(item ? { text: item.text } : {}),
         status,
         missing,
-        unauthorized,
         sharedInSpace: sharedKeys.has(`${node.session}:${node.refId}`),
-        crossSession: viewer !== CONSOLE_VIEWER && node.session !== viewer,
+        crossSession: !isConsole && node.session !== viewer,
         position: { x: pos.x, y: pos.y, z: pos.z },
         cluster: node.cluster,
       };
-      return { ...node, position: live[node.id].position, status, missing, unauthorized, sharedInSpace: live[node.id].sharedInSpace };
+      return { ...node, position: live[node.id].position, status, missing, sharedInSpace: live[node.id].sharedInSpace };
     });
     return {
       ...doc,
-      space: space ? { id: space.id, name: space.name, refCount: space.refs.length } : null,
+      ...(isMember ? {} : { name: "共享空间星图", description: "", seed: "", query: undefined }),
+      space: space ? { id: space.id, name: isMember ? space.name : "共享空间", refCount: isMember ? space.refs.length : 0 } : null,
       sessionNames,
       live,
       nodes,
-      edges: doc.edges,
+      edges: visibleEdges,
+      ...(isConsole ? {} : { hiddenNodeCount: doc.nodes.length - nodes.length, hiddenEdgeCount: doc.edges.length - visibleEdges.length }),
     };
   }
 
@@ -237,6 +276,9 @@ export class MemoryStarmap {
   async getSpaceOverview(spaceId: string, viewer: string = CONSOLE_VIEWER) {
     const space = await this.engine.spaceRefs(spaceId);
     if (!space) throw Error("共享空间不存在");
+    const isConsole = viewer === CONSOLE_VIEWER;
+    const memberships = await this.viewerMemberships(viewer);
+    const isMember = isConsole || memberships.has(spaceId);
     const maps = (await this.allDocs()).filter((doc) => doc.spaceId === spaceId);
     const shown = new Map<string, { mapId: string; nodeId: string; position: { x: number; y: number; z: number } }>();
     for (const map of maps) {
@@ -246,33 +288,36 @@ export class MemoryStarmap {
       }
     }
     const found = await this.resolveLive(space.refs, viewer);
+    const refs = (space.refs as Ref[]).filter((ref) => isConsole || found.has(`${ref.session}:${ref.record}`));
     const sessionNames: Record<string, string> = {};
     const sessions = await this.listSessions();
-    for (const s of sessions) sessionNames[s.id] = s.name;
+    for (const s of sessions) {
+      if (isConsole || refs.some((r) => r.session === s.id) || s.id === viewer) sessionNames[s.id] = s.name;
+    }
     const members: string[] = [];
     for (const s of sessions) {
       const state = await this.engine.state(s.id);
       if ((state.memberships || []).includes(spaceId)) members.push(s.id);
     }
-    const entries = (space.refs as Ref[]).map((ref: Ref) => {
+    const entries = refs.map((ref: Ref) => {
       const key = `${ref.session}:${ref.record}`;
       const item = found.get(key);
-      const unauthorized = viewer !== CONSOLE_VIEWER && !item;
       return {
         session: ref.session,
         sessionName: sessionNames[ref.session] || ref.session,
         record: ref.record,
-        ...(item ? { text: item.text, status: item.status } : { status: viewer === CONSOLE_VIEWER ? "missing" : "unauthorized", missing: viewer === CONSOLE_VIEWER, unauthorized }),
+        ...(item ? { text: item.text, status: item.status } : { status: "missing", missing: true }),
         onMap: shown.has(key),
         ...(shown.has(key) ? { mapId: shown.get(key)!.mapId, nodeId: shown.get(key)!.nodeId, position: shown.get(key)!.position } : {}),
       };
     });
     return {
-      space: { id: space.id, name: space.name, refCount: space.refs.length },
-      members,
+      space: { id: space.id, name: isMember ? space.name : "共享空间", refCount: isMember ? space.refs.length : 0 },
+      members: isConsole ? members : members.filter((id) => id === viewer),
       sessionNames,
-      maps: maps.map((m) => ({ id: m.id, name: m.name, revision: m.revision, nodeCount: m.nodes.length, edgeCount: m.edges.length })),
+      maps: isConsole ? maps.map((m) => ({ id: m.id, name: m.name, revision: m.revision, nodeCount: m.nodes.length, edgeCount: m.edges.length })) : [],
       entries,
+      ...(isConsole ? {} : { hiddenEntryCount: space.refs.length - entries.length }),
     };
   }
 
@@ -612,9 +657,20 @@ export class MemoryStarmap {
     if (!fromSession || !/^[a-zA-Z0-9_-]{1,100}$/.test(fromSession)) throw Error("缺少有效来源会话");
     if (!["share", "join", "revise", "edge"].includes(input?.kind)) throw Error("建议类型无效");
     const refs: Ref[] = Array.isArray(input.refs) ? input.refs.slice(0, 10).map((r: any) => ({ session: String(r?.session || ""), record: String(r?.record || "") })) : [];
-    if (!refs.length || refs.some((r) => !r.session || !r.record || r.record.length > 200)) throw Error("建议需包含有效记忆引用");
+    if (refs.some((r) => !r.session || !r.record || r.record.length > 200)) throw Error("记忆引用无效");
+    if (input.kind !== "join" && !refs.length) throw Error("建议需包含有效记忆引用");
     const reason = typeof input.reason === "string" ? input.reason.trim().slice(0, 160) : "";
     if (!reason) throw Error("请填写简短建议理由（不要粘贴记忆正文）");
+    // Check every referenced record against the proposing session's native visibility range.
+    // Own unshared records stay eligible so WL can propose sharing its own session's memories.
+    const readable = await this.resolveLive(refs, fromSession);
+    if (refs.some((r) => !readable.has(`${r.session}:${r.record}`)))
+      throw Error("来源会话无权读取所引用的记忆，不能提交建议");
+    for (const item of readable.values()) {
+      const text = String(item.text || "");
+      if (text.length >= 8 && reason.includes(text.slice(0, 8)))
+        throw Error("建议理由不能包含记忆正文，请只写简短说明");
+    }
     const item: Suggestion = {
       id: "sg_" + randomUUID().replaceAll("-", "").slice(0, 18),
       ...(input.mapId ? { mapId: String(input.mapId) } : {}),
@@ -623,6 +679,7 @@ export class MemoryStarmap {
       refs,
       ...(input.spaceId ? { spaceId: String(input.spaceId) } : {}),
       ...(Array.isArray(input.sessionIds) ? { sessionIds: input.sessionIds.slice(0, 10).map(String) } : {}),
+      ...(input.edgeKind ? { edgeKind: String(input.edgeKind) } : {}),
       reason,
       createdAt: new Date().toISOString(),
       status: "pending",
@@ -668,15 +725,82 @@ export class MemoryStarmap {
     return { session, record };
   }
 
-  private async versionsFor(target: any, mapId?: string) {
+  /** Digest of a session state EXCLUDING memberships: detects record-body/settings writes. */
+  private async stateBodyVersion(id: string): Promise<string> {
+    try {
+      const parsed = JSON.parse(await readFile(this.stateFile(id), "utf8"));
+      const { memberships: _memberships, ...rest } = parsed;
+      return createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 32);
+    } catch (error: any) {
+      if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message)))
+        return "__missing__";
+      throw error;
+    }
+  }
+  private async spaceVersionOrEmpty(): Promise<string> {
+    try { return await this.engine.spaceDataVersion(); }
+    catch (error: any) {
+      if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message)))
+        return "__empty__";
+      throw error;
+    }
+  }
+  /** Snapshot spaces.json, per-session record bodies and per-session memberships. */
+  private async versionsFor(target: any, mapId?: string): Promise<Versions> {
     const sessions = new Set<string>();
+    for (const s of await this.listSessions()) sessions.add(s.id);
     for (const ref of target.refs || []) sessions.add(ref.session);
     if (target.session) sessions.add(target.session);
     for (const sid of target.sessionIds || []) sessions.add(sid);
-    const states: Record<string, string> = {};
-    for (const sid of sessions) states[sid] = await this.engine.sessionStateVersion(sid);
+    const bodies: Record<string, string> = {};
+    const memberships: Record<string, string[]> = {};
+    for (const sid of [...sessions].sort()) {
+      bodies[sid] = await this.stateBodyVersion(sid);
+      try { memberships[sid] = [...((await this.engine.state(sid)).memberships || [])].sort(); }
+      catch { memberships[sid] = []; }
+    }
     const map = mapId && MAP_ID.test(mapId) ? (await this.readDoc(mapId)).revision : undefined;
-    return { space: await this.engine.spaceDataVersion(), states, ...(map !== undefined ? { map } : {}) };
+    return { space: await this.spaceVersionOrEmpty(), bodies, memberships, ...(map !== undefined ? { map } : {}) };
+  }
+  private versionDigest(value: unknown) { return JSON.stringify(value); }
+  /**
+   * A preview stays valid only if its decision inputs did not change:
+   * record bodies and shared-space content are always immutable; audience/membership
+   * checks are scoped to the spaces this action actually depends on, so two
+   * independent membership changes on different spaces can merge safely.
+   */
+  private versionsMatch(expected: Versions, actual: Versions, action: string, target: any): boolean {
+    if (expected.space !== actual.space) return false;
+    if (this.versionDigest(expected.bodies) !== this.versionDigest(actual.bodies)) return false;
+    if (expected.map !== undefined && expected.map !== actual.map) return false;
+    if (action === "join" || action === "leave") {
+      for (const sid of target.sessionIds || []) {
+        const was = (expected.memberships[sid] || []).includes(target.spaceId);
+        const now = (actual.memberships[sid] || []).includes(target.spaceId);
+        if (was !== now) return false;
+      }
+      return true;
+    }
+    if (action === "share" || action === "unshare") {
+      for (const sid of Object.keys(expected.memberships)) {
+        const was = (expected.memberships[sid] || []).includes(target.spaceId);
+        const now = (actual.memberships[sid] || []).includes(target.spaceId);
+        if (was !== now) return false;
+      }
+      return true;
+    }
+    return this.versionDigest(expected.memberships) === this.versionDigest(actual.memberships);
+  }
+  private async membersOfSpace(spaceId: string): Promise<string[]> {
+    const members: string[] = [];
+    for (const s of await this.listSessions()) {
+      const st = await this.engine.state(s.id);
+      if ((st.memberships || []).includes(spaceId)) members.push(s.id);
+    }
+    return members;
+  }
+  private stateFile(session: string) {
+    return join(this.memory.root, "sessions", session, "knowledge", "state.json");
   }
 
   private take(input: any, tab: string) {
@@ -688,7 +812,7 @@ export class MemoryStarmap {
     return ticket;
   }
 
-  private remember(tab: string, action: string, target: any, versions: any): string {
+  private remember(tab: string, action: string, target: any, versions: Versions): string {
     if (!TAB_PATTERN.test(tab)) throw Error("控制台标签页标识无效");
     if (this.busy.has(tab)) throw busyError();
     const previous = this.pending.get(tab);
@@ -712,16 +836,16 @@ export class MemoryStarmap {
     if (this.busy.has(tab)) throw busyError();
     const action = String(input?.action || "");
     const target = this.normalizeTarget(action, input);
-    const space = target.spaceId ? await this.engine.spaceRefs(target.spaceId) : null;
-    if (target.spaceId && !space) throw Error("共享空间不存在");
-    let members: string[] = [];
-    if (space) {
-      for (const s of await this.listSessions()) {
-        const st = await this.engine.state(s.id);
-        if ((st.memberships || []).includes(space.id)) members.push(s.id);
-      }
-    }
-    const refs: Ref[] = target.refs || (target.session && target.record ? [{ session: target.session, record: target.record }] : []);
+    // Take the version snapshot BEFORE reading bodies: any write overlapping the preview
+    // changes the snapshot and forces the old ticket to 409 at confirmation time.
+    const versions = await this.versionsFor(target, input?.mapId);
+    const spaceId = target.spaceId || (typeof input?.spaceId === "string" ? input.spaceId : "");
+    const space = spaceId ? await this.engine.spaceRefs(spaceId) : null;
+    if (spaceId && !space) throw Error("共享空间不存在");
+    const members = space ? await this.membersOfSpace(space.id) : [];
+    const refs: Ref[] = action === "share" || action === "unshare" ? (target.refs as Ref[])
+      : action === "join" || action === "leave" ? (space ? (space.refs as Ref[]) : [])
+      : [{ session: String(target.session), record: String(target.record) }];
     if (action === "share" && refs.some((ref) => !members.includes(ref.session)))
       throw Error("部分来源会话尚未加入该共享空间，请先确认加入空间");
     const found = await this.resolveLive(refs, CONSOLE_VIEWER);
@@ -729,20 +853,28 @@ export class MemoryStarmap {
       const item = found.get(this.nodeKey(ref.session, ref.record));
       return { session: ref.session, record: ref.record, ...(item ? { text: String(item.text).slice(0, 500), status: item.status } : { status: "missing" }) };
     });
-    if (records.some((r) => r.status === "missing")) throw Error("部分记录已不存在，请刷新后重新选择");
+    if (action !== "join" && action !== "leave" && records.some((r) => r.status === "missing"))
+      throw Error("部分记录已不存在，请刷新后重新选择");
+    const affectedSpaces = action === "revise" || action === "archive" || action === "restore"
+      ? (await this.readSpacesData()).spaces.filter((s: any) => (s.refs || []).some((r: Ref) => r.session === target.session && r.record === target.record))
+      : space ? [space] : [];
+    const affectedSessions = action === "revise" || action === "archive" || action === "restore"
+      ? [...new Set((await Promise.all(affectedSpaces.map((s: any) => this.membersOfSpace(s.id)))).flat())]
+      : [];
     const preview: any = {
       action,
       target,
       space: space ? { id: space.id, name: space.name } : null,
       members,
       records,
+      affectedSpaces: affectedSpaces.map((s: any) => ({ id: s.id, name: s.name })),
+      affectedSessions,
       ...(target.sessionIds ? { sessionIds: target.sessionIds } : {}),
-      ...(target.text !== undefined ? { proposedText: target.text } : {}),
+      ...(target.text !== undefined ? { proposedText: target.text, oldText: (records[0] as any)?.text } : {}),
       gainsAccess: action === "share" ? members : action === "join" ? target.sessionIds : [],
       losesAccess: action === "unshare" ? members : action === "leave" ? target.sessionIds : [],
       warning: action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
     };
-    const versions = await this.versionsFor(target, input?.mapId);
     const ticket = this.remember(tab, action, target, versions);
     return { ticket, ...preview };
   }
@@ -752,52 +884,100 @@ export class MemoryStarmap {
     return { ok: true, action: ticket.action, result: "已取消" };
   }
 
-  /** Consume a one-time ticket synchronously, verify versions, then execute exactly once. */
-  async confirmAction(input: any, tab: string) {
+  /** Consume a one-time ticket synchronously, verify versions under the global lock, then execute exactly once. */
+  async confirmAction(input: any, tab: string): Promise<Record<string, any>> {
     this.guard();
     const ticket = this.take(input, tab);
     if (this.busy.has(tab)) throw busyError();
     this.busy.add(tab);
     try {
       const target = JSON.parse(ticket.target);
-      const versions = await this.versionsFor(target, input?.mapId);
-      if (versions.space !== ticket.versions.space || JSON.stringify(versions.states) !== JSON.stringify(ticket.versions.states)
-        || (ticket.versions.map !== undefined && versions.map !== ticket.versions.map))
-        throw outdated();
-      const result = await this.executeConfirmed(ticket.action, target);
-      if ((ticket.action === "share" || ticket.action === "unshare") && target.spaceId) {
-        await this.syncBoundMapsAfterShare(target.spaceId, ticket.action, target.refs);
-      }
-      return { ok: true, action: ticket.action, ...result };
+      return await this.confirmSerial(async () => {
+        const versions = await this.versionsFor(target, input?.mapId);
+        if (!this.versionsMatch(ticket.versions, versions, ticket.action, target)) throw outdated();
+        const result: Record<string, any> = await this.executeConfirmed(ticket.action, target);
+        if ((ticket.action === "share" || ticket.action === "unshare") && target.spaceId) {
+          result.visualSync = await this.syncBoundMapsAfterShare(target.spaceId, ticket.action, target.refs);
+        }
+        await this.markSuggestionsApplied(ticket.action, target);
+        return { ok: true, action: ticket.action, ...result };
+      });
     } finally {
       this.busy.delete(tab);
     }
   }
 
-  private async executeConfirmed(action: string, target: any) {
-    if (action === "share" || action === "unshare") {
-      let applied = 0;
-      for (const ref of target.refs) {
-        try { await this.engine.change(ref.session, ref.record, action, target.spaceId); applied++; }
-        catch (e: any) {
-          if (action === "unshare")
-            throw Object.assign(Error(`撤回共享失败（${ref.session}:${ref.record}）：${e.message}。星图星点已保留，请重试`), { status: 409, retryable: true });
-          throw e;
-        }
+  /** Apply a multi-ref batch as one atomic spaces.json write: either all refs succeed or none do. */
+  private async applyRefBatchAtomically(action: "share" | "unshare", spaceId: string, refs: Ref[]) {
+    return this.memory.serial(async () => {
+      await this.guard();
+      for (const ref of refs) {
+        const rows = await this.engine.recordsByIds(ref.session, [ref.record]).catch(() => []);
+        if (!rows.length)
+          throw Object.assign(Error(`记录不存在或不属于会话（${ref.session}:${ref.record}），整批未生效`), { status: 409, retryable: true });
       }
-      return { applied, sharedRefsAffected: applied };
+      const file = join(this.memory.root, "shared", "spaces.json");
+      const raw = await readFile(file, "utf8").catch((error: any) =>
+        error?.code === "ENOENT" ? '{"version":1,"spaces":[]}' : Promise.reject(error));
+      const data = JSON.parse(raw);
+      const space = data.spaces.find((s: any) => s.id === spaceId);
+      if (!space) throw Error("共享空间不存在");
+      if (action === "share") {
+        for (const ref of refs) {
+          const st = await this.engine.state(ref.session);
+          if (!(st.memberships || []).includes(spaceId))
+            throw Error(`会话 ${ref.session} 尚未加入空间，整批未生效`);
+        }
+        for (const ref of refs) {
+          if (!space.refs.some((r: any) => r.session === ref.session && r.record === ref.record))
+            space.refs.push({ session: ref.session, record: ref.record });
+        }
+      } else {
+        space.refs = space.refs.filter((r: any) => !refs.some((ref) => ref.session === r.session && ref.record === r.record));
+      }
+      await atomic(file, JSON.stringify(data, null, 2));
+      return { applied: refs.length, sharedRefsAffected: refs.length, appliedRefs: refs, failedRefs: [], atomic: true };
+    });
+  }
+
+  private async executeConfirmed(action: string, target: any): Promise<Record<string, any>> {
+    if (action === "share" || action === "unshare") {
+      if (target.refs.length > 1)
+        return this.applyRefBatchAtomically(action, target.spaceId, target.refs);
+      const ref = target.refs[0];
+      try { await this.engine.change(ref.session, ref.record, action, target.spaceId); }
+      catch (e: any) {
+        if (action === "unshare")
+          throw Object.assign(Error(`撤回共享失败（${ref.session}:${ref.record}）：${e.message}。星图星点已保留，请重试`), { status: 409, retryable: true });
+        throw e;
+      }
+      return { applied: 1, sharedRefsAffected: 1, appliedRefs: [ref], failedRefs: [] };
     }
     if (action === "join" || action === "leave") {
-      let applied = 0;
+      const snapshots = new Map<string, string | null>();
       for (const sid of target.sessionIds) {
-        const s = await this.engine.state(sid);
-        const memberships = new Set(s.memberships || []);
-        if (action === "join") memberships.add(target.spaceId);
-        else memberships.delete(target.spaceId);
-        await this.engine.settings(sid, { enabled: s.settings.enabled, half_life_days: s.settings.half_life_days, recall_tokens: s.settings.recall_tokens }, [...memberships]);
-        applied++;
+        snapshots.set(sid, await readFile(this.stateFile(sid), "utf8").catch((e: any) =>
+          e?.code === "ENOENT" ? null : Promise.reject(e)));
       }
-      return { applied, membershipsAffected: applied };
+      const applied: string[] = [];
+      try {
+        for (const sid of target.sessionIds) {
+          const s = await this.engine.state(sid);
+          const memberships = new Set(s.memberships || []);
+          if (action === "join") memberships.add(target.spaceId);
+          else memberships.delete(target.spaceId);
+          await this.engine.settings(sid, { enabled: s.settings.enabled, half_life_days: s.settings.half_life_days, recall_tokens: s.settings.recall_tokens }, [...memberships]);
+          applied.push(sid);
+        }
+        return { applied: applied.length, membershipsAffected: applied.length, appliedSessions: applied, failedSessions: [], atomic: true };
+      } catch (e: any) {
+        for (const sid of applied) {
+          const snap = snapshots.get(sid) ?? null;
+          if (snap === null) await unlink(this.stateFile(sid)).catch(() => {});
+          else await atomic(this.stateFile(sid), snap);
+        }
+        throw Object.assign(Error(`成员变更未全部生效，已回滚：${e.message}`), { status: 409, retryable: true });
+      }
     }
     if (action === "revise") {
       await this.engine.revise(target.session, target.record, target.text);
@@ -807,28 +987,57 @@ export class MemoryStarmap {
     return { applied: 1, originalMemoryChanged: action };
   }
 
+  /** Keep pending WL suggestions in sync after a user-approved action. */
+  private async markSuggestionsApplied(action: string, target: any) {
+    try {
+      await this.serial(async () => {
+        const list = await this.readSuggestions();
+        let changed = false;
+        for (const item of list) {
+          if (item.status !== "pending") continue;
+          const sameRefs = !!target.refs && item.refs.length > 0 && item.refs.every((r: Ref) =>
+            target.refs.some((t: Ref) => t.session === r.session && t.record === r.record));
+          const match = (item.kind === action && item.spaceId === target.spaceId && (sameRefs || (item.kind === "join" && item.sessionIds?.includes(target.sessionIds?.[0]))))
+            || ((item.kind === "revise" || item.kind === "edge") && action === "revise" && item.refs.some((r: Ref) => r.session === target.session && r.record === target.record))
+            || (item.kind === "revise" && action === "unshare" && sameRefs && item.spaceId === target.spaceId);
+          if (match) { item.status = "applied"; changed = true; }
+        }
+        if (changed) await this.writeSuggestions(list);
+      });
+    } catch { /* Suggestion bookkeeping never blocks an approved action. */ }
+  }
+
   /** Best-effort visual sync after confirmed share/unshare; never creates or removes authorization. */
   private async syncBoundMapsAfterShare(spaceId: string, action: "share" | "unshare", refs: Ref[]) {
     const docs = (await this.allDocs()).filter((d) => d.spaceId === spaceId);
+    const warnings: string[] = [];
     for (const doc of docs) {
-      await this.serial(async () => {
-        const current = await this.readDoc(doc.id);
-        let nodes = current.nodes;
-        if (action === "share") {
-          const usable = await this.poolForSpace(spaceId);
-          const byKey = new Map(usable.map((c) => [this.nodeKey(c.session, c.refId), c]));
-          for (const ref of refs) {
-            const key = this.nodeKey(ref.session, ref.record);
-            const item = byKey.get(key);
-            if (!item || nodes.some((n) => this.nodeKey(n.session, n.refId) === key)) continue;
-            nodes = [...nodes, this.candidateToNode(current.id, item, nodes.length + 1)];
+      try {
+        await this.serial(async () => {
+          const current = await this.readDoc(doc.id);
+          let nodes = current.nodes;
+          if (action === "share") {
+            const usable = await this.poolForSpace(spaceId);
+            const byKey = new Map(usable.map((c) => [this.nodeKey(c.session, c.refId), c]));
+            for (const ref of refs) {
+              const key = this.nodeKey(ref.session, ref.record);
+              const item = byKey.get(key);
+              if (!item || nodes.some((n) => this.nodeKey(n.session, n.refId) === key)) continue;
+              nodes = [...nodes, this.candidateToNode(current.id, item, nodes.length + 1)];
+            }
           }
-        }
-        const ids = new Set(nodes.map((n) => n.id));
-        const next = await this.nextRevision({ ...current, nodes, edges: current.edges.filter((e) => ids.has(e.from) && ids.has(e.to)) });
-        await this.writeDoc(next);
-      }).catch(() => { /* Sharing already succeeded; visual sync can be retried by regenerate. */ });
+          const space = await this.engine.spaceRefs(spaceId);
+          const keys = new Set(((space?.refs || []) as Ref[]).map((r) => this.nodeKey(r.session, r.record)));
+          nodes = nodes.filter((n) => keys.has(this.nodeKey(n.session, n.refId)));
+          const ids = new Set(nodes.map((n) => n.id));
+          const edges = current.edges.filter((e) => ids.has(e.from) && ids.has(e.to));
+          if (JSON.stringify([nodes, edges]) === JSON.stringify([current.nodes, current.edges])) return;
+          const next = await this.nextRevision({ ...current, nodes, edges });
+          await this.writeDoc(next);
+        });
+      } catch (e: any) { warnings.push(e.message); }
     }
+    return { syncedMaps: docs.length - warnings.length, ...(warnings.length ? { warnings } : {}) };
   }
 
   static readonly kinds = STAR_KINDS;

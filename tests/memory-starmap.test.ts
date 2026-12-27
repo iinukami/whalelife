@@ -173,10 +173,18 @@ test("model tools are read-only + suggestions only; get filters bodies per calli
   doc.nodes.push({ id: "st_zzzzzzzz1111", refType: "record", session: "sessC", refId: rC.id, label: "未授权星", cluster: "生活片段", kind: "event", tags: [], weight: 3, pinned: false, source: "manual", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" });
   await writeFile(starmapFile, JSON.stringify(doc));
   const asOther = await call({ action: "get", mapId }, viewer("sessB"));
-  const unauthorized = asOther.nodes.find((n: any) => n.refId === rC.id);
-  assert.equal(unauthorized.unauthorized, true);
-  assert.equal(unauthorized.text, undefined, "unauthorized star must never carry cached body text");
+  assert.equal(asOther.nodes.some((n: any) => n.refId === rC.id), false, "unauthorized star is filtered out entirely");
+  assert.equal(asOther.sessionNames.sessC, undefined, "unauthorized session name is filtered out");
   assert.ok(!JSON.stringify(asOther).includes("私人旅行计划"), "private body never leaks through manage_starmap get");
+  assert.ok(!JSON.stringify(asOther).includes("未授权星"), "unauthorized label never leaks");
+  assert.equal(asOther.sessionNames.sessC, undefined, "unauthorized session name never leaks");
+  const asOutsider = await call({ action: "get", mapId }, viewer("outsider"));
+  assert.equal(asOutsider.nodes.length, 0);
+  assert.equal(asOutsider.edges.length, 0);
+  assert.deepEqual(asOutsider.sessionNames, {});
+  assert.equal(asOutsider.seed, undefined);
+  assert.equal(asOutsider.query, undefined);
+  assert.ok(!JSON.stringify(await call({ action: "list" }, viewer("outsider"))).includes(mapId), "outsider cannot discover maps");
 
   const suggestion = await call({ action: "suggest_share", mapId, spaceId: space.id, refs: [{ session: "sessC", record: rC.id }], reason: "这段旅行计划也许对家庭空间有用" }, viewer("sessC"));
   assert.equal(suggestion.ok, true);
@@ -253,8 +261,9 @@ test("failed unshare keeps the star visible and retryable; successful retry revo
   assert.equal(res.applied, 1);
   assert.ok(!(await engineSpaceRefs(starmaps, space.id)).some((r: any) => r.record === rA.id));
   const afterRetry = await starmaps.getMap(created.id, "sessB");
-  assert.equal(afterRetry.live[nodeId].text, undefined, "revoked memory body is no longer readable by other sessions");
-  assert.equal(afterRetry.live[nodeId].sharedInSpace, false);
+  assert.equal(afterRetry.nodes.some((n: any) => n.id === nodeId), false, "revoked star is filtered out for other sessions");
+  assert.equal(afterRetry.live[nodeId]?.text, undefined, "revoked memory body is no longer readable by other sessions");
+  assert.ok(!JSON.stringify(afterRetry).includes("琥珀色星空投影仪"), "revoked body and metadata no longer leak");
 });
 
 test("visual organization operations never alter shared-space authorizations", async (t) => {
@@ -389,7 +398,10 @@ test("full host boot: auth, static assets, ticket HTTP flow, native recall, back
   const backupRes = await post("/api/memory/backup", {});
   assert.equal(backupRes.status, 200);
   const backup = await backupRes.json();
-  await post("/api/memory/starmaps/update", { id: created.id, name: "备份后改名", revision: created.revision });
+  // Unshare syncs bound map nodes, so take the latest revision before renaming.
+  const latest = await (await get("/api/memory/starmaps/detail?id=" + created.id)).json();
+  const renameRes = await post("/api/memory/starmaps/update", { id: created.id, name: "备份后改名", revision: latest.revision });
+  assert.equal(renameRes.status, 200, await renameRes.clone().text());
   const restoreRes = await post("/api/memory/restore", { id: backup.id });
   assert.equal(restoreRes.status, 200, await restoreRes.clone().text());
   assert.equal((await (await get("/api/memory/starmaps/detail?id=" + created.id)).json()).name, "家庭星图");
@@ -399,4 +411,152 @@ test("full host boot: auth, static assets, ticket HTTP flow, native recall, back
   const beforeRollback = await readFile(spacesPath, "utf8");
   await rm(join(app.memory.root, "starmaps"), { recursive: true, force: true });
   assert.equal(await readFile(spacesPath, "utf8"), beforeRollback);
+  const oldRec = await app.memoryEngine.record("sessA", { kind: "episode", text: "回退后旧程序继续写入的合成记忆", source: "user" });
+  await app.memoryEngine.change("sessA", oldRec.id, "share", space.id);
+  assert.ok((await readFile(spacesPath, "utf8")).includes(oldRec.id));
+  assert.ok((await app.memoryEngine.search("sessB", "回退后旧程序", { persistTrace: false })).items.some((i: any) => i.id === oldRec.id));
+});
+
+test("viewer-scoped list/get/overview filter unauthorized metadata, edges and session names", async (t) => {
+  const { starmaps, engine, tools, space, rA, rA2, rB } = await fixture(t);
+  const created = await starmaps.createMap({ spaceId: space.id, name: "私密星图名", seed: "私密种子", query: "私密搜索词", targetCount: 10 });
+  const mapId = created.id;
+  let map = await starmaps.getMap(mapId);
+  for (const { session, record } of [{ session: "sessA", record: rA }, { session: "sessA", record: rA2 }, { session: "sessB", record: rB }]) {
+    if (!map.nodes.some((n: any) => n.refId === record.id)) {
+      await starmaps.addNode(mapId, { revision: map.revision, session, refId: record.id, label: "补星" });
+      map = await starmaps.getMap(mapId);
+    }
+  }
+  const nodeA = map.nodes.find((n: any) => n.refId === rA.id)!;
+  await starmaps.updateNode(mapId, nodeA.id, { revision: map.revision, label: "私密星点标签", tags: ["私密标签"] });
+  map = await starmaps.getMap(mapId);
+  if (!map.edges.length) await starmaps.addEdge(mapId, { revision: map.revision, from: map.nodes[0].id, to: map.nodes[1].id, kind: "cause", note: "私密连线备注" });
+
+  const call = async (id: string, args: any) => {
+    const res = await tools.call("manage_starmap", args, { id, permission: "ask" });
+    if (!res.ok) throw Error(String(res.result));
+    return res.result;
+  };
+  for (const view of [await call("outsider", { action: "list" }), await call("outsider", { action: "get", mapId }), await starmaps.getSpaceOverview(space.id, "outsider")]) {
+    const raw = JSON.stringify(view);
+    for (const secret of ["私密星图名", "私密种子", "私密搜索词", "私密星点标签", "私密标签", "私密连线备注", "Alpha会话", rA.id, rB.id, "琥珀色星空投影仪"])
+      assert.equal(raw.includes(secret), false, `outsider must not see ${secret}`);
+  }
+  assert.equal((await call("sessC", { action: "get", mapId })).nodes.length, map.nodes.length, "space member sees all shared nodes");
+
+  // Batch unshare both sessA records -> sessB loses all sessA metadata and the edge between them.
+  const p = await starmaps.previewConfirm({ action: "unshare", spaceId: space.id, refs: [{ session: "sessA", record: rA.id }, { session: "sessA", record: rA2.id }] }, TAB_A);
+  const res = await starmaps.confirmAction({ tab: TAB_A, ticket: p.ticket, action: p.action, target: p.target }, TAB_A);
+  assert.equal(res.applied, 2);
+  const afterUnshare = await starmaps.getMap(mapId, "sessB");
+  const afterRaw = JSON.stringify(afterUnshare);
+  assert.equal(afterUnshare.sessionNames.sessA, undefined);
+  assert.equal(afterUnshare.edges.length, 0, "edge is hidden when either endpoint is invisible");
+  for (const secret of ["私密星点标签", "私密标签", "私密连线备注", "琥珀色星空投影仪", rA.id])
+    assert.equal(afterRaw.includes(secret), false, `unshared details must disappear: ${secret}`);
+  assert.equal((await starmaps.getSpaceOverview(space.id, "sessB")).entries.length, 1);
+
+  const leave = await starmaps.previewConfirm({ action: "leave", spaceId: space.id, sessionIds: ["sessB"] }, TAB_A);
+  await starmaps.confirmAction({ tab: TAB_A, ticket: leave.ticket, action: leave.action, target: leave.target }, TAB_A);
+  const afterLeave = await starmaps.getSpaceOverview(space.id, "sessB");
+  assert.ok(afterLeave.entries.every((entry: any) => entry.session === "sessB"), "left session only sees its own records");
+  assert.equal(afterLeave.sessionNames.sessA, undefined);
+});
+
+test("suggestions verify proposing session read access, allow own unshared records and reject pasted bodies", async (t) => {
+  const { starmaps, tools, engine, space, rA, rA2, rB } = await fixture(t);
+  await engine.settings("sessD", { enabled: true, half_life_days: 30, recall_tokens: 800 }, []);
+  const call = async (id: string, args: any) => {
+    const res = await tools.call("manage_starmap", args, { id, permission: "ask" });
+    return res.ok ? res.result : { error: String(res.result) };
+  };
+  assert.ok((await call("sessD", { action: "suggest_share", spaceId: space.id, refs: [{ session: "sessA", record: rA.id }], reason: "越权建议" })).error);
+  assert.ok((await call("sessD", { action: "suggest_edge", refs: [{ session: "sessA", record: rA.id }, { session: "sessB", record: rB.id }], reason: "越权连线", kind: "cause" })).error);
+  assert.ok((await call("sessD", { action: "suggest_revise", refs: [{ session: "sessA", record: rA.id }], reason: "越权修订" })).error);
+  const join = await call("sessD", { action: "suggest_join", spaceId: space.id, sessionIds: ["sessD"], reason: "希望加入" });
+  assert.equal(join.ok, true, "join suggestion needs no record reference");
+  const own = await call("sessA", { action: "suggest_share", spaceId: space.id, refs: [{ session: "sessA", record: rA2.id }], reason: "本会话尚未分享的记忆" });
+  assert.equal(own.ok, true, "WL can still propose sharing its own session's unshared records");
+  const edge = await call("sessA", { action: "suggest_edge", refs: [{ session: "sessA", record: rA2.id }, { session: "sessB", record: rB.id }], reason: "主题相符", kind: "cause" });
+  assert.equal(edge.ok, true);
+  assert.ok((await call("sessA", { action: "suggest_share", spaceId: space.id, refs: [{ session: "sessA", record: rA2.id }], reason: "请分享：" + "周末去海边灯塔看日出的约定已经定好" })).error, "reason must not paste memory body");
+  const list = await starmaps.listSuggestions();
+  assert.equal(list.find((s: any) => s.id === own.id)?.refs.length, 1);
+  assert.equal(list.find((s: any) => s.id === join.id)?.refs.length, 0);
+  assert.equal(list.find((s: any) => s.id === edge.id)?.edgeKind, "cause");
+});
+
+test("preview snapshots match versions under concurrent writes and show revise scope", async (t) => {
+  const { starmaps, engine, space, rA } = await fixture(t);
+  const payload = (preview: any, tab: string) => ({ tab, ticket: preview.ticket, action: preview.action, target: preview.target });
+
+  // Share preview bound to members [sessA, sessB, sessC]; another window adds sessD.
+  await engine.change("sessA", rA.id, "unshare", space.id);
+  const share = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: rA.id }] }, TAB_A);
+  assert.deepEqual(share.gainsAccess.sort(), ["sessA", "sessB", "sessC"]);
+  const join = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessD"] }, TAB_B);
+  assert.ok(join.records.length >= 2, "join preview lists all shared records the new member will gain");
+  assert.equal((await starmaps.confirmAction(payload(join, TAB_B), TAB_B)).ok, true);
+  await assert.rejects(() => starmaps.confirmAction(payload(share, TAB_A), TAB_A), (e: any) => e.status === 409, "stale share preview must not grant sessD access");
+  assert.equal((await engine.authorizedRecords("sessD", [{ session: "sessA", record: rA.id }])).length, 0);
+  const reshare = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: rA.id }] }, TAB_A);
+  assert.equal((await starmaps.confirmAction(payload(reshare, TAB_A), TAB_A)).ok, true);
+
+  // A record body revision invalidates a join ticket issued before the revision.
+  const join2 = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessD"] }, TAB_A);
+  assert.ok(join2.records.every((r: any) => r.text), "preview shows what joining session would read");
+  const revise = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rA.id, text: "修订后的合成正文" }, TAB_B);
+  assert.equal(revise.oldText, "琥珀色星空投影仪放在书房第二层书架");
+  assert.equal(revise.proposedText, "修订后的合成正文");
+  assert.ok(revise.affectedSpaces.some((s: any) => s.id === space.id));
+  assert.ok(revise.affectedSessions.includes("sessA") && revise.affectedSessions.includes("sessB"));
+  assert.equal((await starmaps.confirmAction(payload(revise, TAB_B), TAB_B)).ok, true);
+  await assert.rejects(() => starmaps.confirmAction(payload(join2, TAB_A), TAB_A), (e: any) => e.status === 409, "revised text invalidates earlier join preview");
+});
+
+test("concurrent leave+join merge safely, fresh empty session join and atomic batch share/unshare", async (t) => {
+  const { starmaps, engine, memory, space, rA, rA2, rB } = await fixture(t);
+  const second = await engine.createSpace("目标空间");
+  await engine.settings("sessC", { enabled: true, half_life_days: 30, recall_tokens: 800 }, [space.id]);
+  await engine.change("sessA", rA.id, "share", space.id);
+  const pLeave = await starmaps.previewConfirm({ action: "leave", spaceId: space.id, sessionIds: ["sessC"] }, TAB_A);
+  const pJoin = await starmaps.previewConfirm({ action: "join", spaceId: second.id, sessionIds: ["sessC"] }, TAB_B);
+  const results = await Promise.allSettled([
+    starmaps.confirmAction({ tab: TAB_A, ticket: pLeave.ticket, action: pLeave.action, target: pLeave.target }, TAB_A),
+    starmaps.confirmAction({ tab: TAB_B, ticket: pJoin.ticket, action: pJoin.action, target: pJoin.target }, TAB_B),
+  ]);
+  assert.ok(results.every((r) => r.status === "fulfilled"), "independent leave+join tickets can both merge");
+  const memberships = (await engine.state("sessC")).memberships;
+  assert.deepEqual(memberships, [second.id], "session ends only in the new space");
+  assert.equal((await engine.authorizedRecords("sessC", [{ session: "sessA", record: rA.id }])).length, 0, "old space content is no longer readable");
+
+  await memory.saveSessionMeta("sessFresh", { name: "新建空会话" });
+  const fresh = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessFresh"] }, TAB_A);
+  assert.equal((await starmaps.confirmAction({ tab: TAB_A, ticket: fresh.ticket, action: fresh.action, target: fresh.target }, TAB_A)).ok, true);
+  assert.ok((await engine.state("sessFresh")).memberships.includes(space.id));
+  assert.equal((await engine.authorizedRecords("sessFresh", [{ session: "sessA", record: rA.id }])).length, 1);
+
+  const created = await starmaps.createMap({ spaceId: space.id, seed: "batch", targetCount: 10 });
+  const batchShare = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessB", record: rB.id }, { session: "sessA", record: rA2.id }] }, TAB_A);
+  const shared = await starmaps.confirmAction({ tab: TAB_A, ticket: batchShare.ticket, action: batchShare.action, target: batchShare.target }, TAB_A);
+  assert.equal(shared.atomic, true);
+  assert.equal(shared.applied, 2);
+  const allRefs = await engineSpaceRefs(starmaps, space.id);
+  assert.ok(allRefs.some((r: any) => r.record === rB.id) && allRefs.some((r: any) => r.record === rA2.id));
+  assert.ok((await starmaps.getMap(created.id)).nodes.some((n: any) => n.refId === rB.id));
+
+  const batchUnshare = await starmaps.previewConfirm({ action: "unshare", spaceId: space.id, refs: [{ session: "sessB", record: rB.id }, { session: "sessA", record: rA2.id }] }, TAB_A);
+  const revoked = await starmaps.confirmAction({ tab: TAB_A, ticket: batchUnshare.ticket, action: batchUnshare.action, target: batchUnshare.target }, TAB_A);
+  assert.equal(revoked.atomic, true);
+  assert.equal(revoked.applied, 2);
+  const remaining = await engineSpaceRefs(starmaps, space.id);
+  assert.equal(remaining.some((r: any) => r.record === rB.id || r.record === rA2.id), false);
+  assert.equal((await starmaps.getMap(created.id)).nodes.some((n: any) => n.refId === rB.id), false);
+
+  // A stale cancel for an earlier ticket must not clear a newer preview on the same tab.
+  const old = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessB", record: rB.id }] }, TAB_A);
+  const recent = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: rA2.id }] }, TAB_A);
+  await assert.rejects(() => starmaps.cancelConfirm({ tab: TAB_A, ticket: old.ticket, action: old.action, target: old.target }, TAB_A), (e: any) => e.status === 409);
+  assert.equal((await starmaps.confirmAction({ tab: TAB_A, ticket: recent.ticket, action: recent.action, target: recent.target }, TAB_A)).ok, true);
 });
