@@ -270,6 +270,79 @@ test("已保存的自定义分钟切走再切回仍留着；暂用全局的出�
   assert.equal(childSelect.options[1].textContent, "出厂默认（暂用全局 13 分钟）");
 });
 
+test("全局换单位：暂用全局那行的单位/上限跟着变，全局框自己的上限也跟着变", async t => {
+  const { app, button, dialog, snapshot } = fixture();
+  const snap = snapshot as any;
+  snap.idleMinutes = 5;
+  snap.idleSeconds = 20;
+  snap.idleSecondsByPlugin = {};
+  snap.idleMinutesByPlugin = { "group/child": { mode: "plugin" } } as any;
+  snap.plugins[0].idleMode = "global";
+  snap.plugins[0].pluginIdleSeconds = null;
+  snap.plugins[1].idleMode = "plugin";
+  snap.plugins[1].pluginIdleSeconds = null;
+  snap.plugins[1].pluginIdleMinutes = null;
+  const fake = (app.content.ownerDocument.getElementById("plugin-hibernation-options") ?? {}) as any;
+  const listen = (node: any) => {
+    node.handlers = {};
+    node.addEventListener = (type: string, fn: Function) => { (node.handlers[type] ??= []).push(fn); };
+    node.fire = (type: string) => { for (const fn of node.handlers[type] ?? []) fn({}); };
+    return node;
+  };
+  const control = (value: string, extra: Record<string, unknown> = {}) => listen({ value, disabled: false, max: "", ...extra });
+  const childSelect = listen({ value: "plugin", dataset: { hibernationMode: "group/child", hibernationDefault: "" }, options: [
+    { value: "global", textContent: "跟随全局" },
+    { value: "plugin", textContent: "出厂默认（暂用全局 20 秒）" },
+    { value: "custom", textContent: "自定义" },
+  ] });
+  const groupSelect = listen({ value: "global", dataset: { hibernationMode: "group", hibernationDefault: "" }, options: [
+    { value: "global", textContent: "跟随全局" }, { value: "custom", textContent: "自定义" },
+  ] });
+  // 打开时 markUp 里已经带了随单位定的 max（真实页面如此），这里照抄一份
+  const childInput = control("20", { max: "86400" });
+  const childUnit = control("seconds");
+  const groupInput = control("20");
+  const globalInput = control("20", { max: "86400" });
+  const globalUnit = control("seconds");
+  fake.querySelectorAll = (selector: string) => selector === "select[data-hibernation-mode]" ? [groupSelect, childSelect] : [];
+  fake.querySelector = (selector: string) => {
+    if (selector === "input[name=idleMinutes]") return globalInput;
+    if (selector === "select[name=idleUnit]") return globalUnit;
+    const input = /^input\[name="idleMinutesFor:(.+)"\]$/.exec(selector);
+    if (input) return input[1] === "group" ? groupInput : input[1] === "group/child" ? childInput : null;
+    const unit = /^select\[data-hibernation-unit="(.+)"\]$/.exec(selector);
+    if (unit) return unit[1] === "group/child" ? childUnit : null;
+    return null;
+  };
+  t.mock.method(globalThis, "fetch", async () => Response.json(snapshot));
+  await bindPluginHibernation(app);
+  button.onclick();
+  // 打开时套的是全局 20 秒：暂用全局那行是 20 秒、上限 86400
+  assert.equal(childInput.value, "20");
+  assert.equal(childUnit.value, "seconds");
+  assert.equal(childInput.max, "86400");
+  // 全局切成 7 分钟：那一行的单位和上限跟着换，全局框自己的上限也回到 1440
+  globalUnit.value = "minutes";
+  globalUnit.fire("change");
+  globalInput.value = "7";
+  globalInput.fire("input");
+  assert.equal(globalInput.max, "1440");
+  assert.equal(childInput.value, "7");
+  assert.equal(childUnit.value, "minutes");
+  assert.equal(childInput.max, "1440");
+  assert.equal(childSelect.options[1].textContent, "出厂默认（暂用全局 7 分钟）");
+  // 再切回秒：全局 30 秒，那一行也回到秒、上限 86400
+  globalUnit.value = "seconds";
+  globalUnit.fire("change");
+  globalInput.value = "30";
+  globalInput.fire("input");
+  assert.equal(globalInput.max, "86400");
+  assert.equal(childInput.value, "30");
+  assert.equal(childUnit.value, "seconds");
+  assert.equal(childInput.max, "86400");
+  assert.equal(childSelect.options[1].textContent, "出厂默认（暂用全局 30 秒）");
+});
+
 test("带秒的快照：全局与单插件都能选单位，秒数存平级、分钟兼容向上取整，出厂秒也有「出厂默认」", async t => {
   const { app, button, dialog, snapshot } = fixture();
   const snap = snapshot as any;

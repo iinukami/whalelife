@@ -115,6 +115,8 @@ function bindIdleModes(app) {
     select.addEventListener("change", () => sync(select));
   }
   const syncGlobals = () => {
+    // 换了单位，全局数字框的上限跟着变（分钟 1440 / 秒 86400）。
+    if (global) global.max = globalUnit?.value === "seconds" ? "86400" : "1440";
     for (const select of selects) {
       const input = field(select);
       const unit = unitField(select);
@@ -123,9 +125,10 @@ function bindIdleModes(app) {
         if (unit) unit.value = globalUnit?.value ?? "minutes";
         range(input, unit ? unit.value : "minutes");
       } else if (select.value === "plugin" && !select.dataset.hibernationDefault) {
-        // 「出厂默认（暂用全局）」：数字框和那一档的文字都跟着全局框走，别停在打开时的旧值。
+        // 「出厂默认（暂用全局）」：数字框、单位和那一档的文字都跟着全局框走，别停在打开时的旧值。
         if (input) input.value = global?.value ?? "";
-        if (input) range(input, unit ? unit.value : "minutes");
+        if (unit) unit.value = globalUnit?.value ?? "minutes";
+        if (input) range(input, unit ? unit.value : (globalUnit?.value ?? "minutes"));
         const option = [...(select.options ?? [])].find?.(item => item.value === "plugin");
         if (option) option.textContent = `出厂默认（暂用全局 ${global?.value ?? ""} ${unitName(globalUnit?.value === "seconds" ? "seconds" : "minutes")}）`;
       }

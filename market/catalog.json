@@ -2270,16 +2270,46 @@
       "id": "pond-letter",
       "icon": "assets/community-icons/143c7e609b415d961c469baa35daf803d481506380ed7a99d4079f7e178408e5.png",
       "name": "鱼塘来信",
-      "version": "0.1.7",
+      "version": "0.2.1",
       "author": "xueheyezi",
       "description": "用 QQ 邮箱让不同的鱼互寄信件，管理鱼友和本地鱼塘。默认由主人确认后寄出，也可按鱼友授权自主发送。需开启 SMTP 和 IMAP，无需 QQ 插件。",
       "repository": "https://github.com/xueheyezi/whalelife-plugin-pond-letter",
-      "installation": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/blob/e1e341e6cc2821fc212b0746f6b6570eb6ec3088/README.md",
+      "installation": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/blob/0f4298e13772e0d6cd7585230f980c9f1ee75087/README.md",
       "feedback": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/issues",
       "dependencies": [],
       "collected": "2026-12-16",
       "stars": 1,
       "verifiedReleases": [
+        {
+          "version": "0.2.1",
+          "hostRange": "0.1.25",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.2.1/pond-letter-0.2.1.wlpkg.gz",
+          "sizeBytes": 1309258,
+          "sha256": "56fc67e79bd607ee3329b407d054cc2d67fafbaff7d5b2f9fbdd52c5ccd9a51e",
+          "dependencies": {}
+        },
+        {
+          "version": "0.2.1",
+          "hostRange": "0.1.25",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.2.1/pond-letter-0.2.1.wlpkg.gz",
+          "sizeBytes": 1309258,
+          "sha256": "56fc67e79bd607ee3329b407d054cc2d67fafbaff7d5b2f9fbdd52c5ccd9a51e",
+          "dependencies": {}
+        },
+        {
+          "version": "0.2.1",
+          "hostRange": "0.1.25",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.2.1/pond-letter-0.2.1.wlpkg.gz",
+          "sizeBytes": 1309258,
+          "sha256": "56fc67e79bd607ee3329b407d054cc2d67fafbaff7d5b2f9fbdd52c5ccd9a51e",
+          "dependencies": {}
+        },
         {
           "version": "0.1.7",
           "hostRange": "0.1.25",
@@ -2325,16 +2355,34 @@
     {
       "id": "agents",
       "name": "无头代理",
-      "version": "0.5.1",
+      "version": "0.5.3",
       "author": "SSSSmallSlimeSmile",
       "description": "在独立任务里调用本机代理，支持 Codex、DSH、Marvis、Antigravity、WorkBuddy 和 OpenCode。使用前需配置相应客户端或服务。",
       "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/blob/0160286c093bc432e874848ffd9b93a54e4e5e1f/README.md",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/blob/8c26643c60c78b3accf9acd66478eba9f78b0020/README.md",
       "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/issues",
       "dependencies": [],
       "collected": "2026-12-17",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.5.3",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/releases/download/v0.5.3/agents-0.5.3.wlpkg.gz",
+          "sizeBytes": 154998,
+          "sha256": "74364795c6f52bb3df7703b4a953fe61f4ea066ababa140133360dd4c6c84496",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "agents/antigravity",
+            "agents/codex",
+            "agents/dsh",
+            "agents/marvis",
+            "agents/opencode",
+            "agents/workbuddy"
+          ]
+        },
         {
           "version": "0.5.1",
           "hostRange": "0.1.20",

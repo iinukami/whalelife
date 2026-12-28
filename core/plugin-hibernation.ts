@@ -264,6 +264,8 @@ type SleepHost = {
   start(): Promise<void>;
   retire(process: PluginProcess): Promise<void>;
   fault(error: Error): void;
+  /** 休眠资格变了（例如刚被 pin 成常驻）：宿主据此重算轮询间隔。 */
+  changed?(): void;
 };
 
 /** Lives for one enabled installation, across multiple isolated process generations.
@@ -292,7 +294,9 @@ export class PluginHibernation {
   }
   pin(reason: string) {
     if (this.stage === "sleeping-pending" || this.stage === "sleeping") throw Error("插件正在休眠");
+    const first = this.pinned === undefined;
     this.pinned ??= reason;
+    if (first) this.host.changed?.();
     if (this.stage === "waking") throw Error("唤醒时插件契约发生变化：" + reason);
   }
 

@@ -65,6 +65,7 @@ export class Runtime {
   private hibernation: HibernationSettings;
   private readonly wakeQueue = new PluginWakeQueue();
   private idleTimer?: NodeJS.Timeout;
+  private idlePollInterval = 0;
   private optionalServices: OptionalServices;
   private marketplace?: MarketplaceHost;
   // Keep the host out of the named service registry: plugins may already provide
@@ -124,8 +125,15 @@ export class Runtime {
   }
   private scheduleIdle() {
     clearInterval(this.idleTimer);
+    this.idlePollInterval = this.idlePollMs();
     if (!this.closing && this.hibernation.enabled)
-      this.idleTimer = setInterval(() => void this.collectIdle(), this.idlePollMs()).unref();
+      this.idleTimer = setInterval(() => void this.collectIdle(), this.idlePollInterval).unref();
+  }
+  /** 休眠资格变了（刚被 pin 成常驻、撤销入口等）：重算间隔，真变了才重排定时器。 */
+  private refreshIdlePoll() {
+    if (this.closing || !this.hibernation.enabled) return;
+    if (this.idlePollMs() === this.idlePollInterval) return;
+    this.scheduleIdle();
   }
   hibernationSnapshot() {
     return [...this.records.values()].filter(r => !r.manifest.builtin).map(record => {
@@ -881,6 +889,7 @@ export class Runtime {
               if (record.execution === execution) record.execution = undefined;
             },
             fault: error => fault(error),
+            changed: () => this.refreshIdlePoll(),
           });
           if (manifest.sub !== undefined) pin("声明了子插件");
           if (manifest.optionalDepends?.length) pin("声明了可选服务");

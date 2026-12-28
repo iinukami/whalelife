@@ -698,6 +698,21 @@ test("轮询按实际生效的阈值安排：清单声明 2 秒但选的是全�
   assert.equal(timer()?._idleTimeout, 15_000, "改回全局：回到 15 秒");
 });
 
+test("休眠资格变化后轮询间隔跟着重算：最后一个短间隔插件被 pin 成常驻，定时器回到 15 秒", async t => {
+  const f = await fixture(t, [
+    // 只在工具被调用时才去拿 models.connection：apply 时干净，所以一开始能睡、轮询也收紧。
+    { id: "later", manifest: { hibernation: { idleSeconds: 1 } },
+      setup: tool("later_ping", `const models = ctx.get("models"); try { models.connection("nope"); } catch {} return "ok";`) },
+  ]);
+  const timer = () => (f.runtime as unknown as { idleTimer?: { _idleTimeout?: number } }).idleTimer;
+  await f.runtime.setHibernation({ ...settings, idleMinutesByPlugin: { later: { mode: "plugin" } } });
+  assert.equal(timer()?._idleTimeout, 1_000, "选出厂 1 秒：轮询收紧到 1000ms");
+  assert.equal(f.snapshot("later").eligible, true);
+  assert.equal((await f.tools.call("later_ping", {}, full)).ok, true);
+  assert.equal(f.snapshot("later").eligible, false, "调了 models.connection → pin 成常驻");
+  assert.equal(timer()?._idleTimeout, 15_000, "没有可睡的短间隔插件了，轮询回到 15 秒");
+});
+
 test("秒级阈值从 config.json 读回：plugin_runtime.idleSeconds 平级、出厂秒生效", async t => {
   const f = await fixture(t, [{ id: "warm", setup: tool("warm_ping") }], true,
     { enabled: true, idleMinutes: 5, idleSeconds: 2, alwaysOn: [], idleMinutesByPlugin: {}, idleSecondsByPlugin: {} });
