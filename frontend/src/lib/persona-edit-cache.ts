@@ -19,9 +19,14 @@ type Outcome = PersonaSaveOutcomeState
 export function draftForReload(draft: Draft, outcome?: Outcome): Draft {
   const sent = outcome?.submitted
   const saved = outcome?.persona
-  if (!outcome || !sent || !saved || outcome.version === outcome.applied) return draft
-  return {
-    ...draft,
+  // 会话缓存只保留文字草稿和版本；头像 base64 可能很大，不写入 sessionStorage。
+  const cached = { ...draft }
+  delete cached.avatarPngBase64
+  delete cached.avatarProcessing
+  delete cached.avatarToken
+  if (!outcome || !sent || !saved || outcome.version === outcome.applied) return cached
+  const next: Draft = {
+    ...cached,
     originalName: saved.name,
     originalModel: saved.model ?? '',
     originalPrompt: sent.prompt,
@@ -34,6 +39,7 @@ export function draftForReload(draft: Draft, outcome?: Outcome): Draft {
       retryModel: outcome.retryBase?.model,
     },
   }
+  return next
 }
 
 // 只有已写入且没有继续编辑的字段才跟随新列表。正文始终使用原来那一笔的版本。

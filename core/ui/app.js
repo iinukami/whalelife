@@ -4,7 +4,7 @@
  */
 import { api, escapeHTML as e, availableModels } from "./api.js";
 import { icon, whale } from "./icons.js";
-import { renderRich, detailsState, applyDetailsState, hasVisibleText, avatarLabel } from "./rich.js";
+import { renderRich, detailsState, applyDetailsState, hasVisibleText, personaAvatarMarkup, DEFAULT_PERSONA_AVATAR } from "./rich.js";
 import { renderModels, bindModels } from "./models.js";
 import { renderPersonas, bindPersonas } from "./personas.js";
 import { watchEditors } from "./persona-transfer.js";
@@ -33,6 +33,18 @@ import {
 
 // 旧版不接收新版的编辑草稿。清掉升级前或新版启动未完成时遗留的单次刷新数据。
 try { sessionStorage.removeItem("whalelife.personaEditDrafts"); } catch { /* 浏览器禁用存储 */ }
+
+if (typeof document !== "undefined") {
+  // CSP 禁止内联 onerror；头像图片加载失败（404/损坏）时一次性回退到默认头像。
+  document.addEventListener("error", (event) => {
+    const img = event?.target;
+    if (img && img.tagName === "IMG" && img.hasAttribute?.("data-avatar-fallback") && img.dataset?.avatarFallbackApplied !== "1") {
+      img.dataset.avatarFallbackApplied = "1";
+      img.closest?.(".avatar, .persona-avatar, .mini-avatar")?.classList?.add("default");
+      img.src = DEFAULT_PERSONA_AVATAR;
+    }
+  }, true);
+}
 
 const pages = {
   memory: { name: "记忆管理", render: renderMemory, bind: bindMemory },
@@ -1431,8 +1443,13 @@ class ConsoleApp {
           return;
         }
         this.replyPersonaName = data.personaName;
+        this.replyPersonaId = typeof data.personaId === "string" ? data.personaId : undefined;
         this.state.status.persona = data.personaId;
         this.state.status.personaName = data.personaName;
+        if (this.reply) {
+          this.reply.personaName = data.personaName;
+          if (this.replyPersonaId) this.reply.personaId = this.replyPersonaId;
+        }
         if (this.state.page === "chat") this.render();
         if (data.contextReset)
           this.toast("人格已更新，本轮使用新的人格上下文；旧记录保留");
@@ -1656,8 +1673,9 @@ class ConsoleApp {
     const drafts = this.state.personaDrafts || {};
     // 只有实际输入了内容的新建草稿才提示，空白新建不误报。
     const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
-      if (!draft?.dirty) return false;
-      if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim()) return false;
+      const avatarPending = draft?.avatarPngBase64 !== undefined || draft?.avatarProcessing === true;
+      if (!draft?.dirty && !avatarPending) return false;
+      if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim() && !avatarPending) return false;
       return true;
     });
     if (hasDirtyDraft) items.push("未保存的人格修改");
@@ -1967,6 +1985,7 @@ class ConsoleApp {
     $("chat-input").value = "";
     this.renderPendingImages();
     this.replyPersonaName = this.state.status.personaName;
+    this.replyPersonaId = this.state.status.persona;
     this.updateChatControls();
     this.renderMessages();
   }
@@ -2115,7 +2134,12 @@ class ConsoleApp {
   }
   streamingReply() {
     if (!this.reply) {
-      this.reply = { role: "assistant", text: "", personaName: this.replyPersonaName };
+      this.reply = {
+        role: "assistant",
+        text: "",
+        personaName: this.replyPersonaName,
+        ...(this.replyPersonaId ? { personaId: this.replyPersonaId } : {}),
+      };
       this.state.messages.push(this.reply);
     }
     return this.reply;
@@ -2154,8 +2178,18 @@ class ConsoleApp {
         ? `<details class="chat-reasoning"><summary>思考过程</summary><div class="chat-reasoning-text">${e(thoughts)}</div></details>`
         : "";
       const answer = m === this.reply || thoughts ? `<div class="chat-answer">${renderRich(m.text)}</div>` : renderRich(m.text);
+      const avatar = m.role === "user"
+        ? `<span class="mini-avatar" title="我">我</span>`
+        : m.role === "error"
+          ? `<span class="mini-avatar" title="出错了">!</span>`
+          : personaAvatarMarkup(this.state, {
+              personaId: m.personaId,
+              personaName: m.personaName,
+              className: "mini-avatar",
+              title: m.personaName || "助手",
+            });
       parts.push(
-        `<div class="message ${m.role === "user" ? "user" : m.role === "error" ? "error" : ""}${m.nudge ? " nudge" : ""}" data-index="${index}" data-mid="${e(String(m.id || index))}" data-detail-key="${e(keyOf(m, index))}"${m === this.reply ? ' data-streaming="1"' : ""}><span class="mini-avatar" title="${e(m.personaName || "助手")}">${m.role === "user" ? "我" : m.role === "error" ? "!" : e(avatarLabel(m.personaName))}</span><div class="bubble">${disclosure}${answer}${m.protocolOriginal ? `<details><summary>查看模型原文</summary><div>${e(m.protocolOriginal)}</div></details>` : ""}${m.protocolNote ? '<div class="protocol-note">上面是模型把工具调用写进正文，已替换为说明，没有执行任何工具。</div>' : ""}</div></div>`,
+        `<div class="message ${m.role === "user" ? "user" : m.role === "error" ? "error" : ""}${m.nudge ? " nudge" : ""}" data-index="${index}" data-mid="${e(String(m.id || index))}" data-detail-key="${e(keyOf(m, index))}"${m === this.reply ? ' data-streaming="1"' : ""}>${avatar}<div class="bubble">${disclosure}${answer}${m.protocolOriginal ? `<details><summary>查看模型原文</summary><div>${e(m.protocolOriginal)}</div></details>` : ""}${m.protocolNote ? '<div class="protocol-note">上面是模型把工具调用写进正文，已替换为说明，没有执行任何工具。</div>' : ""}</div></div>`,
       );
     });
     box.innerHTML = parts.join("");
@@ -2163,7 +2197,7 @@ class ConsoleApp {
     if (this.state.chatBusy && !this.replyVisible())
       box.insertAdjacentHTML(
         "beforeend",
-        `<div class="message" data-thinking="1"><span class="mini-avatar" title="${e(personaName)}">${e(avatarLabel(personaName))}</span><div class="bubble thinking"><i></i><i></i><i></i><span>思考中 <em class="think-face">${pickThinkingFace()}</em></span></div></div>`,
+        `<div class="message" data-thinking="1">${personaAvatarMarkup(this.state, { activeFallback: true, className: "mini-avatar", title: personaName })}<div class="bubble thinking"><i></i><i></i><i></i><span>思考中 <em class="think-face">${pickThinkingFace()}</em></span></div></div>`,
       );
     const stick = opts.anchor === "keep" ? false : pinBottom || prevNearBottom;
     this.setScrollTop(box, stick ? box.scrollHeight : prevTop);
@@ -2564,6 +2598,7 @@ function messageRows(rows, positions) {
         text: row.text,
         protocolOriginal: row.tool_protocol_original,
         personaName: row.persona_name,
+        ...(typeof row.persona_id === "string" ? { personaId: row.persona_id } : {}),
         originChannel: conflictingChannels ? undefined : originChannel ?? channel,
         ...(typeof row.external_message_id === "string" ? { external_message_id: row.external_message_id } : {}),
       };

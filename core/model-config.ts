@@ -9,7 +9,7 @@ import { timezone } from "./time.ts";
 import { managedPersonaFile, readPersonaPrompt, relocatedPersonaFile } from "./persona-config.ts";
 import { readFileSync } from "node:fs";
 import { readFile, writeFile, rename, unlink, mkdir, lstat } from "node:fs/promises";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve, dirname, relative, isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Logger } from "./logger.ts";
 import { proxyURL, timeoutSeconds, withModelResponse } from "./model-http.ts";
@@ -87,6 +87,26 @@ export class ModelConfigError extends Error {
   }
 }
 const hash = (raw: string) => createHash("sha256").update(raw).digest("hex");
+// Only files created by the avatar feature are eligible for cleanup: inside the managed
+// avatar directory, carrying a recorded 64-hex avatarRevision, and named with that revision.
+function managedAvatarPathFor(projectRoot: string, memoryRoot: string, entry: any): string | null {
+  if (!entry || typeof entry.avatar !== "string" || !entry.avatar) return null;
+  const revision = typeof entry.avatarRevision === "string" ? entry.avatarRevision : "";
+  if (!/^[a-f0-9]{64}$/.test(revision)) return null;
+  const avatarDir = resolve(projectRoot, memoryRoot, "personas", "avatars");
+  const candidate = resolve(projectRoot, entry.avatar);
+  const rel = relative(avatarDir, candidate);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return candidate.toLowerCase().endsWith(`.${revision}.png`) ? candidate : null;
+}
+function avatarSharedByOtherPersona(projectRoot: string, personas: Record<string, any>, exceptId: string, target: string): boolean {
+  const normalized = target.toLowerCase();
+  return Object.entries<any>(personas).some(([otherId, other]) => {
+    if (otherId === exceptId) return false;
+    if (!other || typeof other.avatar !== "string" || !other.avatar) return false;
+    return resolve(projectRoot, other.avatar).toLowerCase() === normalized;
+  });
+}
 // Internal binding to the tested route. Never include the digest in browser/plugin snapshots.
 function cacheConnectionKey(provider: ProviderConfig, model: ModelDefinition) {
   return hash(JSON.stringify([provider.id, provider.protocol, provider.base_url.replace(/\/+$/, ""),
@@ -664,6 +684,9 @@ export class ModelConfig {
         id,
         name: p.name || id,
         model: p.model ?? null,
+        ...(typeof p.avatar === "string" && p.avatar
+          ? { avatar: `/api/persona/avatar?id=${encodeURIComponent(id)}&v=${encodeURIComponent(p.avatarRevision || "legacy")}` }
+          : {}),
       })),
     };
   }
@@ -950,8 +973,13 @@ export class ModelConfig {
           throw new ModelConfigError("仍有渠道指定了该人格，请先更换渠道的人格设置", 409);
       }
       if (hash(await readPersonaPrompt(this.root, this.config, personaId)) !== revision) throw conflict();
+      const removed = disk.personas[personaId];
+      const removedAvatar = managedAvatarPathFor(this.root, disk.memory?.root ?? "memory", removed);
       delete disk.personas[personaId];
-      return this.persist(disk, configRevision, "人格配置已删除", beforeCommit);
+      const result = await this.persist(disk, configRevision, "人格配置已删除", beforeCommit);
+      if (removedAvatar && !avatarSharedByOtherPersona(this.root, disk.personas, personaId, removedAvatar))
+        await unlink(removedAvatar).catch(() => {});
+      return result;
     });
     this.queue = task.catch(() => {});
     return task;
@@ -1028,16 +1056,58 @@ export class ModelConfig {
       const original = creating ? null : await readPersonaPrompt(this.root, disk, personaId);
       if (!creating && hash(original!) !== input.revision) throw conflict();
       disk.personas ??= {};
-      disk.personas[personaId] = {
+      // Avatar (PNG, ≤ 2 MiB): undefined keeps the current one, null removes it, base64 replaces it.
+      const AVATAR_MAX = 2 * 1024 * 1024;
+      // All avatars written by this feature live in a dedicated managed directory under
+      // content-addressed names; never reuse an adjacent <persona>.png path or legacy user file.
+      const projectRoot = this.root;
+      const memoryRoot = resolve(projectRoot, disk.memory?.root ?? "memory");
+      const avatarDir = resolve(memoryRoot, "personas", "avatars");
+      const previousAvatarPath = typeof previous?.avatar === "string" && previous.avatar
+        ? resolve(projectRoot, previous.avatar)
+        : null;
+      const previousManagedAvatar = managedAvatarPathFor(projectRoot, memoryRoot, previous);
+      let avatarAction: "keep" | "set" | "remove" = "keep";
+      let avatarBytes: Buffer | null = null;
+      if (input.avatarPngBase64 !== undefined) {
+        if (input.avatarPngBase64 === null || input.avatarPngBase64 === "") avatarAction = "remove";
+        else if (typeof input.avatarPngBase64 === "string") {
+          const encoded = input.avatarPngBase64.replace(/\s+/g, "");
+          const bytes = /^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ? Buffer.from(encoded, "base64") : Buffer.alloc(0);
+          if (!bytes.length || bytes.toString("base64").replace(/=+$/, "") !== encoded.replace(/=+$/, ""))
+            throw new ModelConfigError("头像必须是 PNG 图片的 base64");
+          const png = bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+            bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+          if (!png || bytes.length > AVATAR_MAX)
+            throw new ModelConfigError("头像必须是 PNG 图片，且不超过 2 MiB");
+          avatarBytes = bytes;
+          avatarAction = "set";
+        } else throw new ModelConfigError("头像必须是 PNG 图片的 base64");
+      }
+      const nextPersona: any = {
         ...(previous ?? { file: storedFile, permission: "ask" }),
         name,
         model: selected,
       };
+      let nextAvatarPath: string | null = null;
+      if (avatarAction === "set") {
+        const revision = hash(avatarBytes!.toString("base64"));
+        nextAvatarPath = resolve(avatarDir, `${personaId}.${revision}.png`);
+        nextPersona.avatar = relative(projectRoot, nextAvatarPath).replaceAll("\\", "/");
+        nextPersona.avatarRevision = revision;
+      } else if (avatarAction === "remove") {
+        delete nextPersona.avatar;
+        delete nextPersona.avatarRevision;
+      }
+      disk.personas[personaId] = nextPersona;
       if (input.activate) disk.channels.web.persona = personaId;
       const content = JSON.stringify(disk, null, 2) + "\n";
       const temp = file + "." + randomUUID() + ".tmp";
       const configTemp = this.file + "." + randomUUID() + ".tmp";
       let promptWritten = false;
+      let avatarWritten = false;
+      let avatarPreviousBytes: Buffer | null = null;
+      let avatarTempPath: string | null = null;
       try {
         await mkdir(dirname(file), { recursive: true });
         await writeFile(temp, input.prompt, {
@@ -1057,11 +1127,40 @@ export class ModelConfig {
         guard?.();
         await rename(temp, file);
         promptWritten = true;
+        if (avatarAction === "set" && nextAvatarPath) {
+          await mkdir(avatarDir, { recursive: true });
+          let existing: Buffer | null = null;
+          try { existing = await readFile(nextAvatarPath); } catch { existing = null; }
+          // Reuse only a byte-identical file; an empty/corrupt leftover is replaced.
+          if (!existing || !existing.equals(avatarBytes!)) {
+            if (existing) avatarPreviousBytes = existing;
+            avatarTempPath = nextAvatarPath + "." + randomUUID() + ".tmp";
+            await writeFile(avatarTempPath, avatarBytes!, { flag: "wx", mode: 0o600 });
+            await rename(avatarTempPath, nextAvatarPath);
+            avatarTempPath = null;
+            avatarWritten = true;
+          }
+        }
         if (hash(await readFile(this.file, "utf8")) !== expected)
           throw conflict();
         guard?.();
         await rename(configTemp, this.file);
       } catch (error) {
+        // Roll back only our own writes if publishing configuration failed.
+        if (avatarTempPath) await unlink(avatarTempPath).catch(() => {});
+        if (avatarWritten && nextAvatarPath) {
+          if (avatarPreviousBytes) {
+            const restoreTemp = nextAvatarPath + "." + randomUUID() + ".tmp";
+            try {
+              await writeFile(restoreTemp, avatarPreviousBytes, { flag: "wx", mode: 0o600 });
+              await rename(restoreTemp, nextAvatarPath);
+            } catch {
+              await unlink(restoreTemp).catch(() => {});
+            }
+          } else {
+            await unlink(nextAvatarPath).catch(() => {});
+          }
+        }
         // Roll back only our own prompt write if publishing configuration failed.
         if (
           promptWritten &&
@@ -1077,6 +1176,18 @@ export class ModelConfig {
       } finally {
         await unlink(temp).catch(() => {});
         await unlink(configTemp).catch(() => {});
+      }
+      // Publish succeeded: clean up the previous managed avatar only if it was created
+      // by this feature, differs from the new path, and no other persona references it.
+      // Paths are compared case-insensitively because Windows/macOS filesystems are.
+      if (
+        avatarAction !== "keep" &&
+        previousManagedAvatar &&
+        previousAvatarPath &&
+        (!nextAvatarPath || previousAvatarPath.toLowerCase() !== nextAvatarPath.toLowerCase())
+      ) {
+        if (!avatarSharedByOtherPersona(projectRoot, disk.personas, personaId, previousAvatarPath))
+          await unlink(previousAvatarPath).catch(() => {});
       }
       this.revision = hash(content);
       this.source = normalize(disk, this.root);

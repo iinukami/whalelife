@@ -9,7 +9,7 @@ import { reactive } from 'vue'
 import type { ConsoleSwitchState } from './console-switch'
 import { openClassicConsole, requestConsoleSwitch } from './console-switch'
 import { hasUnsentDrafts, NUDGE_STORAGE_KEY, pendingNudgesAtRisk, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionNudgesMemory, sessionPendingMemory, sessionTextMemory } from './chat-drafts'
-import { sharedPersonaCreateDraft, sharedPersonaDrafts } from './persona-drafts'
+import { sharedPersonaCreateAvatar, sharedPersonaCreateDraft, sharedPersonaDrafts } from './persona-drafts'
 
 export const sharedConsoleSwitch: ConsoleSwitchState = reactive({ open: false, href: '/', text: '' })
 
@@ -24,7 +24,8 @@ function switchLoss() {
     stored = null
   }
   const cd = sharedPersonaCreateDraft
-  const hasCreate = cd.name.trim() !== '' || cd.model !== '' || cd.prompt.trim() !== ''
+  const hasCreate = cd.name.trim() !== '' || cd.model !== '' || cd.prompt.trim() !== '' ||
+    sharedPersonaCreateAvatar.avatarPngBase64 !== undefined || sharedPersonaCreateAvatar.avatarProcessing
   return {
     chat: hasUnsentDrafts(undefined, sessionTextMemory.list),
     pending: pendingRoundsAtRisk(sessionPendingMemory.state, stored),

@@ -246,6 +246,44 @@ export const hasVisibleText = (text) => Boolean(String(text ?? "").trim());
 /** 等待气泡用和回复同一个头像字。 */
 export const avatarLabel = (personaName) => String(personaName || "助手").slice(0, 1);
 
+export const DEFAULT_PERSONA_AVATAR = "/ui/default-avatar.png";
+/**
+ * 解析人格头像地址：
+ * - 有 personaId 时只认该 ID（找不到即默认头像，不再按同名猜测）；
+ * - 没有 personaId 但有 personaName 时，仅在同名人格唯一时采用；
+ * - 两者都没有且 activeFallback 为真时（页头、思考中气泡），才使用当前聊天人格；
+ * - 其余情况（如旧历史消息缺少人格信息）使用默认头像。
+ */
+export function personaAvatar(state, { personaId, personaName, activeFallback = false } = {}) {
+  const personas = state?.config?.personas || [];
+  const status = state?.status || {};
+  const hasId = typeof personaId === "string" && personaId.trim() !== "";
+  const hasName = typeof personaName === "string" && personaName.trim() !== "";
+  let persona;
+  if (hasId) {
+    persona = personas.find((p) => p.id === personaId);
+  } else if (hasName) {
+    const matches = personas.filter((p) => p.name === personaName);
+    if (matches.length === 1) persona = matches[0];
+  } else if (activeFallback) {
+    persona =
+      personas.find((p) => p.id === status.persona) ||
+      personas.find((p) => p.id === state?.config?.activePersona);
+  }
+  const avatar = persona?.avatar;
+  return {
+    src: avatar || DEFAULT_PERSONA_AVATAR,
+    isDefault: !avatar,
+    name: persona?.name || personaName || status.personaName || "助手",
+  };
+}
+export function personaAvatarMarkup(state, { className = "avatar", title, ...options } = {}) {
+  const avatar = personaAvatar(state, options);
+  // 不使用内联 onerror（CSP 会拦截）；由 app.js 的捕获监听绑定一次性回退。
+  const fallback = avatar.isDefault ? "" : ' data-avatar-fallback="1"';
+  return `<span class="${e(className)}${avatar.isDefault ? " default" : ""}"${title ? ` title="${e(title)}"` : ""}><img src="${e(avatar.src)}" alt="${e(avatar.name)}"${fallback}></span>`;
+}
+
 /** 展开状态的键：优先用页面给的 data-detail-key（会话 + 消息身份），没有就退回序号。 */
 const detailKeyOf = (node) => {
   const data = node?.dataset;

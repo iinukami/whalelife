@@ -2360,16 +2360,34 @@ window.WHALELIFE_CATALOG = {
     {
       "id": "agents",
       "name": "无头代理",
-      "version": "0.5.3",
+      "version": "0.6.10",
       "author": "SSSSmallSlimeSmile",
       "description": "在独立任务里调用本机代理，支持 Codex、DSH、Marvis、Antigravity、WorkBuddy 和 OpenCode。使用前需配置相应客户端或服务。",
       "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/blob/8c26643c60c78b3accf9acd66478eba9f78b0020/README.md",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/blob/2e7dce54af96a18123e31e67e3d8589ef347ffe5/README.md",
       "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/issues",
       "dependencies": [],
       "collected": "2026-12-17",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.6.10",
+          "hostRange": ">=0.1.40 <0.2.0",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/releases/download/v0.6.10/agents-0.6.10.wlpkg.gz",
+          "sizeBytes": 201666,
+          "sha256": "0bae73017346441dd5bad34f0d5f17bfde9c4e9a50c442265c878dfda8a5176b",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "agents/antigravity",
+            "agents/codex",
+            "agents/dsh",
+            "agents/marvis",
+            "agents/opencode",
+            "agents/workbuddy"
+          ]
+        },
         {
           "version": "0.5.3",
           "hostRange": "0.1.40",
@@ -3207,6 +3225,63 @@ window.WHALELIFE_CATALOG = {
           ]
         }
       ]
+    },
+    {
+      "id": "selfcare",
+      "icon": "assets/community-icons/b97f294cfa09cd5e244470de93695529a493056ae8d0570f8f6b7dbbc9d05341.png",
+      "author": "SSSSmallSlimeSmile",
+      "name": "自诊",
+      "description": "巡检本机插件与服务状态。默认只记录，可选自动重载异常插件，外部服务需手动启动。",
+      "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare",
+      "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare/issues",
+      "dependencies": [],
+      "collected": "2026-12-28",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.2.6",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare/releases/download/v0.2.6/selfcare-0.2.6.wlpkg.gz",
+          "sizeBytes": 60919,
+          "sha256": "21567aa598e027878980bc914596e50b8e5aa448c4008800a1ac84ccca9fbcce",
+          "dependencies": {}
+        }
+      ],
+      "version": "0.2.6",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare/blob/639a0b898ece18187d9797fd2b302317c9a23d7c/README.md"
+    },
+    {
+      "id": "selfcare/loop",
+      "icon": "assets/community-icons/8e34a2d52fc247ce1854c30bfc0af72e163d5f4c8e2ee6d073148b71f807e418.png",
+      "author": "SSSSmallSlimeSmile",
+      "name": "自我迭代",
+      "description": "自诊的子插件。按轮记录和接续长任务，可设置停止条件和自动推进间隔。",
+      "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop",
+      "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop/issues",
+      "dependencies": [
+        "selfcare"
+      ],
+      "collected": "2026-12-28",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop/releases/download/v0.1.6/selfcare-loop-0.1.6.wlpkg.gz",
+          "sizeBytes": 42743,
+          "sha256": "b5365f9bde6f7841839f1c127d147ae30a12d732e32d5a1906e368054bc24d6e",
+          "dependencies": {
+            "selfcare": "0.2.6"
+          },
+          "parentCompatibility": "minimum"
+        }
+      ],
+      "version": "0.1.6",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop/blob/d790c43564825989d4cd91ef6d595b290c43355e/README.md"
     }
   ]
 };

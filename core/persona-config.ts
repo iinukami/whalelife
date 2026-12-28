@@ -6,6 +6,12 @@ import { lstat, readFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { createHash } from "node:crypto";
 
+let defaultAvatar: Promise<Buffer> | undefined;
+function defaultAvatarBytes(): Promise<Buffer> {
+  defaultAvatar ??= readFile(new URL("./ui/default-avatar.png", import.meta.url));
+  return defaultAvatar;
+}
+
 // The console has always used a lowercase UUID v4 without hyphens. A name alone
 // is not enough to identify a managed file, especially in a shared configuration.
 export function managedPersonaFile(id: string, memoryRoot = "memory") {
@@ -55,6 +61,26 @@ export class PersonaFiles {
   constructor(root: string, config: any, _logger?: any) {
     this.root = root;
     this.config = config;
+  }
+  /**
+   * Persona avatar (PNG) bytes.
+   * - no persona / no avatar bound: null
+   * - avatar bound but the file is missing (e.g. after restoring an older memory backup):
+   *   fall back to the repository default avatar so the URL in snapshot() stays renderable.
+   */
+  async avatar(id: string): Promise<{ bytes: Buffer; revision: string } | null> {
+    if (typeof id !== "string" || !Object.hasOwn(this.config.personas ?? {}, id)) return null;
+    const entry = this.config.personas[id];
+    if (!entry?.avatar) return null;
+    try {
+      const target = resolve(this.root, entry.avatar);
+      const info = await lstat(target);
+      if (!info.isFile() || info.nlink !== 1) throw Error("头像路径必须是独立普通文件");
+      const bytes = await readFile(target);
+      return { bytes, revision: String(entry.avatarRevision ?? createHash("sha256").update(bytes).digest("hex")) };
+    } catch {
+      return { bytes: await defaultAvatarBytes(), revision: String(entry.avatarRevision ?? "default") };
+    }
   }
   async get(id: string) {
     if (typeof id !== "string" || !Object.hasOwn(this.config.personas, id))

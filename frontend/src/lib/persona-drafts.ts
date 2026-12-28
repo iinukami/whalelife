@@ -16,6 +16,13 @@ export interface PersonaDraftState {
   promptRevision: string
   configRevision: string
   dirty: boolean
+  /** 未保存的头像改动：undefined 未改，null 移除，base64 字符串替换。 */
+  avatarPngBase64?: string | null
+  avatarProcessing?: boolean
+  /** 形成头像草稿时的已保存头像地址，用于发现另一窗口的头像修改。 */
+  avatarOriginal?: string
+  /** 并发选图令牌：仅最后一次操作生效。 */
+  avatarToken?: number
   /** 刷新时已有成功回执，等首次读到对应配置后按字段核对。 */
   follow?: { name: boolean; model: boolean; retryName?: string; retryModel?: string }
 }
@@ -68,6 +75,19 @@ export const sharedPersonaCreateDraft: PersonaCreateDraftState = {
   pending: null,
   review: null,
   selectionVersion: 0,
+  error: '',
+}
+
+/** 新建人格的未保存头像草稿：独立共享，避免把图片写入 sessionStorage；站内切页仍保留。 */
+export interface PersonaCreateAvatarState {
+  avatarPngBase64?: string | null
+  avatarProcessing: boolean
+  avatarToken: number
+  error: string
+}
+export const sharedPersonaCreateAvatar: PersonaCreateAvatarState = {
+  avatarProcessing: false,
+  avatarToken: 0,
   error: '',
 }
 

@@ -12,6 +12,7 @@ import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
 import { namedOptions } from '@/lib/select-options'
 import Textarea from '@/components/ui/Textarea.vue'
+import PersonaAvatar from '@/components/PersonaAvatar.vue'
 import { api, post } from '@/lib/api'
 import {
   sessionNudgesMemory,
@@ -77,7 +78,7 @@ const PENDING_LIMIT = 4 * 1024 * 1024
 const PENDING_PER_SESSION = 5
 
 interface SessionItem { id: string; name: string; updatedAt: string }
-interface HistoryRow { type?: string; role?: string; text?: string; ts?: string; id?: string; external_message_id?: string }
+interface HistoryRow { type?: string; role?: string; text?: string; ts?: string; id?: string; external_message_id?: string; persona_id?: string; persona_name?: string }
 interface HistoryPage {
   items?: HistoryRow[]
   total?: number
@@ -86,7 +87,7 @@ interface HistoryPage {
   hasMore?: boolean
 }
 interface Attachment { id: string; name: string; mimeType: string; size: number; dataUrl: string; base64: string }
-interface ChatMessage { key: string; role: "user" | "assistant"; text: string; ts: string; reasoning?: string; images?: string[]; nudge?: boolean; externalId?: string }
+interface ChatMessage { key: string; role: "user" | "assistant"; text: string; ts: string; reasoning?: string; images?: string[]; nudge?: boolean; externalId?: string; personaId?: string; personaName?: string }
 interface ReasoningRound { number: number; text: string; visible: boolean }
 interface StreamState { sessionId: string; turn: string; text: string; rounds: ReasoningRound[]; clientMessageId: string }
 interface PendingSend { clientMessageId: string; text: string; sessionId: string; images: Attachment[] }
@@ -140,9 +141,13 @@ const decodingBySession = ref<Record<string, number>>({})
 // 页面打开时的人格：发送时带上，若期间其他窗口切换了人格，主干会拒绝并提示刷新。
 // 优先沿用外壳已读取的状态里的人格（用户看到的预期人格），读不到时明确阻断发送。
 const activePersona = ref(typeof props.status?.persona === "string" ? props.status.persona : "")
+const activePersonaName = ref(typeof props.status?.personaName === "string" ? props.status.personaName : "")
+const personas = ref<any[]>([])
 const personaLoading = ref(false)
 const personaError = ref("")
 const personaReady = computed(() => activePersona.value !== "")
+const statusPersonaName = computed(() =>
+  activePersonaName.value || (typeof props.status?.personaName === "string" ? props.status.personaName : ""))
 // 图片/音频加载失败记录：失败后在原位显示占位与路径文本。
 const failedMedia = ref<Set<string>>(new Set())
 // 顶部紧凑上下文状态条（GET /api/session/context?id=...）。
@@ -608,6 +613,8 @@ function rowsToMessages(items: unknown): ChatMessage[] {
       ...(typeof row.external_message_id === "string" && row.external_message_id
         ? { externalId: row.external_message_id }
         : {}),
+      ...(typeof row.persona_id === "string" && row.persona_id ? { personaId: row.persona_id } : {}),
+      ...(typeof row.persona_name === "string" && row.persona_name ? { personaName: row.persona_name } : {}),
     })
   }
   return list
@@ -1004,6 +1011,7 @@ function handleSocketMessage(data: any) {
       activePersona.value = data.personaId
       personaError.value = ""
     }
+    if (typeof data.personaName === "string" && data.personaName) activePersonaName.value = data.personaName
     if (data.queued === true) hint.value = "当前会话正在处理其他请求，本轮已排队等待。"
     else if (data.contextReset === true) hint.value = "人格已更新，本轮使用新的人格上下文；旧记录保留。"
     return
@@ -1165,6 +1173,8 @@ function finishTurn(data: any) {
         text: current.text,
         ts: new Date().toISOString(),
         ...(thoughts ? { reasoning: thoughts } : {}),
+        ...(activePersona.value ? { personaId: activePersona.value } : {}),
+        ...(statusPersonaName.value ? { personaName: statusPersonaName.value } : {}),
       })
     }
   }
@@ -1253,6 +1263,8 @@ function handleSocketClosed() {
       text: current.text,
       ts: new Date().toISOString(),
       ...(thoughts ? { reasoning: thoughts } : {}),
+      ...(activePersona.value ? { personaId: activePersona.value } : {}),
+      ...(statusPersonaName.value ? { personaName: statusPersonaName.value } : {}),
     })
   }
   clearTurn()
@@ -1423,15 +1435,26 @@ async function loadOlder() {
 
 // 记录页面打开时的聊天人格：发送时带上，用于发现其他窗口已切换人格。
 // 已从外壳状态拿到预期人格时，本次读取失败也要保留它，绝不能省略 persona 绕过主干校验。
+async function loadPersonaCatalog() {
+  try {
+    const data = await api<any>("/api/model-config")
+    if (!disposed) personas.value = Array.isArray(data?.personas) ? data.personas : []
+  } catch {
+    // 头像目录读取失败时保留空列表并回退默认头像，不影响对话。
+  }
+}
+
 async function loadActivePersona() {
   personaLoading.value = true
   try {
-    const data = await api<{ persona?: string }>("/api/status")
+    const data = await api<{ persona?: string; personaName?: string }>("/api/status")
     if (disposed) return
     if (typeof data?.persona === "string" && data.persona) {
       activePersona.value = data.persona
       personaError.value = ""
-    } else if (!activePersona.value) {
+    }
+    if (typeof data?.personaName === "string" && data.personaName) activePersonaName.value = data.personaName
+    if (!activePersona.value) {
       personaError.value = "未读取到当前聊天人格，请重新读取后再发送。"
     }
   } catch {
@@ -1464,7 +1487,7 @@ async function bootstrap() {
     if (!disposed) actionError.value = "无法读取当前会话：" + errorText(caught, "请求失败")
   }
   if (disposed) return
-  await Promise.all([refreshSessions(), loadActivePersona()])
+  await Promise.all([refreshSessions(), loadActivePersona(), loadPersonaCatalog()])
   if (disposed) return
   await Promise.all([loadHistory(), loadContext()])
 }
@@ -1995,12 +2018,24 @@ onUnmounted(() => {
               <summary class="cursor-pointer select-none text-xs font-medium text-muted-foreground">思考过程</summary>
               <div class="mt-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">{{ message.reasoning }}</div>
             </details>
-            <div
-              class="min-w-0 max-w-[85%] px-4 py-2.5 text-sm leading-relaxed lg:max-w-[75%]"
-              :class="message.role === 'user'
-                ? 'rounded-2xl rounded-br-sm bg-primary text-primary-foreground'
-                : 'rounded-2xl rounded-bl-sm border border-border bg-card text-card-foreground'"
-            >
+            <div class="flex min-w-0 max-w-[85%] items-start gap-2 lg:max-w-[75%]">
+              <PersonaAvatar
+                v-if="message.role !== 'user'"
+                :personas="personas"
+                :persona-id="message.personaId"
+                :persona-name="message.personaName"
+                :active-persona="activePersona"
+                :status-persona="activePersona"
+                :status-persona-name="statusPersonaName"
+                size="sm"
+                class="mt-0.5"
+              />
+              <div
+                class="min-w-0 px-4 py-2.5 text-sm leading-relaxed"
+                :class="message.role === 'user'
+                  ? 'rounded-2xl rounded-br-sm bg-primary text-primary-foreground'
+                  : 'rounded-2xl rounded-bl-sm border border-border bg-card text-card-foreground'"
+              >
               <div class="flex min-w-0 flex-col gap-1.5">
                 <template v-for="(part, partIndex) in messageParts(message.text)" :key="partIndex">
                   <template v-if="part.kind === 'img'">
@@ -2038,6 +2073,7 @@ onUnmounted(() => {
                   <img v-for="(src, imageIndex) in message.images" :key="imageIndex" :src="src" alt="图片" data-zoomable-image class="size-20 cursor-zoom-in rounded-md border border-border object-cover" />
                 </div>
               </div>
+              </div>
             </div>
             <span v-if="formatTime(message.ts)" class="mt-1 px-1 text-[11px] leading-none tabular-nums text-muted-foreground">{{ formatTime(message.ts) }}</span>
           </div>
@@ -2047,7 +2083,17 @@ onUnmounted(() => {
               <summary class="cursor-pointer select-none text-xs font-medium text-muted-foreground">思考过程</summary>
               <div class="mt-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">{{ streamReasoning }}</div>
             </details>
-            <div class="min-w-0 max-w-[85%] rounded-2xl rounded-bl-sm border border-border bg-card px-4 py-2.5 text-sm leading-relaxed text-card-foreground lg:max-w-[75%]">
+            <div class="flex min-w-0 max-w-[85%] items-start gap-2 lg:max-w-[75%]">
+              <PersonaAvatar
+                :personas="personas"
+                :active-persona="activePersona"
+                :status-persona="activePersona"
+                :status-persona-name="statusPersonaName"
+                active-fallback
+                size="sm"
+                class="mt-0.5"
+              />
+              <div class="min-w-0 rounded-2xl rounded-bl-sm border border-border bg-card px-4 py-2.5 text-sm leading-relaxed text-card-foreground">
               <div v-if="streamText" class="flex min-w-0 flex-col gap-1.5">
                 <template v-for="(part, partIndex) in messageParts(streamText)" :key="partIndex">
                   <template v-if="part.kind === 'img'">
@@ -2082,11 +2128,23 @@ onUnmounted(() => {
                 </template>
               </div>
               <p v-else class="animate-pulse text-xs text-muted-foreground">正在思考…</p>
+              </div>
             </div>
           </div>
           <div v-else-if="busy" class="flex min-w-0 flex-col items-start">
-            <div class="max-w-[85%] rounded-2xl rounded-bl-sm border border-border bg-card px-4 py-2.5 text-xs leading-relaxed text-muted-foreground lg:max-w-[75%]">
-              <span class="animate-pulse">正在思考…</span>
+            <div class="flex min-w-0 max-w-[85%] items-start gap-2 lg:max-w-[75%]">
+              <PersonaAvatar
+                :personas="personas"
+                :active-persona="activePersona"
+                :status-persona="activePersona"
+                :status-persona-name="statusPersonaName"
+                active-fallback
+                size="sm"
+                class="mt-0.5"
+              />
+              <div class="min-w-0 rounded-2xl rounded-bl-sm border border-border bg-card px-4 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                <span class="animate-pulse">正在思考…</span>
+              </div>
             </div>
           </div>
         </div>
