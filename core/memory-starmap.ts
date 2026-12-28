@@ -922,7 +922,7 @@ export class MemoryStarmap {
       ...(conflict ? { conflict: true, baseText } : {}),
       gainsAccess: action === "share" ? members : action === "join" ? target.sessionIds : [],
       losesAccess: action === "unshare" ? members : action === "leave" ? target.sessionIds : [],
-      warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：请对照完整差异并重新载入最新正文；直接确认将被拒绝，避免旧稿覆盖新内容"
+      warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：本次确认已失效，草稿已保留；请点击「载入最新正文并重新编辑」，对照差异补回修改后再保存"
         : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
     };
     const ticket = this.remember(tab, action, target, versions, baseText);
@@ -948,7 +948,7 @@ export class MemoryStarmap {
           const now = await this.resolveLive([ref], CONSOLE_VIEWER);
           const currentText = String((now.get(this.nodeKey(ref.session, ref.record)) as any)?.text ?? "");
           if (currentText !== ticket.baseText)
-            throw Object.assign(Error("开始编辑后原记忆正文已被修改，请查看完整差异并重新确认"), { status: 409, retryable: true });
+            throw Object.assign(Error("开始编辑后原记忆正文已被修改，本次预览已失效，请载入最新正文并重新编辑（草稿仍保留）"), { status: 409, retryable: true });
         }
         const versions = await this.versionsFor(target, input?.mapId);
         if (!this.versionsMatch(ticket.versions, versions, ticket.action, target)) throw outdated();

@@ -279,7 +279,7 @@ function buildPreviewHtml(preview, names) {
   const spaces = (preview.affectedSpaces || []).map((s) => e(s.name)).join("、");
   const affected = (preview.affectedSessions || []).map((id) => e(names[id] || id)).join("、");
   const conflict = preview.conflict ? `<div class="starmap-conflict">
-    <p class="starmap-badge warn">编辑基线已过期：你开始编辑时的原文与其他窗口的写入不同，草稿已保留但直接确认会被拒绝</p>
+    <p class="starmap-badge warn">编辑基线已过期：开始编辑时的原文与其他窗口的写入不同。本次确认已失效，草稿已保留；请点「载入最新正文并重新编辑」，对照差异补回修改后再保存</p>
     <p class="muted" style="font-size:12px">${diffSummary(String(preview.baseText || ""), String(preview.oldText || ""))}</p>
     <p><strong>开始编辑时的原文（基线）</strong></p><pre style="white-space:pre-wrap;max-height:120px;overflow-y:auto">${e(preview.baseText || "")}</pre>
     <p><strong>当前最新正文（另一窗口已写入）</strong></p><pre style="white-space:pre-wrap;max-height:120px;overflow-y:auto">${e(preview.oldText || "")}</pre>
@@ -297,12 +297,40 @@ function buildPreviewHtml(preview, names) {
   </div>`;
 }
 
+/** Disable an invalidated confirm button; app.dialog re-enables it on submit errors, so call after that catch. */
+function disableConfirmSubmit() {
+  const btn = document.querySelector("#dialog-form [type=submit]");
+  if (btn) btn.disabled = true;
+}
+
+function bindReloadLatest(ctrl, input, draft) {
+  const reloadBtn = document.getElementById("starmap-reload-latest");
+  if (reloadBtn) reloadBtn.onclick = async () => {
+    activeConfirm?.invalidate();
+    await reloadOverview(ctrl);
+    showReviseDialog(ctrl, String(input.session || ""), String(input.record || ""), draft);
+  };
+}
+
+function ensureReloadLatest(ctrl, input, draft) {
+  if (document.getElementById("starmap-reload-latest")) return;
+  const host = document.querySelector(".starmap-preview");
+  if (!host) return;
+  const wrap = document.createElement("div");
+  wrap.className = "starmap-conflict";
+  wrap.innerHTML = `<p class="starmap-badge warn">当前预览已失效：草稿仍保留在下方，请载入最新正文并重新编辑后再保存。</p>
+    <button type="button" id="starmap-reload-latest" class="btn small">载入最新正文并重新编辑</button>`;
+  host.prepend(wrap);
+  bindReloadLatest(ctrl, input, draft);
+}
+
 /** Preview → one-time ticket → user-confirmed execution; every dismissal invalidates its own ticket. */
 async function confirmWithTicket(ctrl, title, input, label = "确认执行", danger = false, extra = {}) {
   const preview = await api("/api/memory/starmaps/preview", { ...input, ...extra, tab: ctrl.tab });
   const payload = { tab: ctrl.tab, ticket: preview.ticket, action: input.action, target: preview.target };
   const names = ctrl.overview?.sessionNames || {};
   const token = Symbol("starmap-confirm");
+  const draft = String(preview.proposedText ?? "");
   return new Promise((resolve, reject) => {
     let open = true;
     const invalidate = () => {
@@ -313,28 +341,34 @@ async function confirmWithTicket(ctrl, title, input, label = "确认执行", dan
       reject(Object.assign(Error("已取消"), { canceled: true }));
     };
     ctrl.app.dialog(title, buildPreviewHtml(preview, names), async () => {
-      if (activeConfirm?.token !== token) return;
-      open = false;
-      activeConfirm = null;
+      // Never return normally on a stale instance: app.dialog would close the dialog
+      // and discard the unsaved draft as if the action had succeeded.
+      if (activeConfirm?.token !== token)
+        throw Object.assign(Error("本次预览已失效，请重新打开修订框"), { stale: true });
       try {
         const res = await api("/api/memory/starmaps/confirm", payload);
+        open = false;
+        activeConfirm = null;
         await reloadOverview(ctrl);
         ctrl.app.toast(res.visualSync?.warnings?.length ? "已按你的确认执行（星图同步有警告，可重生成视图）" : "已按你的确认执行");
         resolve(res);
         return res;
       } catch (err) {
         ctrl.app.toast(err.message, true);
+        if (err?.status === 409) {
+          // The one-time ticket is already consumed: keep the dialog and draft,
+          // disable the invalid submit button after app.dialog's catch re-enables it.
+          setTimeout(() => {
+            disableConfirmSubmit();
+            ensureReloadLatest(ctrl, input, draft);
+          }, 0);
+        }
         reject(err);
         throw err;
       }
     }, label, danger);
     activeConfirm = { token, invalidate };
-    const reloadBtn = document.getElementById("starmap-reload-latest");
-    if (reloadBtn) reloadBtn.onclick = async () => {
-      invalidate();
-      await reloadOverview(ctrl);
-      showReviseDialog(ctrl, String(input.session || ""), String(input.record || ""));
-    };
+    bindReloadLatest(ctrl, input, draft);
   });
 }
 
@@ -506,11 +540,15 @@ async function handlePanelAction(ctrl, action, id) {
   }
 }
 
-function showReviseDialog(ctrl, session, record) {
+function showReviseDialog(ctrl, session, record, draft = "") {
   const entry = ctrl.overview?.entries?.find((x) => x.session === session && x.record === record);
   const original = entry?.text || "";
+  const keepDraft = draft && draft !== original
+    ? `<label>上次未保存草稿（可复制后手动合并）<textarea rows="3" readonly style="width:100%">${e(draft)}</textarea></label>`
+    : "";
   ctrl.app.dialog("修订原记忆正文（需确认）", `
     <p class="muted">此处修改的是主干长期记忆正文，不是星点标签。若该记录被日记引用，日记将按来源版本规则失效待重建。</p>
+    ${keepDraft}
     <label>原正文<textarea rows="3" readonly style="width:100%">${e(original || "（无法读取原文，请刷新）")}</textarea></label>
     <label>新正文（1–500字）<textarea name="text" rows="4" maxlength="500" required style="width:100%">${e(original)}</textarea></label>`,
   async (data) => {
