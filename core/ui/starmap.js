@@ -12,6 +12,7 @@ const PALETTE = ["#6cc8ff", "#9b8cff", "#63e2b7", "#ffca6c", "#ff8da1", "#7de3f0
 let activeController = null;
 let activeConfirm = null;
 let dialogHooksBound = null;
+let dialogGeneration = 0;
 let cssLoaded = false;
 
 /**
@@ -19,12 +20,15 @@ let cssLoaded = false;
  * Esc/native cancel, backdrop click via app.closeDialog) invalidates its one-time
  * confirmation ticket. Listening to the queued `close` event is avoided on purpose:
  * an old dialog's close event can arrive after a newer preview is shown.
+ * dialogGeneration also invalidates in-flight reloads so a late response can never
+ * reopen a superseded editor or overwrite a newer draft.
  */
 function bindDialogCancelHook(app) {
   if (dialogHooksBound === app) return;
   dialogHooksBound = app;
   const invalidateActive = () => {
     if (app.dialogBusy) return;
+    dialogGeneration++;
     activeConfirm?.invalidate();
   };
   const origCloseDialog = app.closeDialog.bind(app);
@@ -305,29 +309,64 @@ function disableConfirmSubmit() {
 
 function bindReloadLatest(ctrl, input, draft) {
   const reloadBtn = document.getElementById("starmap-reload-latest");
-  if (reloadBtn) reloadBtn.onclick = async () => {
+  if (!reloadBtn) return;
+  reloadBtn.onclick = async () => {
     activeConfirm?.invalidate();
-    await reloadOverview(ctrl);
-    showReviseDialog(ctrl, String(input.session || ""), String(input.record || ""), draft);
+    const generation = dialogGeneration;
+    try {
+      await loadOverviewData(ctrl);
+      if (ctrl.disposed || generation !== dialogGeneration) return;
+      renderPanel(ctrl);
+      draw(ctrl);
+      showReviseDialog(ctrl, String(input.session || ""), String(input.record || ""), draft);
+    } catch (err) {
+      if (!ctrl.disposed && generation === dialogGeneration) ctrl.app.toast(err.message, true);
+    }
   };
 }
 
-function ensureReloadLatest(ctrl, input, draft) {
-  if (document.getElementById("starmap-reload-latest")) return;
+/** Recover from a 409 on the same action; only revise reloads body text, other actions re-preview. */
+function ensureConflictRecovery(ctrl, input, draft, title, label, danger) {
+  if (document.getElementById("starmap-reload-latest") || document.getElementById("starmap-repreview")) return;
   const host = document.querySelector(".starmap-preview");
   if (!host) return;
   const wrap = document.createElement("div");
   wrap.className = "starmap-conflict";
-  wrap.innerHTML = `<p class="starmap-badge warn">当前预览已失效：草稿仍保留在下方，请载入最新正文并重新编辑后再保存。</p>
-    <button type="button" id="starmap-reload-latest" class="btn small">载入最新正文并重新编辑</button>`;
+  if (input.action === "revise") {
+    wrap.innerHTML = `<p class="starmap-badge warn">当前预览已失效：草稿仍保留在下方，请载入最新正文并重新编辑后再保存。</p>
+      <button type="button" id="starmap-reload-latest" class="btn small">载入最新正文并重新编辑</button>`;
+    host.prepend(wrap);
+    bindReloadLatest(ctrl, input, draft);
+    return;
+  }
+  wrap.innerHTML = `<p class="starmap-badge warn">共享范围已变化，当前预览已失效。请按最新共享范围重新预览确认，不会进入正文修订。</p>
+    <button type="button" id="starmap-repreview" class="btn small">重新预览当前操作</button>`;
   host.prepend(wrap);
-  bindReloadLatest(ctrl, input, draft);
+  document.getElementById("starmap-repreview").onclick = async () => {
+    activeConfirm?.invalidate();
+    const generation = dialogGeneration;
+    try {
+      await loadOverviewData(ctrl);
+      if (ctrl.disposed || generation !== dialogGeneration) return;
+      renderPanel(ctrl);
+      draw(ctrl);
+      ctrl.app.closeDialog();
+      await confirmWithTicket(ctrl, title, input, label, danger);
+    } catch (err) {
+      if (!ctrl.disposed && generation === dialogGeneration && !err?.canceled) ctrl.app.toast(err.message, true);
+    }
+  };
 }
 
 /** Preview → one-time ticket → user-confirmed execution; every dismissal invalidates its own ticket. */
 async function confirmWithTicket(ctrl, title, input, label = "确认执行", danger = false, extra = {}) {
+  const generation = ++dialogGeneration;
   const preview = await api("/api/memory/starmaps/preview", { ...input, ...extra, tab: ctrl.tab });
   const payload = { tab: ctrl.tab, ticket: preview.ticket, action: input.action, target: preview.target };
+  if (generation !== dialogGeneration) {
+    api("/api/memory/starmaps/cancel", payload).catch(() => {});
+    throw Object.assign(Error("已取消"), { canceled: true });
+  }
   const names = ctrl.overview?.sessionNames || {};
   const token = Symbol("starmap-confirm");
   const draft = String(preview.proposedText ?? "");
@@ -337,6 +376,7 @@ async function confirmWithTicket(ctrl, title, input, label = "确认执行", dan
       if (!open || activeConfirm?.token !== token) return;
       open = false;
       activeConfirm = null;
+      dialogGeneration++;
       api("/api/memory/starmaps/cancel", payload).catch(() => {});
       reject(Object.assign(Error("已取消"), { canceled: true }));
     };
@@ -360,7 +400,7 @@ async function confirmWithTicket(ctrl, title, input, label = "确认执行", dan
           // disable the invalid submit button after app.dialog's catch re-enables it.
           setTimeout(() => {
             disableConfirmSubmit();
-            ensureReloadLatest(ctrl, input, draft);
+            ensureConflictRecovery(ctrl, input, draft, title, label, danger);
           }, 0);
         }
         reject(err);
@@ -541,6 +581,7 @@ async function handlePanelAction(ctrl, action, id) {
 }
 
 function showReviseDialog(ctrl, session, record, draft = "") {
+  dialogGeneration++;
   const entry = ctrl.overview?.entries?.find((x) => x.session === session && x.record === record);
   const original = entry?.text || "";
   const keepDraft = draft && draft !== original
