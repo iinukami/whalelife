@@ -444,14 +444,17 @@ function renderPanel(ctrl) {
         <p class="muted">成员会话（${(overview?.members || []).length}）：${(overview?.members || []).map((id) => e(overview.sessionNames[id] || id)).join("、") || "暂无"}</p>
       </div>
       <div class="starmap-list">
-        ${entries.map((row) => `<div class="starmap-list-row">
-          <div><span class="starmap-badge ${row.onMap ? "ok" : ""}">${row.onMap ? "图上可见" : "仅列表"}</span> <strong>${e(row.sessionName || row.session)}</strong> <small class="muted">${e(row.record)}</small></div>
-          <div class="starmap-list-text">${e(row.text ? String(row.text).slice(0, 180) : row.unauthorized ? "无权限查看正文" : "来源已不可用")}</div>
+        ${entries.map((row) => {
+          const invalid = !!row.missing;
+          return `<div class="starmap-list-row">
+          <div><span class="starmap-badge ${invalid ? "warn" : row.onMap ? "ok" : ""}">${invalid ? "引用失效" : row.onMap ? "图上可见" : "仅列表"}</span> <strong>${e(row.sessionName || row.session)}</strong> <small class="muted">${e(row.record)}</small></div>
+          <div class="starmap-list-text">${e(row.text ? String(row.text).slice(0, 180) : invalid ? "来源会话或原记忆已删除，正文不可读；该引用无法通过撤回校验，请在 memory/shared/spaces.json 中移除此引用，或恢复来源会话后再撤回" : row.unauthorized ? "无权限查看正文" : "来源已不可用")}</div>
           <div class="starmap-actions">
-            <button type="button" class="btn small danger" data-st-action="unshare-ref" data-st-id="${e(row.session)}|${e(row.record)}">确认撤回共享</button>
-            <button type="button" class="btn small" data-st-action="revise-ref" data-st-id="${e(row.session)}|${e(row.record)}">修订原记忆正文</button>
+            <button type="button" class="btn small danger" data-st-action="unshare-ref" data-st-id="${e(row.session)}|${e(row.record)}" ${invalid ? "disabled" : ""}>确认撤回共享</button>
+            <button type="button" class="btn small" data-st-action="revise-ref" data-st-id="${e(row.session)}|${e(row.record)}" ${invalid ? "disabled" : ""}>修订原记忆正文</button>
           </div>
-        </div>`).join("") || '<p class="muted">该空间暂无共享记录。</p>'}
+        </div>`;
+        }).join("") || '<p class="muted">该空间暂无共享记录。</p>'}
       </div>`;
     return;
   }
@@ -595,11 +598,22 @@ function showReviseDialog(ctrl, session, record, draft = "") {
   async (data) => {
     // Release the first dialog's busy lock so the confirmation preview can replace it.
     ctrl.app.dialogBusy = false;
+    // Lock input while the preview is in flight so later keystrokes cannot be silently dropped.
+    const box = document.querySelector("#dialog-form textarea[name=text]");
+    let note;
+    if (box) {
+      box.disabled = true;
+      note = document.createElement("p");
+      note.className = "muted";
+      note.textContent = "正在生成确认预览，编辑内容已暂时锁定；如需补改请取消后重新编辑。";
+      box.after(note);
+    }
     try {
       return await confirmWithTicket(ctrl, "确认修订原记忆", {
         action: "revise", session, record, text: data.get("text"),
       }, "预览并确认修订", false, { baseText: original });
     } catch (err) {
+      if (box?.isConnected) { box.disabled = false; note?.remove(); }
       if (err?.canceled) return;
       throw err;
     }
