@@ -78,6 +78,7 @@ export function diaryMaterial(entries: any[], zone: string) {
 }
 
 type ContextMaterial = {
+  historyLabels?: Set<string>;
   chatReceivedAt?: string;
   localUpdatedAt?: string;
   persona: any; facts: string[]; origin: any; zone: string; engine: boolean; local: string;
@@ -158,7 +159,7 @@ export function contextFrame(options: ContextMaterial, rows: any[], reference: H
   const plain = layout === "glm" && options.chatReceivedAt && !reference && !options.diaries?.length &&
       isGLM53Flash(options.persona.provider)
     ? glmChatHistory(rows, options.zone, options.origin, options.chatReceivedAt) : undefined;
-  const history = plain?.history ?? renderHistory(rows, options.zone, reference);
+  const history = plain?.history ?? renderHistory(rows, options.zone, reference, options.historyLabels);
   // Share the layout, not provider-specific reasoning or tool-call signatures.
   const nativeClaude = usesNativeClaude(options.persona?.provider);
   const standardReference = layout === "standard" && !nativeClaude;
@@ -231,7 +232,8 @@ export function contextFrame(options: ContextMaterial, rows: any[], reference: H
     if (typeof reference !== "object" || reference.quoteAll || layout !== "stable" || volatileStart === undefined ||
         !history.some(row => row.role === "assistant")) return;
     const fallback = { ...reference, quoteAll: true } as const;
-    sequence.splice(volatileStart - history.length, history.length, ...renderHistory(rows, options.zone, fallback));
+    options.historyLabels?.clear();
+    sequence.splice(volatileStart - history.length, history.length, ...renderHistory(rows, options.zone, fallback, options.historyLabels));
     return fallback;
   };
   return { messages, refreshTime, markSent, volatileStart, quoteRejectedHistory };

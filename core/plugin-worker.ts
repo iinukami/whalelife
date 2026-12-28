@@ -11,7 +11,7 @@ import { PluginRPC } from "./plugin-rpc.ts";
 import { createPluginHttpServer } from "./plugin-http-bridge.ts";
 import { inspectDeliveryBatch } from "./channel-inspection.ts";
 import { guardContextRun, readContextProvider } from "./session-context-provider.ts";
-import type { DeliveryReference, SessionContextInput, SessionContextProvider } from "./plugin-api.ts";
+import type { ChannelInputOptions, ChannelProgressEvent, DeliveryReference, SessionContextInput, SessionContextProvider } from "./plugin-api.ts";
 
 const { port, wake } = workerData;
 const send = (packet: any) => port.postMessage(packet);
@@ -24,6 +24,35 @@ process.on("uncaughtException", fault); process.on("unhandledRejection", fault);
 const cleanups = new Set<() => any>();
 let http: Awaited<ReturnType<typeof createPluginHttpServer>> | undefined;
 let stopping = false;
+
+// Never let a display-only callback send its return value or raw error across
+// RPC, or let its unresolved promise trip the worker's general RPC deadline.
+function guardProgress(handle: any) {
+  if (handle.supportsProgress !== true) return handle;
+  for (const method of ["receive", "openTurn"]) {
+    const invoke = handle[method];
+    if (typeof invoke !== "function") continue;
+    handle[method] = (message: unknown, options?: ChannelInputOptions) => {
+      const display = options?.onProgress;
+      if (typeof display !== "function") return invoke(message, options);
+      const onProgress = (events: ChannelProgressEvent[]) => {
+        const failed = () => Error("渠道进度展示已停止");
+        try {
+          const value = display(events);
+          if (!value || typeof value.then !== "function") return;
+          return new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(failed()), Math.min(1000, peer.timeout / 2)).unref();
+            void Promise.resolve(value).then(() => { clearTimeout(timer); resolve(); },
+              () => { clearTimeout(timer); reject(failed()); });
+          });
+        } catch { throw failed(); }
+      };
+      return invoke(message, { signal: options?.signal, includeReasoning: options?.includeReasoning, onProgress });
+    };
+  }
+  return handle;
+}
+
 function heartbeat() {
   // Synchronous RPC waits can already have sent a pulse since the last timer.
   if (!stopping) setTimeout(heartbeat, Math.ceil(peer.pulse())).unref();
@@ -50,8 +79,8 @@ peer.bind("entry", {
       const register = (adapter: any) => {
         const describeImages = typeof adapter?.describeImages === "function" && adapter.describeImages.bind(adapter);
         const describeDeliveries = typeof adapter?.describeDeliveries === "function" && adapter.describeDeliveries.bind(adapter);
-        if (!describeImages && !describeDeliveries) return service.register(adapter);
-        return service.register({
+        if (!describeImages && !describeDeliveries) return guardProgress(service.register(adapter));
+        return guardProgress(service.register({
           ...adapter, id: adapter.id, name: adapter.name, account: adapter.account,
           persona: adapter.persona, personaMode: adapter.personaMode, permission: adapter.permission,
           receiveReplyReasoning: adapter.receiveReplyReasoning,
@@ -60,7 +89,7 @@ peer.bind("entry", {
           // Settle the RPC on cancellation even when an optional lookup ignores its signal.
           ...(describeDeliveries && { describeDeliveries: (entries: DeliveryReference[], options: { signal: AbortSignal }) =>
             inspectDeliveryBatch(describeDeliveries, entries, options.signal) }),
-        });
+        }));
       };
       const facade = new Proxy(service, { get(target, key) {
         if (name === "sessions" && key === "registerContextProvider") return registerContextProvider;
@@ -170,10 +199,12 @@ peer.bind("entry", {
     // The relay heartbeat and the HTTP watchdog use unref'ed timeouts.
     // This is an extra guard, not proof that arbitrary private work is idle.
     const resources = process.getActiveResourcesInfo();
-    if (resources.some(name => ["FSEventWrap", "StatWatcher", "ProcessWrap", "Worker"].includes(name)) ||
+    if (resources.some(name => ["FSEventWrap", "StatWatcher", "Worker"].includes(name)) ||
         resources.filter(name => name === "TCPServerWrap").length > 1) return "resident";
+    // A child process means work is in flight, not that the plugin must stay resident forever:
+    // judging it busy keeps it awake while the child lives and lets it sleep once the child exits.
     return resources.some(name =>
-      ["Timeout", "Immediate", "TCPSocketWrap", "UDPSocketWrap"].includes(name))
+      ["Timeout", "Immediate", "TCPSocketWrap", "UDPSocketWrap", "ProcessWrap"].includes(name))
       ? "busy" : "ready";
   },
   async stop() {

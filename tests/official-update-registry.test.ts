@@ -26,6 +26,14 @@ test("runtime paths remain scoped to the exact official release and historical r
   assert.equal(previous.recognitionOnly, true);
   assert.ok(!Object.hasOwn(shipped, "runtimePaths"));
   assert.deepEqual(resolve({...row, runtimePaths:[]})[0].runtimePaths, []);
+  const webView2DataDirs = ["desktop/Widget.exe.WebView2"];
+  for (const review of [row, historical]) {
+    const output = resolve({...review,webView2DataDirs})[0];
+    assert.deepEqual(output.webView2DataDirs, webView2DataDirs);
+    assert.notEqual(output.webView2DataDirs, webView2DataDirs);
+    assert.throws(() => resolve({...review, runtimePaths:webView2DataDirs}), /runtimePaths/);
+    assert.throws(() => resolve({...review, webView2DataDirs:["desktop/Widget.exe"]}), /webView2DataDirs/);
+  }
   assert.throws(() => officialUpdateEntries({schemaVersion:1, plugins:[{...published, runtimePaths}]}, [local]), /runtimePaths/);
   for (const invalid of [null, "shots", ["*"], ["../shots"], ["index.ts"], ["shots","shots"], ["prefs.json"]]) {
     for (const review of [row, historical]) assert.throws(() => resolve({...review, runtimePaths:invalid}), /runtimePaths|运行数据路径/);

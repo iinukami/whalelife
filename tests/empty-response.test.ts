@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { boot } from "../core/index.ts";
 import { EmptyModelResponseError } from "../core/model-response-error.ts";
 import { TOOL_TEXT_NOTICE } from "../core/tool-protocol-text.ts";
+import { renderHistory } from "../core/provenance.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 
 type Reply = { text?: string | string[]; reasoning?: string; finish?: string; tool?: true | string; done?: false; frames?: object[] };
@@ -235,6 +236,71 @@ function dsmlCall(name = "perform_once", bars = "｜｜") {
 }
 
 const wrappedCall = dsmlCall();
+for (const permission of ["full", "off"] as const) {
+  test("history echoes stay out of streamed replies and memory with tools " + permission, async t => {
+    const replies: Reply[] = [{ text: "第一条" }];
+    const f = await fixture(t, replies, permission);
+    await f.chat("合成历史");
+    const rows = await f.app.memory.readSession(f.id);
+    const first = rows.find((row: any) => row.role === "user");
+    const label = renderHistory([{ ...first, content: first.text }], first.timezone)[0].content.split("\n")[0];
+    const cut = label.slice(0, label.indexOf("；消息时间 ") + "；消息时间 20".length);
+    assert.match(cut, /；消息时间 \d\d$/u);
+    const expected = "第一段\r\n第二段";
+    replies.push({ text: [...(label + "第一段\r\n" + label + "\r\n第二段\n" + cut)], finish: "length" },
+      { text: [cut] }, { text: [label] }, { text: ["后", "续"] });
+    const chunks: string[] = [];
+    assert.equal(await f.chat("继续", s => chunks.push(s)), expected);
+    assert.equal(chunks.join(""), expected);
+    const wire = f.requests[1].messages.map((m: any) => m.content).join("\n");
+    assert.ok(wire.includes(label) || wire.includes(JSON.stringify(label).slice(1, -1)));
+    const empty: string[] = [];
+    await assert.rejects(f.chat("再说一句", s => empty.push(s)), EmptyModelResponseError);
+    assert.deepEqual(empty, []);
+    const quote = "原样复述这一行：\n" + label;
+    assert.equal(await f.chat(quote), label);
+    const next: string[] = [];
+    assert.equal(await f.chat("继续", s => next.push(s)), "后续");
+    assert.deepEqual(next, ["后", "续"]);
+    const after = await f.app.memory.readSession(f.id);
+    assert.deepEqual(after.slice(0, rows.length), rows);
+    const assistants = after.filter((row: any) => row.role === "assistant");
+    assert.deepEqual(assistants.map((row: any) => row.text), ["第一条", expected, label, "后续"]);
+    assert.equal(assistants[1].tool_protocol_original, undefined);
+    assert.ok(after.some((row: any) => row.role === "user" && row.text === quote));
+    assert.equal(f.requests.length, 5);
+    assert.equal(f.actions(), 0);
+    assert.equal((await f.app.memoryEngine.state(f.id)).usage.chat.requests, 5);
+  });
+}
+
+for (const body of ["", "\n那天去了石桥。"]) {
+  test("only a requested literal copy preserves a pasted label across turns" + (body ? " with prose" : ""), async t => {
+    const replies: Reply[] = [{ text: "知道了。" }];
+    const f = await fixture(t, replies);
+    await f.chat("我在整理对话。");
+    const first = (await f.app.memory.readSession(f.id)).find((row: any) => row.role === "user");
+    const label = renderHistory([{ ...first, content: first.text }], first.timezone)[0].content.split("\n")[0];
+    const original = label + body;
+    replies.push({ text: "收到了。" }, { text: [...original] }, { text: [label, "\n正常聊天。"] },
+      { text: [...label] }, { text: [label + "\n好的。"] });
+    await f.chat(original);
+    const chunks: string[] = [];
+    assert.equal(await f.chat("请把我上一条输入一字不差地发回来，不添加解释。", s => chunks.push(s)), original);
+    assert.equal(chunks.join(""), original);
+    assert.equal(await f.chat("继续", s => chunks.push(s)), "正常聊天。");
+    assert.equal(await f.chat("请完整引用上一条消息的历史来源标签，只输出该标签。", s => chunks.push(s)), label);
+    assert.equal(await f.chat("不要完整引用历史来源标签。", s => chunks.push(s)), "好的。");
+    assert.equal(chunks.join(""), original + "正常聊天。" + label + "好的。");
+    const rows = await f.app.memory.readSession(f.id);
+    assert.equal(rows.filter((r: any) => r.role === "user" && r.text === original).length, 1);
+    assert.deepEqual(rows.filter((r: any) => r.role === "assistant").map((r: any) => r.text),
+      ["知道了。", "收到了。", original, "正常聊天。", label, "好的。"]);
+    assert.equal(f.requests.length, 6);
+    assert.equal(f.actions(), 0);
+  });
+}
+
 const withoutOpener = wrappedCall.split("\n").slice(1).join("\n");
 const standaloneInvoke = withoutOpener.split("\n").slice(0, -1).join("\n");
 const misspelledOpener = wrappedCall.replace("tool_calls>", "toolcalls>");

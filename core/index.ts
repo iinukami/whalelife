@@ -21,7 +21,7 @@ import { Sessions } from "./session.ts";
 import { Channels } from "./channels.ts";
 import { startWeb } from "./web.ts";
 import { ModelConfig, resolveModel } from "./model-config.ts";
-import { PersonaFiles } from "./persona-config.ts";
+import { checkManagedPrompt, managedPersonaFile, PersonaFiles } from "./persona-config.ts";
 import { MemoryEngine } from "./memory-engine.ts";
 import { registerMemoryTools } from "./memory-tools.ts";
 import { MemoryStarmap } from "./memory-starmap.ts";
@@ -111,8 +111,23 @@ async function initialize(
   const memoryEngine = new MemoryEngine(memory, config.memory);
   (memory as any).engine = memoryEngine;
   const pendingDiaries = await memoryEngine.recoverSummaries();
+  const ready = new Set<string>();
   for (const [id, p] of Object.entries<any>(config.personas)) {
     const file = resolve(root, p.file);
+    // Created/imported prompts already existed when their registrations were published.
+    // Never synthesize a replacement after an incomplete copy.
+    if (p.file === managedPersonaFile(id, config.memory.root)) {
+      try {
+        await checkManagedPrompt(root, p.file);
+      } catch (error: any) {
+        if (error.code === "ENOENT") logger.warn("缺少自定义人格文件，请从原实例或备份恢复", { id, file: p.file });
+        else logger.warn("自定义人格暂不可用，请检查文件类型和读取权限", { id, file: p.file, error });
+        continue;
+      }
+      ready.add(id);
+      logger.info("人格就绪", { id });
+      continue;
+    }
     await mkdir(dirname(file), { recursive: true });
     try {
       await writeFile(
@@ -125,6 +140,7 @@ async function initialize(
     }
     logger.info("人格就绪", { id });
   }
+  if (!trial) await modelConfig.migratePersonaPaths(ready);
   const llm = new LLM(logger, config.providers, (id) =>
       resolveModel(config, id),
     ),

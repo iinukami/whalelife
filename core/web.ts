@@ -8,6 +8,7 @@ import { clock, timezone } from "./time.ts";
 import { mkdir, open, readFile, realpath, rm } from "node:fs/promises";
 import { resolve as resolvePath, relative as relativePath, sep as pathSep } from "node:path";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { WebSocketServer, WebSocket } from "ws";
 import { Channels, type ChannelDeliveryRef } from "./channels.ts";
 import { TurnInput } from "./turn-input.ts";
@@ -176,6 +177,11 @@ export async function startWeb(config: any, services: any, runtime: any) {
   }
   const register = (method: string, path: string, handler: any) => routes.register("", lifetime.signal, method, path, handler);
   const assets = new Set([
+    "console.js",
+    "style.css",
+    "theme-init.js",
+    "plugin-base.css",
+    "plugin-theme.js",
     "styles.css",
     "models.css",
     "app.js",
@@ -206,6 +212,16 @@ export async function startWeb(config: any, services: any, runtime: any) {
   const loginToken = (req: IncomingMessage) =>
     (req.headers.cookie ?? "").match(/(?:^|; )whale=([a-f0-9]+)/)?.[1] ?? "";
   const authorized = (req: IncomingMessage) => tokens.has(loginToken(req));
+  // 人格/商店的写接口只接受来自控制台页面的请求；新旧两个入口都在白名单内。
+  const isConsolePage = (referer: string | undefined, origin: string | undefined) => {
+    if (!origin || !referer) return false;
+    try {
+      const url = new URL(referer);
+      return url.origin === origin && (url.pathname === "/" || url.pathname === "/new" || url.pathname === "/new/");
+    } catch {
+      return false;
+    }
+  };
   const body = async (req: any, limit = 65536) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -276,7 +292,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
         res.end(await readFile(new URL("./ui/" + asset, import.meta.url)));
         return;
       }
-      if (req.method === "GET" && req.url === "/") {
+      if (req.method === "GET" && (pathname === "/" || pathname === "/new" || pathname === "/new/")) {
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
@@ -284,7 +300,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
           "Content-Security-Policy":
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://raw.githubusercontent.com/iinukami/whalelife/main/market/assets/community-icons/; connect-src 'self' https://raw.githubusercontent.com/iinukami/whalelife/main/market/catalog.json; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         });
-        let html = await readFile(new URL("./ui/index.html", import.meta.url), "utf8");
+        // 默认 / 仍是旧版控制台；新版 Vue 控制台只从 /new 进入，可随时切回。
+        let html = await readFile(new URL(pathname === "/" ? "./ui/index.html" : "./ui/console.html", import.meta.url), "utf8");
         // HTTP on a LAN does not necessarily carry Fetch Metadata headers.
         const dest = req.headers["sec-fetch-dest"], mode = req.headers["sec-fetch-mode"];
         if (req.headers.accept?.includes("text/html") && ((dest === "document" && mode === "navigate") ||
@@ -325,7 +342,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
           (pathname === "/api/marketplace/settings" || pathname === "/api/marketplace/decide")) {
         const { origin, referer } = req.headers;
         const site = req.headers["sec-fetch-site"], dest = req.headers["sec-fetch-dest"];
-        if (!origin || referer !== origin + "/" || (site && site !== "same-origin") || (dest && dest !== "empty") ||
+        if (!origin || !isConsolePage(referer, origin) || (site && site !== "same-origin") || (dest && dest !== "empty") ||
             req.headers["content-type"]?.split(";")[0].trim() !== "application/json")
           return send(403, { error: "请从主干控制台处理商店申请。" });
         const { tab, ...input } = (await body(req, 4096)) ?? {};
@@ -341,7 +358,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
       if (pathname === "/api/persona/transfer" && req.method === "POST") {
         const { origin, referer } = req.headers;
         const site = req.headers["sec-fetch-site"], dest = req.headers["sec-fetch-dest"];
-        if (!origin || referer !== origin + "/" || (site && site !== "same-origin") || (dest && dest !== "empty") ||
+        if (!origin || !isConsolePage(referer, origin) || (site && site !== "same-origin") || (dest && dest !== "empty") ||
             req.headers["content-type"]?.split(";")[0] !== "application/json")
           return send(403, { error: "请从主干控制台发起人格操作" });
         const stop = new AbortController();
@@ -461,14 +478,37 @@ export async function startWeb(config: any, services: any, runtime: any) {
         if (!input || typeof input.revision !== "string" || typeof input.enabled !== "boolean" ||
             !Number.isSafeInteger(input.idleMinutes) || !Array.isArray(input.alwaysOn) ||
             !input.alwaysOn.every(validPluginId) ||
-            Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "alwaysOn", "idleMinutesByPlugin"].includes(key)))
+            (input.idleSeconds !== undefined && input.idleSeconds !== null &&
+              (!Number.isSafeInteger(input.idleSeconds) || input.idleSeconds < 1 || input.idleSeconds > 86400)) ||
+            Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin", "idleSecondsByPlugin"].includes(key)))
           return send(400, { error: "插件休眠设置格式无效。" });
-        // 单插件闲置时间可以不传（老页面）：沿用现存的覆盖，不清空；形状和数值由同一份 normalize 校验。
+        // 旧页面（请求里不带秒级字段，或无点名单插件秒）分不清「只切开关」和「改了时间」：跟现存配置
+        // 对得上的那一处保留原来的秒数（只切开关、改常驻都不算改时间）；改过分钟、改过档位或移除了覆盖，
+        // 那一处秒数作废、按新选择生效。新版页面会带 idleSeconds（null = 回到分钟）与 idleSecondsByPlugin。
+        // 单插件闲置时间可以不传（更老的页面）：沿用现存的覆盖，不清空；形状和数值由同一份 normalize 校验。
+        const submitted = input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin;
+        // 全局秒级阈值：带了就按它（null 清除）；没带时全局分钟没改就保留现存的秒数，改了分钟就作废。
+        const idleSeconds: number | undefined = input.idleSeconds !== undefined
+          ? (input.idleSeconds === null ? undefined : input.idleSeconds as number)
+          : (input.idleMinutes === current.idleMinutes ? current.idleSeconds : undefined);
+        // 单插件秒数：带了 idleSecondsByPlugin 就按它；没带就从现存的沿用，且只留那一处没被改过的。
+        let idleSecondsByPlugin: Record<string, number>;
+        if (input.idleSecondsByPlugin !== undefined) idleSecondsByPlugin = input.idleSecondsByPlugin;
+        else {
+          idleSecondsByPlugin = {};
+          for (const [id, seconds] of Object.entries(current.idleSecondsByPlugin ?? {})) {
+            const before = (current.idleMinutesByPlugin as Record<string, unknown> | undefined)?.[id];
+            const after = (submitted as Record<string, unknown> | undefined)?.[id];
+            if (isDeepStrictEqual(after, before)) idleSecondsByPlugin[id] = seconds as number;
+          }
+        }
         let settings;
         try {
           settings = normalizeHibernation({ enabled: input.enabled, idleMinutes: input.idleMinutes,
+            ...(idleSeconds === undefined ? {} : { idleSeconds }),
             alwaysOn: input.alwaysOn,
-            idleMinutesByPlugin: input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin });
+            idleMinutesByPlugin: submitted,
+            idleSecondsByPlugin });
         } catch (error) {
           return send(400, { error: (error as Error).message });
         }
@@ -480,9 +520,10 @@ export async function startWeb(config: any, services: any, runtime: any) {
           for (const plugin of runtime.list()) if (!plugin.builtin) allowed.add(plugin.id);
           for (const id of input.alwaysOn) if (!allowed.has(id))
             return send(404, { error: "找不到已安装的扩展插件：" + id.slice(0, 80) });
-          const known = new Set(Object.keys(current.idleMinutesByPlugin));
-          for (const id of Object.keys(settings.idleMinutesByPlugin)) if (!allowed.has(id) && !known.has(id))
-            return send(404, { error: "找不到已安装的扩展插件：" + id.slice(0, 80) });
+          const known = new Set([...Object.keys(current.idleMinutesByPlugin), ...Object.keys(current.idleSecondsByPlugin ?? {})]);
+          for (const id of new Set([...Object.keys(settings.idleMinutesByPlugin), ...Object.keys(settings.idleSecondsByPlugin ?? {})]))
+            if (!allowed.has(id) && !known.has(id))
+              return send(404, { error: "找不到已安装的扩展插件：" + id.slice(0, 80) });
           const saved = await services.modelConfig.setPluginHibernationSettings(input.revision, settings);
           const { revision: _revision, ...savedSettings } = saved;
           await runtime.setHibernation(savedSettings);
@@ -711,6 +752,12 @@ export async function startWeb(config: any, services: any, runtime: any) {
           );
         }
       }
+      if (req.method === "GET" && memoryUrl.pathname === "/api/memory/knowledge/record") {
+        const params = memoryUrl.searchParams;
+        return send(200, await services.memoryEngine.inspectRecord(
+          params.get("id"), params.get("source_session"), params.get("record_id"), params.get("record_revision"),
+        ));
+      }
       if (memoryUrl.pathname === "/api/memory/knowledge") {
         if (req.method === "GET")
           return send(
@@ -735,6 +782,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
               input.record_id,
               input.action,
               input.space_id,
+              // Keep an explicit preview even when an older page omitted both fields.
+              { source_session: input.source_session, record_revision: input.record_revision },
             ),
           );
         }

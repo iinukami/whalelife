@@ -8,8 +8,34 @@ import { glmRateLimitReason } from "./glm-compat.ts";
 import { claudeModelListHeaders } from "./claude-compat.ts";
 import { cacheUsage, reportedUsageCost } from "./model-usage.ts";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { Diagnostics } from "./diagnostics.ts";
 import { DIARY_TIMEOUT, DIARY_TIMEOUT_SECONDS, startDiaryTimeout, type DiaryTimeoutPhase } from "./diary-timeout.ts";
+
+/** OpenCode Go requires client traffic to identify itself instead of using a generic SDK name. */
+const opencodeUserAgent = (() => {
+  try {
+    const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))?.version;
+    return typeof version === "string" && version ? "whalelife/" + version : "whalelife";
+  } catch {
+    // Header identity must never turn a working request into a failed one.
+    return "whalelife";
+  }
+})();
+/**
+ * Conversation calls forward their own session id. Probes and maintenance calls
+ * have no conversation to name, so they share this process-stable id: routing
+ * stays stable without widening their signatures, at the cost of sharing one id
+ * between unrelated probe requests.
+ */
+const opencodeSessionFallback = randomUUID();
+
+/** OpenCode Go is served under /inference/go/ on opencode.ai and its subdomains only. */
+function isOpencodeGoUrl(url: URL) {
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (host !== "opencode.ai" && !host.endsWith(".opencode.ai")) return false;
+  return url.pathname === "/inference/go" || url.pathname.startsWith("/inference/go/");
+}
 
 export type ModelResponseTrace = {
   emit(kind: string, data: any): void;
@@ -330,6 +356,7 @@ export async function withModelResponse<T>(
   diagnostics?: Diagnostics,
   privateChannelImages = false,
   diaryTimeout?: typeof DIARY_TIMEOUT,
+  sessionId?: string,
 ): Promise<T> {
   let capture: ReturnType<typeof requestCapture>;
   try { capture = requestCapture(diagnostics, provider, endpoint, privateChannelImages); } catch { /* Optional observer setup is best effort. */ }
@@ -357,6 +384,7 @@ export async function withModelResponse<T>(
   const dispatcher = proxy
     ? new ProxyAgent({ uri: proxy, proxyTunnel: true })
     : undefined;
+  const address = provider.base_url.replace(/\/+$/, "") + endpoint;
   const diary = diaryTimeout === DIARY_TIMEOUT ? startDiaryTimeout(phase => new DiaryTimeoutError(phase)) : undefined;
   const timeout = diary?.signal ?? AbortSignal.timeout(seconds * 1000);
   const signal = externalSignal
@@ -377,6 +405,13 @@ export async function withModelResponse<T>(
     ...claudeModelListHeaders(provider, endpoint),
   };
   if (provider.api_key) headers.Authorization = `Bearer ${provider.api_key}`;
+  if (isOpencodeGoUrl(url)) {
+    headers["User-Agent"] = opencodeUserAgent;
+    // OpenCode Go does not require the session header for embeddings (or decisions).
+    // Resolve the path actually requested so version-prefixed routes like /v1/embeddings are excluded too.
+    const path = URL.canParse(address) ? new URL(address).pathname.replace(/\/+$/, "") : "";
+    if (!path.endsWith("/embeddings")) headers["x-opencode-session"] = sessionId || opencodeSessionFallback;
+  }
   try {
     let response: Response, sentAt: number;
     try {
@@ -388,7 +423,6 @@ export async function withModelResponse<T>(
         signal,
         ...(dispatcher ? { dispatcher } : {}),
       };
-      const address = provider.base_url.replace(/\/+$/, "") + endpoint;
       capture?.prepared(address, init);
       capture?.transport();
       sentAt = performance.now();

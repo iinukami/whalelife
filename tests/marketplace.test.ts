@@ -83,16 +83,20 @@ async function setup(t: TestContext) {
     }
     assert.fail("expected the authorized operation to complete");
   }
-  return { root, probe, api, set, post, view, decide, finish, ...catalog,
+  return { root, probe, api, set, post, view, decide, finish, origin: origin!, ...catalog,
     get app() { return app; }, async restart() { await app.close(); await start(); } };
 }
 
 test("default host approval binds a single decision to one plan, even for a full persona", async t => {
   const f = await setup(t);
   f.publish([f.plugin("notes"), f.plugin("declined")]);
-  assert.deepEqual((await f.view()).plugins, [
-    { id: "probe", name: "合成申请方", version: "1.0.0", install: false, update: false },
-  ]);
+  const firstView = (await f.view()).plugins;
+  assert.deepEqual(firstView.map((p: any) => ({
+    id: p.id, name: p.name, version: p.version, install: p.install, update: p.update,
+  })), [{ id: "probe", name: "合成申请方", version: "1.0.0", install: false, update: false }]);
+  assert.equal(typeof firstView[0].identity, "string");
+  assert.ok(firstView[0].identity.length > 0);
+
   assert.equal(f.downloads.length, 0);
   const first = await f.api().list({ query: "notes" });
   assert.equal(first.items[0].action, "install");
@@ -169,6 +173,16 @@ test("unknown fields, arbitrary sources, stale tabs, changed plugin code and rev
   await f.decide(pending.requestId, true);
   assert.equal((await f.api().status(pending.requestId)).status, "failed");
   assert.deepEqual(await readdir(join(f.root, "plugins")), ["probe"]);
+});
+
+test("new console entry referer is accepted for store writes, other paths remain forbidden", async t => {
+  const f = await setup(t);
+  f.publish([f.plugin("notes")]);
+  const revision = (await f.view()).revision;
+  const body = { revision, install: true, update: false, plugin: "probe", version: "1.0.0" };
+  await f.post("/settings", body, 200, f.origin + "/new");
+  const next = (await f.view()).revision;
+  await f.post("/settings", { ...body, revision: next }, 403, f.origin + "/new/other");
 });
 
 test("updating with a new dependency requires both permissions, and a stopped dependency always needs confirmation", async t => {

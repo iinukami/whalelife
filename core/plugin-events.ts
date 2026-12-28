@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import type { Logger } from "./logger.ts";
+import { inToolCall } from "./tool-caller.ts";
 
 export type EventHandler = (payload: any) => unknown | Promise<unknown>;
 /** Notifications run after their source operation, never inside its write lock. */
@@ -26,7 +27,8 @@ export class PluginEvents {
   private dispatch(name: string, fn: EventHandler, payload: any) {
     const copy = structuredClone(payload);
     const task = new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
-      if (this.listeners.get(name)?.has(fn)) await fn(copy);
+      // An observer starts its own work, even when a tool emitted the event.
+      if (this.listeners.get(name)?.has(fn)) await inToolCall(undefined, () => fn(copy));
     }).catch((error) => this.logger.error("插件事件处理失败", { event: name, error }));
     this.pending.add(task);
     void task.finally(() => this.pending.delete(task));

@@ -412,6 +412,20 @@ export type ChannelResult = {
   text?: string; error?: string; duplicate?: boolean; transient?: true;
 };
 export type ReceiveOptions = { signal?: AbortSignal };
+/** Ephemeral previews only. Only the adapter's send() is a delivery request. */
+export type ChannelProgressEvent =
+  | { type: "chunk"; round: number; text: string }
+  | { type: "reasoning"; round: number; text: string; replace?: true }
+  | { type: "tool"; round: number; stepId: string; name: string; label?: string;
+      status: "started" | "completed" | "failed" | "skipped" }
+  | { type: "reset" }
+  | { type: "end"; status: "completed" | "failed" | "cancelled" };
+export type ChannelInputOptions = ReceiveOptions & {
+  /** Ordered, coalesced previews for this one inbound request. Never replayed on retry. */
+  onProgress?: (events: ChannelProgressEvent[]) => void | Promise<void>;
+  /** Also requires the adapter and host to allow channel reasoning. */
+  includeReasoning?: boolean;
+};
 export type ChannelSendOptions = ReceiveOptions & {
   /** User-facing text for history only after complete delivery. Never used for transport or retries. */
   confirmedText?: string;
@@ -433,6 +447,8 @@ export interface ChannelTurn {
 export type SendMessage = { peer: string; messageId: string; text: string };
 export type RebindOptions = { expectedSessionId: string | null; sessionId?: string };
 export interface ChannelHandle {
+  /** Feature-detect before passing progress options to receive or openTurn. */
+  readonly supportsProgress?: true;
   readonly supportsSenderProfile?: true;
   /** Check before supplying images to receive, openTurn or append. */
   readonly supportsImageInput?: true;
@@ -440,8 +456,8 @@ export interface ChannelHandle {
   readonly supportsConfirmedText?: true;
   /** Read the effective persona ID without creating a session or binding a peer. */
   currentPersona?(): string;
-  receive(message: IncomingMessageData, options?: ReceiveOptions): Promise<ChannelResult>;
-  openTurn?(message: IncomingMessageData, options?: ReceiveOptions): Promise<ChannelTurn>;
+  receive(message: IncomingMessageData, options?: ChannelInputOptions): Promise<ChannelResult>;
+  openTurn?(message: IncomingMessageData, options?: ChannelInputOptions): Promise<ChannelTurn>;
   bind(peer: string, sessionId: string): Promise<string>;
   rebind(peer: string, options: RebindOptions): Promise<string>;
   retry(peer: string, messageId: string, options?: ReceiveOptions & { direction?: "in" | "out" }): Promise<ChannelResult>;

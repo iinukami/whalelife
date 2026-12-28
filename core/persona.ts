@@ -2,8 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readPersonaPrompt } from "./persona-config.ts";
 import { resolveChatModel } from "./model-config.ts";
 import { createHash } from "node:crypto";
 const revision = (id: string, prompt: string) => createHash("sha256").update(JSON.stringify([id, prompt])).digest("hex");
@@ -11,14 +10,14 @@ const revision = (id: string, prompt: string) => createHash("sha256").update(JSO
 export async function personaIdentity(root: string, config: any, id: string) {
   const item = config.personas[id];
   if (!item) throw Error("人格不存在");
-  const prompt = await readFile(resolve(root, item.file), "utf8");
+  const prompt = await readPersonaPrompt(root, config, id);
   return { persona_id: id, persona_name: item.name, persona_revision: revision(id, prompt) };
 }
 export async function persona(root: string, config: any, id: string) {
   const item = config.personas[id];
   if (!item) throw Error("人格不存在");
   const provider = resolveChatModel(config, id);
-  const prompt = await readFile(resolve(root, item.file), "utf8");
+  const prompt = await readPersonaPrompt(root, config, id);
   return {
     ...item,
     id,

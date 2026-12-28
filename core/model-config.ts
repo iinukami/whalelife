@@ -6,8 +6,9 @@ import type { CacheCostBaseline } from "./cache-advice.ts";
 import type { Diagnostics } from "./diagnostics.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { timezone } from "./time.ts";
+import { managedPersonaFile, readPersonaPrompt, relocatedPersonaFile } from "./persona-config.ts";
 import { readFileSync } from "node:fs";
-import { readFile, writeFile, rename, unlink, mkdir } from "node:fs/promises";
+import { readFile, writeFile, rename, unlink, mkdir, lstat } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Logger } from "./logger.ts";
@@ -404,7 +405,7 @@ function modelRecord(model: ModelDefinition) {
 }
 
 // The selected legacy provider is migrated explicitly; array order never selects a model.
-function normalize(config: any) {
+function normalize(config: any, root: string) {
   const legacy = Array.isArray(config.providers) ? config.providers : [];
   const migrating = !Array.isArray(config.models);
   const models: ModelDefinition[] = migrating
@@ -451,6 +452,14 @@ function normalize(config: any) {
     MODEL_ROLES.map((role) => [role, config.model_bindings?.[role] ?? null]),
   ) as any;
   const personas = structuredClone(config.personas ?? {});
+  const relocatedPersonas: string[] = [];
+  for (const [id, p] of Object.entries<any>(personas)) {
+    const local = relocatedPersonaFile(root, id, config.memory?.root, p.file);
+    if (local) {
+      p.file = local;
+      relocatedPersonas.push(id);
+    }
+  }
   if (migrating) {
     const selected = config.channels?.web?.persona;
     const chosen = legacyModel.get(personas[selected]?.provider) ?? null;
@@ -470,6 +479,7 @@ function normalize(config: any) {
     models,
     bindings,
     personas,
+    relocatedPersonas,
     activePersona: config.channels?.web?.persona,
     channelReasoningVisible: config.channel_reasoning_visible === true,
     openBrowserOnStart: config.web?.open_browser_on_start !== false,
@@ -549,6 +559,7 @@ type ConsoleAccessSettings = {
 
 export class ModelConfig {
   diagnostics?: Diagnostics;
+  private root: string;
   file: string;
   config: any;
   logger: Logger;
@@ -557,13 +568,35 @@ export class ModelConfig {
   queue: Promise<unknown> = Promise.resolve();
   private compatibilityRunning = false;
   constructor(root: string, config: any, logger: Logger) {
+    this.root = resolve(root);
     this.file = join(root, "config", "config.json");
     this.config = config;
     this.logger = logger;
     const raw = readFileSync(this.file, "utf8");
     this.revision = hash(raw);
-    this.source = normalize(parseConfig(raw));
+    this.source = normalize(parseConfig(raw), this.root);
     this.apply();
+  }
+  // The original launcher takes its backup from config.json, independently of the running host.
+  async migratePersonaPaths(ready: Set<string>) {
+    const ids = this.source.relocatedPersonas.filter((id: string) => ready.has(id));
+    if (!ids.length) return;
+    const expected = this.revision;
+    const raw = await readFile(this.file, "utf8");
+    if (hash(raw) !== expected) throw new ModelConfigError("迁移人格路径时配置已变化，请重新启动", 409);
+    const disk = parseConfig(raw);
+    for (const id of ids) disk.personas[id].file = this.source.personas[id].file;
+    try {
+      const config = await lstat(this.file);
+      if (!(await lstat(dirname(this.file))).isDirectory() || !config.isFile() || config.nlink !== 1) {
+        this.logger.warn("配置使用了链接，已在本次运行使用实例内人格，未自动改写配置。");
+        return;
+      }
+      await this.writeConfig(disk, expected, "自定义人格路径已改为相对路径");
+    } catch (error) {
+      if (error instanceof ModelConfigError) throw error;
+      this.logger.warn("已使用本实例的人格文件，路径未能保存。请检查配置文件权限后重启再更新本体。");
+    }
   }
   private protectKeys(providers: Array<{ api_key?: unknown }>) {
     for (const provider of providers)
@@ -589,7 +622,7 @@ export class ModelConfig {
   snapshot() {
     const raw = readFileSync(this.file, "utf8");
     if (hash(raw) !== this.revision) {
-      this.source = normalize(parseConfig(raw));
+      this.source = normalize(parseConfig(raw), this.root);
       this.revision = hash(raw);
       this.apply();
       this.logger.info("模型配置已从磁盘刷新");
@@ -798,13 +831,22 @@ export class ModelConfig {
       } catch (error) {
         throw new ModelConfigError((error as Error).message);
       }
-      // 旧版严格检查 hibernation 的键：这里只写它认识的三个；单插件闲置时间与它平级存放，旧版会忽略。
+      // 旧版严格检查 hibernation 的键：这里只写它认识的三个；秒级阈值与单插件闲置时间跟它平级存放，旧版会忽略。
       const runtime: Record<string, unknown> = disk.plugin_runtime && typeof disk.plugin_runtime === "object" && !Array.isArray(disk.plugin_runtime)
         ? { ...disk.plugin_runtime } : {};
       const stored = hibernationToRuntime(settings);
       runtime.hibernation = stored.hibernation;
+      if (stored.idleSeconds === undefined) {
+        delete runtime.idleSeconds;
+        delete runtime.idleSecondsCompatMinutes;
+      } else {
+        runtime.idleSeconds = stored.idleSeconds;
+        runtime.idleSecondsCompatMinutes = stored.idleSecondsCompatMinutes;
+      }
       if (stored.idleMinutesByPlugin) runtime.idleMinutesByPlugin = stored.idleMinutesByPlugin;
       else delete runtime.idleMinutesByPlugin;
+      if (stored.idleSecondsByPlugin) runtime.idleSecondsByPlugin = stored.idleSecondsByPlugin;
+      else delete runtime.idleSecondsByPlugin;
       disk.plugin_runtime = runtime;
     }).then(({ disk, revision }) => ({ revision, ...hibernationFromRuntime(disk.plugin_runtime) }));
   }
@@ -907,8 +949,7 @@ export class ModelConfig {
             Object.values<any>(channel?.accounts ?? {}).some(account => account?.persona === personaId))
           throw new ModelConfigError("仍有渠道指定了该人格，请先更换渠道的人格设置", 409);
       }
-      const file = resolve(dirname(this.file), "..", disk.personas[personaId].file);
-      if (hash(await readFile(file, "utf8")) !== revision) throw conflict();
+      if (hash(await readPersonaPrompt(this.root, this.config, personaId)) !== revision) throw conflict();
       delete disk.personas[personaId];
       return this.persist(disk, configRevision, "人格配置已删除", beforeCommit);
     });
@@ -955,7 +996,11 @@ export class ModelConfig {
       disk.providers = structuredClone(this.source.providers);
       disk.models = structuredClone(this.source.models);
       disk.model_bindings = { ...this.source.bindings };
+      const storedPersonas = disk.personas;
       disk.personas = structuredClone(this.source.personas);
+      // Do not rewrite unresolved legacy entries when saving an unrelated persona.
+      for (const id of this.source.relocatedPersonas)
+        if (id !== input.id) disk.personas[id].file = storedPersonas[id].file;
       const creating = input.id === undefined;
       const personaId = creating
         ? `persona_${randomUUID().replaceAll("-", "")}`
@@ -975,20 +1020,16 @@ export class ModelConfig {
       if (input.activate)
         resolveModel(this.config, selected ?? this.source.bindings.chat);
       const previous = disk.personas?.[personaId];
-      const file = creating
-        ? resolve(
-            dirname(this.file),
-            "..",
-            disk.memory?.root ?? "memory",
-            "personas",
-            personaId + ".md",
-          )
-        : resolve(dirname(this.file), "..", previous.file);
-      const original = creating ? null : await readFile(file, "utf8");
+      const storedFile = creating
+        ? managedPersonaFile(personaId, disk.memory?.root) ??
+          resolve(this.root, disk.memory?.root ?? "memory", "personas", personaId + ".md")
+        : previous.file;
+      const file = resolve(this.root, storedFile);
+      const original = creating ? null : await readPersonaPrompt(this.root, disk, personaId);
       if (!creating && hash(original!) !== input.revision) throw conflict();
       disk.personas ??= {};
       disk.personas[personaId] = {
-        ...(previous ?? { file, permission: "ask" }),
+        ...(previous ?? { file: storedFile, permission: "ask" }),
         name,
         model: selected,
       };
@@ -1011,7 +1052,7 @@ export class ModelConfig {
         });
         if (hash(await readFile(this.file, "utf8")) !== expected)
           throw conflict();
-        if (!creating && hash(await readFile(file, "utf8")) !== input.revision)
+        if (!creating && hash(await readPersonaPrompt(this.root, disk, personaId)) !== input.revision)
           throw conflict();
         guard?.();
         await rename(temp, file);
@@ -1024,7 +1065,7 @@ export class ModelConfig {
         // Roll back only our own prompt write if publishing configuration failed.
         if (
           promptWritten &&
-          hash(await readFile(file, "utf8")) === hash(input.prompt)
+          hash(await readPersonaPrompt(this.root, disk, personaId)) === hash(input.prompt)
         ) {
           if (creating) await unlink(file);
           else {
@@ -1038,7 +1079,7 @@ export class ModelConfig {
         await unlink(configTemp).catch(() => {});
       }
       this.revision = hash(content);
-      this.source = normalize(disk);
+      this.source = normalize(disk, this.root);
       this.apply();
       this.logger.info(creating ? "人格已创建" : "人格已保存", {
         persona: personaId,
@@ -1080,7 +1121,7 @@ export class ModelConfig {
     if (input.providers.length > 100 || input.models.length > 500)
       throw new ModelConfigError("提供商或模型数量过多");
     const disk = parseConfig(raw);
-    const previous = normalize(disk);
+    const previous = normalize(disk, this.root);
     const providerIds = new Set<string>();
     const providers: ProviderConfig[] = input.providers.map((p: any) => {
       const old = previous.providers.find((o) => o.id === p?.id);
@@ -1200,6 +1241,11 @@ export class ModelConfig {
     return this.persist(next, expectedRevision);
   }
   private async persist(next: any, expectedRevision: string, logMessage = "模型配置已保存", beforeCommit?: () => void) {
+    await this.writeConfig(next, expectedRevision, logMessage, beforeCommit);
+    return this.snapshot();
+  }
+  // Startup migrations must not require the editor to validate unrelated model parameters.
+  private async writeConfig(next: any, expectedRevision: string, logMessage: string, beforeCommit?: () => void) {
     const content = JSON.stringify(next, null, 2) + "\n";
     const temporary = `${this.file}.${randomUUID()}.tmp`;
     try {
@@ -1222,13 +1268,12 @@ export class ModelConfig {
       });
     }
     this.revision = hash(content);
-    this.source = normalize(next);
+    this.source = normalize(next, this.root);
     this.apply();
     this.logger.info(logMessage, {
       providers: this.source.providers.length,
       models: this.source.models.length,
     });
-    return this.snapshot();
   }
   private provider(providerId: string): ProviderConfig {
     const provider = this.config.providers.find(

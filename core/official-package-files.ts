@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGunzip } from "node:zlib";
 import { directoryAt, renameDirectory } from "./instance-directory.ts";
-import { MAX_MUTABLE_JSON_BYTES, mergeMutableJson, mutableJsonPaths, runtimePaths, validateMutableJson } from "./package-mutable-json.ts";
+import { isWebView2DataDir, MAX_MUTABLE_JSON_BYTES, mergeMutableJson, mutableJsonPaths, runtimePaths, validateMutableJson } from "./package-mutable-json.ts";
 import { recoverReplacementDirectories, replacementIdentity, replacementFormat, replacementName,
   retireReplacement, type ReplacementJournal } from "./plugin-replacement-recovery.ts";
 
@@ -203,6 +203,8 @@ function checkRuntimeInventory(inventory: Inventory, paths: readonly string[]) {
     inventory.runtimeNames = names;
   }
   for (const path of paths) {
+    if (isWebView2DataDir(path) && !inventory.byPath.has(path.slice(0, -".WebView2".length)))
+      throw new RuntimePathConflict("发行包缺少 WebView2 资料目录对应的程序：" + path);
     let prefix = "";
     for (const part of path.split("/")) {
       prefix = prefix ? prefix + "/" + part : part;
@@ -298,11 +300,16 @@ function subDirectory(path: string) {
 type RetainedPaths = { data: string[]; children: string[] };
 
 export async function verifyRuntimePath(file: string, deep = true): Promise<void> {
+  return verifyRuntimeNode(file, deep, isWebView2DataDir(basename(file)));
+}
+
+async function verifyRuntimeNode(file: string, deep: boolean, directoryOnly: boolean): Promise<void> {
   const info = await lstat(file);
+  if (directoryOnly && !info.isDirectory()) throw Error("WebView2 运行资料必须是普通目录：" + file);
   if (info.isSymbolicLink() || (!info.isDirectory() && (!info.isFile() || info.nlink !== 1)))
     throw Error("插件运行数据包含链接或特殊文件，已保留原文件：" + file);
   if (deep && info.isDirectory()) {
-    for (const name of await readdir(file)) await verifyRuntimePath(join(file, name));
+    for (const name of await readdir(file)) await verifyRuntimeNode(join(file, name), true, false);
   }
 }
 

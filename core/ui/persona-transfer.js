@@ -29,15 +29,39 @@ export function markPersonaEdit(app, id) {
     .catch(() => watcher.held.delete(id));
 }
 
-function watchEditors(app) {
+// 仅在已打开的控制台内存中接力新版的编辑保护。不同窗口可能同时刷新同一个人格。
+function trackReload(reloads, data) {
+  if (typeof data?.reload !== "string" || !/^[a-f0-9]{32}$/.test(data.reload)) return;
+  const token = data.reload;
+  if (data.resumed === true) { reloads.delete(token); return; }
+  if (!Array.isArray(data.ids) || !data.ids.every(id => typeof id === "string") || !Number.isFinite(data.until)) return;
+  const remaining = data.until - Date.now();
+  if (remaining <= 0 || remaining > 15000) return;
+  const entry = { ids: data.ids, until: data.until };
+  reloads.set(token, entry);
+  setTimeout(() => { if (reloads.get(token) === entry) reloads.delete(token); }, remaining);
+}
+
+function checkReload(app, id) {
+  for (const { ids, until } of watchers.get(app)?.reloads.values() ?? []) {
+    if (until > Date.now() && ids.includes(id)) throw Error("编辑此人格的窗口正在刷新，请稍后再试。");
+  }
+}
+
+export function watchEditors(app) {
   let watcher = watchers.get(app);
   if (!watcher) {
-    const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("whalelife.persona-edits") : null;
+    const reloads = new Map();
+    let channel = null;
+    try {
+      if (typeof BroadcastChannel === "function") channel = new BroadcastChannel("whalelife.persona-edits");
+    } catch { /* 存储被限制时仍可使用 Web Locks。 */ }
     channel?.addEventListener("message", ({ data }) => {
-      if (typeof data?.id === "string" && typeof data.check === "string" && app.state.personaDrafts[data.id]?.dirty)
+      trackReload(reloads, data);
+      if (typeof data?.id === "string" && typeof data.check === "string" && app.state.personaDrafts?.[data.id]?.dirty)
         channel.postMessage({ blocked: data.check });
     });
-    watcher = { channel, held: new Map() };
+    watcher = { channel, held: new Map(), reloads };
     watchers.set(app, watcher);
   }
   for (const [id, release] of watcher.held) if (!app.state.personaDrafts[id]?.dirty) {
@@ -48,6 +72,7 @@ function watchEditors(app) {
 }
 
 export async function checkPersonaEdits(app, id, revision) {
+  checkReload(app, id);
   const channel = watchers.get(app)?.channel;
   const draft = app.state.personaDrafts[id];
   if (draft?.dirty || app.state.personaSaving) throw Error(unsaved);
@@ -67,6 +92,7 @@ export async function checkPersonaEdits(app, id, revision) {
     } finally { channel.removeEventListener("message", receive); }
     if (blocked) throw Error(unsaved);
   } else throw Error("当前浏览器无法核对其他窗口的编辑状态，请更换浏览器后再试。");
+  checkReload(app, id);
   if (app.state.personaDrafts[id]?.dirty) throw Error(unsaved);
   return draft?.revision;
 }

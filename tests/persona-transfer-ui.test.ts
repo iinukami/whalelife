@@ -161,6 +161,20 @@ test("unsaved and stale drafts prevent previews, including another editor opened
   assert.ok(f.next.hidden);
 });
 
+test("legacy export honors an active reload notice from the other console", async t => {
+  const f = await fixture(t);
+  await f.open();
+  await f.direction.click();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+  const reload = "a".repeat(32);
+  f.channels[0].dispatchEvent(new MessageEvent("message", { data: { reload, ids: ["one"], until: 115000 } }));
+  await f.next.click();
+  assert.deepEqual(f.actions(), ["list"]);
+  assert.match(f.get(".form-error").textContent, /正在刷新/);
+  assert.equal(f.downloads.length, 0);
+  t.mock.timers.tick(15001);
+});
+
 test("LAN fallback checks other same-origin windows without passing private text", async t => {
   const f = await fixture(t, { locks: false });
   const peer = new BroadcastChannel(f.channels[0].name);

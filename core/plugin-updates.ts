@@ -12,7 +12,7 @@ import { compatibleHostFloor } from "./package-host-range.ts";
 type Entry = { id: string; repository: string };
 type Installed = { id: string; version?: string; builtin?: boolean; repository?: unknown };
 type Recognition = { plugins: { runtimeId: string; installedVersion: string | null; installed: boolean }[]; recognizedRuntimeIds: string[]; incomplete?: boolean };
-type Notice = Entry & { runtimeId: string; source: "official" | "community"; installedVersion: string; latestVersion: string; url: string };
+type Notice = Entry & { runtimeId: string; source: "official" | "community"; installedVersion: string; latestVersion: string; url: string; migratedFrom?: string };
 type Target = { version: string; url: string };
 type Metadata = Record<string, any>;
 type CommunityVersions = (reviews: ReviewedCommunityEntry[], ids: ReadonlySet<string>, registry?: Metadata | null) => Promise<Map<string, string>>;
@@ -91,7 +91,7 @@ export class PluginUpdates {
     if (!this.last) return { updates: [] };
     const updates = this.last.updates.filter(row => installed.some(plugin =>
       !plugin.builtin && plugin.id === row.runtimeId && plugin.version === row.installedVersion &&
-      (plugin.repository == null || repoPath(plugin.repository)?.toLowerCase() === repoPath(row.repository)?.toLowerCase())));
+      (plugin.repository == null || repoPath(plugin.repository)?.toLowerCase() === repoPath(row.migratedFrom ?? row.repository)?.toLowerCase())));
     if (this.last.key === installationKey(installed)) return { updates, checked: true, incomplete: this.last.incomplete };
     // An installed dependency may no longer satisfy a previously recommended community release.
     return { updates: updates.filter(row => row.source === "official") };
@@ -163,16 +163,23 @@ export class PluginUpdates {
         const reviews = result.reviews;
         const candidates = reviews.filter(entry => {
           const plugin = local.get(entry.id);
-          return plugin?.version && !reserved.has(entry.id) && (plugin.repository == null ||
-            repoPath(plugin.repository)?.toLowerCase() === repoPath(entry.repository)?.toLowerCase()) &&
-            entry.verifiedReleases?.some(release => newer(release.version, plugin.version!));
+          if (!plugin?.version || reserved.has(entry.id) ||
+              !entry.verifiedReleases?.some(release => newer(release.version, plugin.version!))) return false;
+          if (plugin.repository == null) return true;
+          const source = repoPath(plugin.repository)?.toLowerCase();
+          // Only shortlist matches here. The package manager still needs the installed receipt and files.
+          return source === repoPath(entry.repository)?.toLowerCase() || entry.repositoryMigrations?.some(m =>
+            m.version === plugin.version && repoPath(m.fromRepository)?.toLowerCase() === source);
         });
         if (!candidates.length) return;
         const targets = await this.communityVersions(reviews, new Set(candidates.map(entry => entry.id)), publicRegistry);
         for (const { id, repository } of candidates) {
           const version = targets.get(id), installedVersion = local.get(id)!.version!;
           if (!version || !newer(version, installedVersion)) continue;
+          const installedRepo = repoPath(local.get(id)!.repository);
           updates.push({ id, runtimeId: id, repository, source: "community", installedVersion, latestVersion: version,
+            ...(installedRepo && installedRepo.toLowerCase() !== repoPath(repository)?.toLowerCase()
+              ? {migratedFrom:"https://github.com/" + installedRepo} : {}),
             url: repository.replace(/\/$/, "") + "/releases/tag/v" + version });
         }
       } catch {

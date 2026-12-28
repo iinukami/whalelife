@@ -68,12 +68,7 @@ export class PluginProcess {
     this.child.on("message", (message: any) => {
       if ((message.type === "ready" || message.type === "pulse") &&
           Number.isSafeInteger(message.rssBytes) && message.rssBytes > 0) this.rssBytes = message.rssBytes;
-      if (message.type === "ready") {
-        // start() covers process creation. Monitor from worker readiness, before plugin import.
-        this.lastPulse = performance.now();
-        if (!this.watchdog) this.checkHeartbeat();
-        prepared();
-      }
+      if (message.type === "ready") prepared();
       else if (message.type === "pulse") this.lastPulse = performance.now();
       else if (message.type === "fatal") this.fault(Error(message.error));
       else { try { this.peer.receive(message); } catch (error: any) { this.fault(error); } }
@@ -117,11 +112,16 @@ export class PluginProcess {
   async start(directory: string) {
     let timer: NodeJS.Timeout | undefined;
     const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => { const error = Error("插件初始化超时，已切割"); this.fault(error); reject(error); }, this.options.startupTimeoutMs); });
-    try { return await Promise.race([(async () => {
-      await this.ready;
-      return this.peer.call("entry", "start", [this.peer.expose(this.peerObject()), directory]);
-    })(), deadline]); }
-    finally { clearTimeout(timer); }
+    try {
+      const result = await Promise.race([(async () => {
+        await this.ready;
+        return this.peer.call("entry", "start", [this.peer.expose(this.peerObject()), directory]);
+      })(), deadline]);
+      // Worker readiness precedes import and apply, which can block pulses during cold start.
+      this.lastPulse = performance.now();
+      if (!this.watchdog) this.checkHeartbeat();
+      return result;
+    } finally { clearTimeout(timer); }
   }
   private peerObject() {
     // Decoded back-references resolve to the original kernel in this peer.

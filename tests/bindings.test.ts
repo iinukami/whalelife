@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { temporaryDirectory } from "./temporary-directory.ts";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { Logger } from "../core/logger.ts";
 import { ModelConfig, resolveChatModel } from "../core/model-config.ts";
+import { PersonaFiles } from "../core/persona-config.ts";
 
 const { renderBindings, bindBindings } = await import(
   new URL("../core/ui/views.js", import.meta.url).href
@@ -189,8 +191,11 @@ async function withBindingForm(
   const nodes: any = {
     "#active-persona": { value: "whale" },
     "#active-persona-routing": { textContent: "" },
+    "#switch-new-console": {},
     "[type=submit]": { disabled: false },
     "#bindings-error": { textContent: "" },
+    "#channel-reasoning": { checked: !!app.state.config.channelReasoningVisible, disabled: false },
+    "#channel-reasoning-error": { textContent: "" },
     "#active-session": { value: app.state.session },
     "#apply-session": { disabled: true },
     "#new-session": {},
@@ -242,6 +247,39 @@ async function withBindingForm(
   }
 }
 
+test("使用配置在人格下方提供唯一的新版入口，重绘后仍检查草稿且不提交表单", async () => {
+  const app = uiFixture();
+  const html = renderBindings(app);
+  assert.equal(html.match(/id="switch-new-console"/g)?.length, 1);
+  assert.match(html, /class="bindings-side">[\s\S]*?<h2>人格配置<\/h2>[\s\S]*?<h2>控制台界面<\/h2>[\s\S]*?id="switch-new-console"[^>]*href="\/new">体验新版控制台/);
+  const switches: string[] = [];
+  let pending = false;
+  app.hasUnsentComposer = () => pending;
+  app.openNewConsole = () => switches.push("open");
+  app.confirmSwitchConsole = () => switches.push("confirm");
+  app.saveConfig = () => assert.fail("切版不应写入配置");
+  await withBindingForm(app, async (form, _values, nodes) => {
+    const link = nodes["#switch-new-console"];
+    let prevented = 0;
+    const click = { button: 0, preventDefault: () => prevented++ };
+    link.onclick(click);
+    assert.equal(prevented, 1);
+    assert.deepEqual(switches, ["open"]);
+    pending = true;
+    link.onclick({ ...click, ctrlKey: true });
+    link.onclick({ ...click, button: 1 });
+    assert.equal(prevented, 1);
+    assert.deepEqual(switches, ["open"]);
+    nodes["#switch-new-console"] = {};
+    bindBindings(app);
+    form.oninput();
+    nodes["#switch-new-console"].onclick(click);
+    assert.equal(prevented, 2);
+    assert.deepEqual(switches, ["open", "confirm"]);
+    assert.equal(app.bindingsDirty, true);
+  });
+});
+
 test("one bindings submit saves model and persona together while keeping the current session", async () => {
   const app = uiFixture();
   const events: string[] = [];
@@ -269,6 +307,22 @@ test("one bindings submit saves model and persona together while keeping the cur
   assert.equal(saved.activePersona, "helper");
   assert.equal(saved.bindings.chat, "chat-two");
   assert.equal(saved.personaModels.helper, "chat-one");
+});
+
+test("使用配置的旧表单不能借用后台同步的新版本覆盖另一窗口的选择", async () => {
+  const app = uiFixture();
+  let saves = 0;
+  app.saveConfig = async () => { saves++; };
+  await withBindingForm(app, async (form, values, nodes) => {
+    app.state.config = { ...app.state.config, revision: "revision-two", bindings: { chat: "chat-two" } };
+    values.set("activePersona", "helper");
+    form.oninput();
+    await form.onsubmit({ preventDefault() {} });
+    assert.equal(saves, 0);
+    assert.match(nodes["#bindings-error"].textContent, /配置已更新.*刷新/);
+    assert.equal(nodes["[type=submit]"].disabled, false);
+    assert.equal(app.state.config.bindings.chat, "chat-two");
+  });
 });
 
 test("current session changes only after explicit apply; rejected switches keep the previous session", async () => {
@@ -302,6 +356,28 @@ test("current session changes only after explicit apply; rejected switches keep 
     assert.equal(apply.disabled, true);
   });
   assert.doesNotMatch(renderBindings(app), /name="timezone"|id="timezone-options"/);
+});
+
+test("暂停自动跟随时可主动切回原会话，选择本身不提交", async () => {
+  const app = uiFixture();
+  app.state.session = "one";
+  app.sessionFollowPaused = true;
+  const switches: string[] = [];
+  app.toast = () => {};
+  app.useSession = async (id: string) => switches.push(id);
+  await withBindingForm(app, async (_form, _values, nodes) => {
+    const select = nodes["#active-session"], apply = nodes["#apply-session"];
+    assert.match(nodes["#session-switch-error"].textContent, /未发图片/);
+    assert.equal(select.value, "one");
+    assert.equal(apply.disabled, false);
+    select.value = "two";
+    select.onchange();
+    select.value = "one";
+    select.onchange();
+    assert.deepEqual(switches, []);
+    await apply.onclick();
+    assert.deepEqual(switches, ["one"]);
+  });
 });
 
 test("busy chat blocks persona changes even if a disabled selector is bypassed", async () => {
@@ -342,6 +418,481 @@ function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
+}
+
+for (const enabled of [true, false]) {
+  test("渠道思考保存期间重建页面，更新当前开关和表单版本，保留新选择 " + enabled, async t => {
+    const app = uiFixture(), reply = deferred<Response>(), requests: any[] = [];
+    app.state.config.channelReasoningVisible = !enabled;
+    const before = app.state.config;
+    const saved = { ...before, revision: "saved", channelReasoningVisible: enabled };
+    app.toast = () => {};
+    app.render = () => assert.fail("不能覆盖重建后用户选择的模型和人格");
+    const writes: any[] = [];
+    app.saveConfig = async (next: any) => { writes.push(next); };
+    t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+      requests.push([url, options?.body && JSON.parse(String(options.body))]);
+      return options?.body ? reply.promise : Response.json(saved);
+    });
+    await withBindingForm(app, async (_form, _values, original) => {
+      original["#channel-reasoning"].checked = enabled;
+      const pending = original["#channel-reasoning"].onchange();
+      app.state.config = structuredClone(before); // 切回页面时读取发生在写入之前
+      await withBindingForm(app, async (form, values, nodes) => {
+        const toggle = nodes["#channel-reasoning"];
+        assert.equal(toggle.disabled, true);
+        assert.equal(toggle.checked, enabled);
+        values.set("binding_chat", "chat-two");
+        values.set("activePersona", "helper");
+        form.oninput();
+        reply.resolve(Response.json(saved));
+        await pending;
+        assert.equal(toggle.disabled, false);
+        assert.equal(toggle.checked, enabled);
+        assert.equal(app.bindingsDirty, true);
+        await form.onsubmit({ preventDefault() {} });
+        assert.equal(writes.length, 1);
+        assert.equal(writes[0].revision, "saved");
+        assert.equal(writes[0].bindings.chat, "chat-two");
+        assert.equal(writes[0].activePersona, "helper");
+      });
+    });
+    assert.deepEqual(requests.filter(([, body]) => body),
+      [["/api/config/channel-reasoning", { enabled, revision: before.revision }]]);
+  });
+}
+
+for (const away of [false, true]) {
+  test("关闭渠道思考失败时切页也能看到失败原因，不自动重试 " + away, async t => {
+    const app = uiFixture(), reply = deferred<Response>(), errors: string[] = [];
+    const message = away ? "临时写入失败" : "配置已变化，请刷新后重试";
+    app.state.config.channelReasoningVisible = true;
+    app.toast = (s: string, error: boolean) => { if (error) errors.push(s); };
+    const fetch = t.mock.method(globalThis, "fetch", () => reply.promise);
+    await withBindingForm(app, async (_form, _values, original) => {
+      original["#channel-reasoning"].checked = false;
+      const pending = original["#channel-reasoning"].onchange();
+      await withBindingForm(app, async (_next, _picks, nodes) => {
+        if (away) {
+          delete nodes["#channel-reasoning"];
+          delete nodes["#channel-reasoning-error"];
+        }
+        reply.resolve(Response.json({ error: message }, { status: away ? 503 : 409 }));
+        await pending;
+        if (away) assert.ok(errors.some(text => text.includes("渠道") && text.includes(message)));
+        else {
+          assert.ok(nodes["#channel-reasoning-error"].textContent.includes(message));
+          assert.equal(nodes["#channel-reasoning"].checked, true);
+          assert.equal(nodes["#channel-reasoning"].disabled, false);
+        }
+        assert.equal(app.state.config.channelReasoningVisible, true);
+      });
+    });
+    assert.equal(fetch.mock.callCount(), 1);
+  });
+}
+
+for (const enabled of [true, false]) {
+  test("开关已保存但核对失败时标记待确认，刷新恢复且不重复写入 " + enabled, async t => {
+    const app = uiFixture(), reply = deferred<Response>(), notices: string[] = [];
+    app.state.config.channelReasoningVisible = !enabled;
+    const saved = { ...app.state.config, revision: "saved", channelReasoningVisible: enabled };
+    app.toast = (s: string) => notices.push(s);
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", (url: string, options: RequestInit) => {
+      calls.push(url);
+      return options.body ? reply.promise : Promise.resolve(Response.json({ error: "暂时不可用" }, { status: 503 }));
+    });
+    await withBindingForm(app, async (_form, _values, nodes) => {
+      const toggle = nodes["#channel-reasoning"];
+      toggle.checked = enabled;
+      const pending = toggle.onchange();
+      app.state.config = structuredClone(app.state.config);
+      reply.resolve(Response.json(saved));
+      await pending;
+      assert.equal(toggle.indeterminate, true);
+      assert.equal(toggle.disabled, true);
+      assert.match(notices.at(-1)!, /已保存.*刷新/);
+    });
+    await withBindingForm(app, async (_form, _values, nodes) => {
+      assert.equal(nodes["#channel-reasoning"].indeterminate, true);
+      assert.match(nodes["#channel-reasoning-error"].textContent, /刷新/);
+    });
+    app.state.config = saved;
+    await withBindingForm(app, async (_form, _values, nodes) => {
+      assert.equal(nodes["#channel-reasoning"].checked, enabled);
+      assert.equal(nodes["#channel-reasoning"].disabled, false);
+      assert.ok(!nodes["#channel-reasoning"].indeterminate);
+      assert.equal(nodes["#channel-reasoning-error"].textContent, "");
+    });
+    assert.deepEqual(calls, ["/api/config/channel-reasoning", "/api/model-config"]);
+  });
+}
+
+test("渠道保存的迟到回执不能覆盖另一个窗口改回原值的配置或替旧草稿通过冲突检查", async t => {
+  const app = uiFixture(), reply = deferred<Response>();
+  const before = { ...app.state.config, channelReasoningVisible: false };
+  app.state.config = before;
+  const other = { ...before, revision: "other", bindings: { ...before.bindings, chat: "chat-two" } };
+  app.toast = () => {};
+  app.saveConfig = () => assert.fail("不能提交其他窗口已经改过的绑定");
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) =>
+    options?.body ? reply.promise : Response.json(other));
+  await withBindingForm(app, async (form, _values, nodes) => {
+    const toggle = nodes["#channel-reasoning"];
+    toggle.checked = true;
+    const pending = toggle.onchange();
+    app.state.config = structuredClone(before);
+    reply.resolve(Response.json({ ...before, revision: "saved", channelReasoningVisible: true }));
+    await pending;
+    assert.equal(toggle.checked, false);
+    assert.equal(app.state.config.revision, "other");
+    await form.onsubmit({ preventDefault() {} });
+    assert.match(nodes["#bindings-error"].textContent, /刷新/);
+  });
+});
+
+async function bindingController(nodes: any) {
+  const views = await import(new URL("../core/ui/views.js", import.meta.url).href);
+  const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
+  const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
+  return runInNewContext(controller + "\nConsoleApp.prototype", {
+    ...views, $: (id: string) => nodes["#" + id],
+  });
+}
+
+for (const operation of ["switch", "create", "conflict"]) {
+  test("切换会话只更新会话区，保留未提交的模型、人格与原版本 " + operation, async () => {
+    const app = uiFixture(), saves: any[] = [];
+    Object.assign(app.state, { page: "bindings", session: "one", sessions: [{ id: "one" }, { id: "two" }] });
+    app.toast = () => {};
+    app.saveConfig = async (next: any) => saves.push(next);
+    await withBindingForm(app, async (form, values, nodes) => {
+      Object.setPrototypeOf(app, await bindingController(nodes));
+      const select = nodes["#active-session"], apply = nodes["#apply-session"];
+      const title = { strong: { textContent: "" }, small: { textContent: "" } };
+      nodes["#binding-current-session"] = { querySelector: (tag: keyof typeof title) => title[tag] };
+      app.render = () => {
+        values.set("binding_chat", app.state.config.bindings.chat);
+        values.set("activePersona", app.state.config.activePersona);
+        bindBindings(app);
+      };
+      const target = operation === "create" ? "three" : "two";
+      const ready = deferred<void>();
+      app.syncSession = async (input: any) => {
+        assert.equal(input.create ? "three" : input.id, target);
+        await ready.promise;
+        if (operation === "conflict") app.state.config = { ...app.state.config, revision: "another" };
+        app.state.session = target;
+        app.state.sessionName = "目标";
+        if (input.create) app.state.sessions.push({ id: target });
+      };
+      values.set("binding_chat", "chat-two");
+      values.set("activePersona", "helper");
+      form.oninput();
+      select.value = "two";
+      select.selectedOptions = [{ value: "two", defaultSelected: false }];
+      select.onchange();
+      const changing = operation === "create" ? nodes["#new-session"].onclick() : apply.onclick();
+      assert.ok(select.disabled && apply.disabled && nodes["#new-session"].disabled);
+      ready.resolve();
+      await changing;
+      assert.equal(values.get("binding_chat"), "chat-two");
+      assert.equal(values.get("activePersona"), "helper");
+      assert.equal(app.state.config.activePersona, "whale");
+      assert.equal(app.state.config.bindings.chat, "chat-one");
+      assert.equal(saves.length, 0);
+      assert.equal(title.small.textContent, target);
+      assert.equal(select.value, target);
+      assert.ok(!select.disabled && apply.disabled && !nodes["#new-session"].disabled);
+      await form.onsubmit({ preventDefault() {} });
+      if (operation === "conflict") {
+        assert.equal(saves.length, 0);
+        assert.match(nodes["#bindings-error"].textContent, /刷新/);
+      } else {
+        assert.equal(saves.length, 1);
+        assert.equal(saves[0].bindings.chat, "chat-two");
+        assert.equal(saves[0].activePersona, "helper");
+      }
+    });
+  });
+}
+
+for (const deleted of [false, true]) {
+  test("保存配置时保留尚未切换的目标会话，不代为切换，目标已删除 " + deleted, async () => {
+    const app = uiFixture(), ready = deferred<void>(), switches: string[] = [];
+    Object.assign(app.state, { page: "bindings", session: "one", sessions: [{ id: "one" }, { id: "two" }] });
+    app.useSession = async (id: string) => switches.push(id);
+    app.toast = () => {};
+    await withBindingForm(app, async (form, values, nodes) => {
+      form.isConnected = true;
+      app.render = () => {
+        nodes["#active-session"] = { value: "one" };
+        nodes["#apply-session"] = { disabled: true };
+        bindBindings(app);
+      };
+      app.saveConfig = async (next: any) => {
+        await ready.promise;
+        app.state.config = { ...app.state.config, ...next, revision: "saved" };
+        if (deleted) app.state.sessions.pop();
+      };
+      values.set("binding_chat", "chat-two");
+      form.oninput();
+      const select = nodes["#active-session"];
+      select.value = "two";
+      select.onchange();
+      const saving = form.onsubmit({ preventDefault() {} });
+      ready.resolve();
+      await saving;
+      assert.equal(app.state.session, "one");
+      assert.equal(app.state.config.bindings.chat, "chat-two");
+      assert.equal(switches.length, 0);
+      const apply = nodes["#apply-session"];
+      assert.equal(apply.disabled, deleted);
+      if (deleted) assert.notEqual(nodes["#active-session"].value, "two");
+      else assert.equal(nodes["#active-session"].value, "two");
+      await apply.onclick();
+      assert.deepEqual(switches, deleted ? [] : ["two"]);
+    });
+  });
+}
+
+test("回复结束时恢复会话选择，保留未提交的模型和暂停跟随保护", async () => {
+  const app = uiFixture();
+  Object.assign(app.state, { page: "bindings", session: "one", chatBusy: true });
+  await withBindingForm(app, async (form, values, nodes) => {
+    const update = (await bindingController(nodes)).updateChatControls;
+    const select = nodes["#active-session"], apply = nodes["#apply-session"];
+    select.disabled = true;
+    values.set("binding_chat", "chat-two");
+    form.oninput();
+    app.state.chatBusy = false;
+    update.call(app);
+    assert.equal(select.disabled, false);
+    assert.equal(apply.disabled, true);
+    assert.equal(app.bindingsDirty, true);
+    assert.equal(values.get("binding_chat"), "chat-two");
+    select.value = "two";
+    select.onchange();
+    for (const flag of ["chatBusy", "sessionChanging"]) {
+      const owner = flag === "chatBusy" ? app.state : app;
+      owner[flag] = true;
+      update.call(app);
+      assert.equal(select.disabled, true);
+      assert.equal(apply.disabled, true);
+      owner[flag] = false;
+      update.call(app);
+      assert.equal(select.disabled, false);
+      assert.equal(select.value, "two");
+      assert.equal(apply.disabled, false);
+    }
+    select.value = "one";
+    app.sessionFollowPaused = true;
+    update.call(app);
+    assert.equal(apply.disabled, false);
+    select.value = "";
+    update.call(app);
+    assert.equal(apply.disabled, true);
+  });
+});
+
+for (const change of ["仅模型", "同时换人格", "另一窗口改人格", "只改正文文件"]) {
+  test(`使用配置保存后原地同步人格编辑器，保留输入和正文冲突检查（${change}）`, async t => {
+    const { bindPersonas, syncPersonaBinding } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
+    const { manager, config, root, input } = await fixture();
+    await mkdir(join(root, "memory/personas"), { recursive: true });
+    const path = join(root, "memory/personas/whale.md");
+    await writeFile(path, "原文");
+    const file = await new PersonaFiles(root, config).get("whale");
+    const before = manager.snapshot(), app = uiFixture(), s = app.state;
+    const draft = { ...file, name: "鲸鲸", model: "", configRevision: before.revision, dirty: false };
+    const drafts = { whale: draft, new: { configRevision: before.revision, dirty: true }, helper: { configRevision: "older", dirty: true } };
+    Object.assign(s, { page: "personas", config: before, personaSelection: "whale", personaDrafts: drafts });
+    const name = { value: draft.name }, model = { value: "" }, prompt = { value: file.prompt, selectionStart: 1 };
+    const error = { textContent: "" }, status = { textContent: "" }, label = { textContent: "鲸鲸" };
+    const button = { disabled: true, dataset: {}, addEventListener() {} };
+    const start = { hidden: false, addEventListener() {} };
+    const form: any = {
+      elements: Object.assign([name, model, prompt, button], { name, model, prompt }),
+      querySelector: (key: string) => key === "#persona-error" ? error : key === "#persona-save-state" ? status : null,
+    };
+    const nodes: any = { "#persona-form": form, "[data-new-persona]": {}, ".page-heading strong": label,
+      "[data-delete-persona]": button, "[data-test-persona]": start, "[data-delete-hint]": {} };
+    const rows = before.personas.map(p => {
+      const badge = { textContent: "" };
+      return { dataset: { persona: p.id }, badge, querySelector: () => badge };
+    });
+    app.content = { querySelector: (key: string) => nodes[key], querySelectorAll: () => rows };
+    app.render = () => assert.fail("不得替换用户正在输入的表单");
+    app.refreshStatus = async () => {};
+    app.toast = () => {};
+    bindPersonas(app);
+    if (change !== "仅模型") {
+      prompt.value = "手写草稿";
+      form.oninput();
+    }
+    const edit = { ...input(), activePersona: change === "仅模型" ? "whale" : "helper" };
+    edit.bindings.chat = "chat-two";
+    s.config = await manager.save(edit);
+    syncPersonaBinding(app, before);
+    assert.equal(s.personaSelection, "whale");
+    assert.equal(s.personaDrafts.whale, draft);
+    assert.equal(draft.configRevision, s.config.revision);
+    assert.equal(drafts.new.configRevision, s.config.revision);
+    assert.equal(drafts.helper.configRevision, "older");
+    assert.equal(draft.revision, file.revision);
+    assert.equal(prompt.selectionStart, 1);
+    assert.equal(label.textContent, change === "仅模型" ? "鲸鲸" : "研究助手");
+    assert.equal(button.disabled, change === "仅模型");
+    assert.equal(start.hidden, change !== "仅模型");
+    if (change === "仅模型") {
+      prompt.value = "手写草稿";
+      form.oninput();
+    } else {
+      assert.equal(rows[0].badge.textContent, "未启用");
+      assert.equal(rows[1].badge.textContent, "当前聊天人格");
+      assert.equal(status.textContent, "有未保存的修改");
+    }
+    assert.equal(draft.prompt, "手写草稿");
+    if (change === "另一窗口改人格")
+      await manager.savePersona({ ...file, name: "改名后的鲸鲸", prompt: "外部新正文", configRevision: s.config.revision });
+    if (change === "只改正文文件") await writeFile(path, "外部新正文");
+    let writes = 0, statusCode = 200;
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "/api/persona/config");
+      writes++;
+      try {
+        return Response.json(await manager.savePersona(JSON.parse(String(init.body))));
+      } catch (err: any) {
+        statusCode = err.status;
+        return Response.json({ error: err.message }, { status: statusCode });
+      }
+    });
+    app.render = () => {};
+    await form.onsubmit({ preventDefault() {}, submitter: { value: "save" } });
+    assert.equal(writes, 1);
+    assert.equal(manager.snapshot().activePersona, edit.activePersona);
+    assert.equal(manager.snapshot().bindings.chat, "chat-two");
+    if (change === "另一窗口改人格" || change === "只改正文文件") {
+      assert.equal(statusCode, 409);
+      assert.match(error.textContent, /其他窗口/);
+      assert.equal(s.personaDrafts.whale.prompt, "手写草稿");
+      assert.equal(await readFile(path, "utf8"), "外部新正文");
+    } else {
+      assert.equal(statusCode, 200);
+      assert.equal(error.textContent, "");
+      assert.equal(await readFile(path, "utf8"), "手写草稿");
+    }
+  });
+}
+
+for (const local of [true, false]) {
+  test(`读取人格正文期间只允许已确认的本窗口绑定更新配置版本（${local ? "本窗口" : "其他窗口"}）`, async t => {
+    const { renderPersonas, bindPersonas, syncPersonaBinding } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
+    const app = uiFixture(), s = app.state, before = s.config;
+    s.page = "personas";
+    const reading = deferred<void>(), reply = deferred<Response>(), loaded = deferred<void>();
+    app.load = async () => {};
+    app.render = () => loaded.resolve();
+    app.content = { querySelector: (key: string) => key === "[data-new-persona]" ? {} : null, querySelectorAll: () => [] };
+    t.mock.method(globalThis, "fetch", async () => { reading.resolve(); return reply.promise; });
+    renderPersonas(app);
+    bindPersonas(app);
+    await reading.promise;
+    s.config = { ...before, revision: "revision-two", activePersona: "helper" };
+    if (local) syncPersonaBinding(app, before);
+    reply.resolve(Response.json({ id: "whale", prompt: "原文", revision: "body-one" }));
+    await loaded.promise;
+    assert.equal(s.personaSelection, "whale");
+    assert.equal(s.personaDrafts.whale.configRevision, local ? "revision-two" : before.revision);
+    assert.equal(s.personaDrafts.whale.revision, "body-one");
+    assert.equal(renderPersonas(app).includes("配置已有更新"), !local);
+  });
+}
+
+for (const mode of ["改名", "首次只改正文", "反序并启用", "别窗改正文", "别窗改名", "旧草稿"]) {
+  test(`同窗两份人格草稿依次保存，配置与正文分别校验（${mode}）`, async t => {
+    const { bindPersonas, renderPersonas } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
+    const { manager, config, root } = await fixture();
+    const files = new PersonaFiles(root, config);
+    await mkdir(join(root, "memory/personas"), { recursive: true });
+    const app = uiFixture(), s = app.state, before = manager.snapshot();
+    Object.assign(s, { page: "personas", config: before, personaDrafts: {} });
+    for (const p of before.personas) {
+      await writeFile(join(root, config.personas[p.id].file), p.name + "的原文");
+      s.personaDrafts[p.id] = { ...p, ...await files.get(p.id), configRevision: before.revision, dirty: false };
+    }
+    const writes: any[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "/api/persona/config");
+      const input = JSON.parse(String(init.body));
+      writes.push(input);
+      try {
+        return Response.json(await manager.savePersona(input));
+      } catch (err: any) {
+        return Response.json({ error: err.message }, { status: err.status });
+      }
+    });
+    app.refreshStatus = async () => {};
+    app.toast = () => {};
+    app.render = () => renderPersonas(app);
+    function select(id: string) {
+      s.personaSelection = id;
+      const draft = s.personaDrafts[id], error = { textContent: "" };
+      const name = { value: draft.name }, model = { value: draft.model }, prompt = { value: draft.prompt };
+      const form: any = {
+        elements: Object.assign([name, model, prompt], { name, model, prompt }),
+        querySelector: (key: string) => key === "#persona-error" ? error : { textContent: "" },
+      };
+      app.content = {
+        querySelector: (key: string) => key === "#persona-form" ? form : key === "[data-new-persona]" ? {} : null,
+        querySelectorAll: () => [],
+      };
+      bindPersonas(app);
+      return { error, save: (value = "save") => form.onsubmit({ preventDefault() {}, submitter: { value } }),
+        edit: (rename: boolean) => {
+          if (rename) name.value += "改名";
+          prompt.value = id + "的草稿";
+          form.oninput();
+        } };
+    }
+    const reverse = mode === "反序并启用";
+    const [a, b] = reverse ? ["helper", "whale"] : ["whale", "helper"];
+    select(a).edit(mode !== "首次只改正文");
+    select(b).edit(false);
+    const other = s.personaDrafts[b], bodyRevision = other.revision;
+    if (mode === "旧草稿") other.configRevision = "old";
+    const first = select(a);
+    await first.save(reverse ? "activate" : "save");
+    assert.equal(first.error.textContent, "");
+    const after = manager.snapshot();
+    assert.notEqual(after.revision, before.revision);
+    assert.equal(s.personaDrafts[b], other);
+    assert.equal(other.revision, bodyRevision);
+    assert.equal(other.dirty, true);
+    assert.equal((await files.get(b)).prompt, other.name + "的原文");
+    if (mode === "别窗改正文") await writeFile(join(root, config.personas[b].file), "别窗新正文");
+    if (mode === "别窗改名") await manager.savePersona({
+      ...await files.get(b), name: "别窗新名", model: other.model, configRevision: after.revision,
+    });
+    const second = select(b);
+    await second.save();
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].configRevision, mode === "旧草稿" ? "old" : after.revision);
+    assert.equal(writes[1].revision, bodyRevision);
+    assert.equal((await files.get(a)).prompt, a + "的草稿");
+    assert.equal(manager.snapshot().activePersona, a);
+    if (mode.startsWith("别窗") || mode === "旧草稿") {
+      assert.match(second.error.textContent, /其他窗口/);
+      assert.equal(s.personaDrafts[b].prompt, b + "的草稿");
+      assert.equal((await files.get(b)).prompt, mode === "别窗改正文" ? "别窗新正文" : other.name + "的原文");
+      if (mode === "别窗改名") assert.equal(config.personas[b].name, "别窗新名");
+    } else {
+      assert.equal(second.error.textContent, "");
+      assert.equal((await files.get(b)).prompt, b + "的草稿");
+      assert.equal(s.personaDrafts[b].dirty, false);
+    }
+  });
 }
 
 async function pendingPersona(t: TestContext) {
@@ -531,6 +1082,35 @@ test("persona save-and-activate keeps the current session and messages", async t
   assert.deepEqual(page.calls, ["POST /api/persona/config"]);
 });
 
+test("a delayed activation updates the list without replacing the other draft's editor", async t => {
+  const { watchEditors } = await import(new URL("../core/ui/persona-transfer.js", import.meta.url).href);
+  const { app, activated, finish } = await pendingActivation(t);
+  const { channel } = watchEditors(app);
+  t.after(() => channel?.close());
+  const s = app.state, other = s.personaDrafts.whale;
+  s.personaSelection = "whale";
+  other.prompt += "，刚刚补写";
+  const fields: Record<string, any> = {
+    "#persona-form": { querySelector: () => null },
+    ".page-heading strong": {}, "[data-test-persona]": {}, "[data-delete-hint]": {}, "[data-delete-persona]": {},
+  };
+  const labels: Record<string, any> = { ".avatar": {}, strong: {}, small: {} };
+  app.content = {
+    querySelector: (key: string) => fields[key],
+    querySelectorAll: () => [{ dataset: { persona: "helper" }, querySelector: (key: string) => labels[key] }],
+  };
+  app.render = () => assert.fail("replacing the active editor would lose focus and selection");
+  await finish();
+  assert.equal(s.personaDrafts.whale, other);
+  assert.equal(other.prompt, "另一份未保存的草稿，刚刚补写");
+  assert.equal(other.dirty, true);
+  assert.equal(other.configRevision, activated.revision);
+  assert.equal(labels.strong.textContent, "研究助手");
+  assert.equal(labels.small.textContent, "当前聊天人格");
+  assert.equal(fields["[data-delete-persona]"].disabled, false);
+  assert.equal(fields["[data-test-persona]"].hidden, true);
+});
+
 test("a late activation cannot undo another tab's confirmed switch back, even at the original revision", async t => {
   const page = await pendingActivation(t, () => Response.json(page.original));
   const { app, original } = page;
@@ -548,6 +1128,7 @@ test("a late activation cannot undo another tab's confirmed switch back, even at
   assert.doesNotMatch(page.notices.join(""), /已启用「研究助手」/);
   assert.equal(app.state.personaDrafts.whale, other);
   assert.equal(other.dirty, true);
+  assert.equal(other.configRevision, original.revision);
   assert.equal(app.state.personaDrafts.helper.configRevision, "revision-two");
   assert.match(page.html, /配置已有更新/);
   assert.deepEqual(page.calls, ["POST /api/persona/config", "GET /api/model-config"]);
@@ -558,6 +1139,7 @@ test("a refresh before the write completes still shows the successful activation
   page.app.state.config = structuredClone(page.original);
   await page.finish();
   assert.equal(page.app.state.config.activePersona, "helper");
+  assert.equal(page.app.state.personaDrafts.whale.configRevision, page.activated.revision);
   assert.match(page.notices.at(-1)!, /已启用「研究助手」/);
 });
 

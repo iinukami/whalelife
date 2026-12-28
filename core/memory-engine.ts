@@ -5,7 +5,7 @@
 import { readFile, mkdir, lstat } from "node:fs/promises";
 import { join, relative, resolve, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { atomic, safeId, type Memory } from "./memory.ts";
+import { atomic, safeId, type EpisodeSnapshot, type Memory } from "./memory.ts";
 import { contextPolicy } from "./session-context.ts";
 import { occurrence, collectTimes, timestamp } from "./time.ts";
 import { applyCognitions, cognitionRevision, undoCognition, type CognitionMaintenance } from "./cognition.ts";
@@ -58,6 +58,7 @@ export function remainingMemoryTokens(state?: { settings: MemoryBudget; daily?: 
 }
 export type MemoryReservation = Readonly<{ id: string; day: string; reserved: number }>;
 type SearchOptions = {
+  episodes?: EpisodeSnapshot;
   manual?: boolean;
   budget?: number;
   exclude?: string[];
@@ -73,6 +74,38 @@ export function estimateTokens(text: string) {
 const cut = (text: string, n: number) => Array.from(text).slice(0, n).join("");
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
+// Event IDs are stable within a session, not globally unique. Bind a preview to
+// its source and complete text without changing stored IDs or shared references.
+const recordRevision = (item: any) =>
+  hash(JSON.stringify([item.session, item.id, item.kind, item.ts, item.text]));
+function inspectionPreview(item: any, query: string) {
+  if (item.kind === "plugin_context") return item;
+  const text = cut(item.text, 1500);
+  const preview = { ...item, text, record_revision: recordRevision(item) };
+  if (text === item.text) return preview;
+  const needle = query.trim();
+  let hit = needle && !text.includes(needle) ? item.text.indexOf(needle) : -1;
+  if (needle && hit < 0 && !item.text.includes(needle)) {
+    // Multi-word queries, aliases and case folding can match without a literal substring.
+    // Use the original segment offsets so normalization never shifts the displayed text.
+    const terms = new Set(words(needle));
+    for (const part of segmenter.segment(item.text)) {
+      if (!part.isWordLike) continue;
+      const value = part.segment.toLowerCase().normalize("NFKC");
+      if (terms.has(aliases[value] || value)) {
+        if (part.index + part.segment.length > text.length) hit = part.index;
+        break;
+      }
+    }
+  }
+  if (hit >= 0) {
+    const before = Array.from(item.text.slice(0, hit)).slice(-48).join("");
+    const after = cut(item.text.slice(hit), 132);
+    preview.match_excerpt = (before.length < hit ? "…" : "") + before + after +
+      (hit + after.length < item.text.length ? "…" : "");
+  }
+  return { ...preview, truncated: true };
+}
 const temporaryPlaceholder = (row: any) => row.type === "message" && row.role === "assistant" &&
   row.transient === true && row.text === TRANSIENT_REPLY;
 const excludedInputs = (state: { records: any[] }) => new Set<string>(
@@ -370,9 +403,9 @@ export class MemoryEngine {
   private async valid(id: string) {
     safeId(id);
     if (this.maintenance(id)) throw Error("记忆维护中，请稍后重试");
-    const meta = await this.memory.sessionMeta(id);
+    const { meta, carry } = await this.memory.knowledgeMeta(id);
     if (meta?.deleted) throw Error("会话已删除");
-    return meta?.context;
+    return { context: meta?.context, carry };
   }
   private async documentFile(id: string, owner: string, key: string) {
     await this.valid(id);
@@ -428,10 +461,17 @@ export class MemoryEngine {
     });
   }
   async state(id: string) {
-    const context = await this.valid(id);
+    const { context, carry } = await this.valid(id);
     const saved = await this.json(await this.file(id), undefined);
     const s = saved === undefined ? initial() : saved;
     validateMemoryState(s);
+    // A caller can recreate a named session after restoring an older snapshot.
+    // The existing index read includes its floor even before the first state write.
+    if (carry && carry.day === new Date().toISOString().slice(0, 10)) {
+      const reserved = carry.reserved[hash(id)];
+      if (Number.isSafeInteger(reserved) && reserved > (s.daily?.day === carry.day ? s.daily.reserved : 0))
+        s.daily = { day: carry.day, reserved };
+    }
     // Old releases wrote 20k even when nobody edited the limit. Never lift
     // explicit choices, including zero, or change the old summary policy.
     const settings = s.settings;
@@ -474,14 +514,16 @@ export class MemoryEngine {
       return result;
     });
   }
-  async localFacts(id: string) {
-    const s = await this.state(id);
+  private factsSnapshot(s: ReturnType<typeof initial>) {
     return {
       ...s.facts,
       chars: charCount(s.facts.text),
       max: 100,
       history: s.history,
     };
+  }
+  async localFacts(id: string) {
+    return this.factsSnapshot(await this.state(id));
   }
   async contextRevision(id: string, rows?: any[]) {
     const s = await this.state(id);
@@ -577,21 +619,25 @@ export class MemoryEngine {
   async saveLocalFacts(
     id: string,
     text: unknown,
-    revision?: string,
+    revision?: string | null,
     append = false,
     actor: "user" | "assistant" = "user",
-  ) {
+  ): ReturnType<MemoryEngine["localFacts"]> {
     if (typeof text !== "string") throw Error("事实必须是文字");
-    await this.update(id, (s) => {
-      if (revision !== undefined && revision !== s.facts.revision)
-        throw Object.assign(Error("事实已变更，请重新读取后编辑"), {
+    // Return the revision committed by this queue entry, even if a second writer
+    // is already waiting. A separate localFacts() read could adopt their revision.
+    return this.update(id, (s) => {
+      if (revision !== undefined && revision !== (s.facts.revision ?? null))
+        throw Object.assign(Error(actor === "assistant"
+          ? "独立事实在本轮对话中已变更，本次写入未执行。请保留最新内容，勿重试。"
+          : "事实已变更，请重新读取后编辑"), {
           status: 409,
         });
       const next = append && s.facts.text ? s.facts.text + "\n" + text : text;
-      if (append && s.facts.text.split("\n").includes(text)) return;
+      if (append && s.facts.text.split("\n").includes(text)) return this.factsSnapshot(s);
       if (charCount(next) > 100)
         throw Error("独立事实合计不能超过100个字符，请精简已有内容后再保存");
-      if (next === s.facts.text) return;
+      if (next === s.facts.text) return this.factsSnapshot(s);
       s.history = [
         { ...s.facts, at: new Date().toISOString() },
         ...s.history,
@@ -602,8 +648,8 @@ export class MemoryEngine {
         updated_by: actor,
         updated_at: new Date().toISOString(),
       };
+      return this.factsSnapshot(s);
     });
-    return this.localFacts(id);
   }
   private async spaceData() {
     return this.json(await this.path("shared", "spaces.json"), {
@@ -746,9 +792,10 @@ export class MemoryEngine {
       event_id: input.event_id + ":" + input.outcome,
     }, options);
   }
-  private async candidates(id: string, inspection?: MemoryInspection) {
-    const s = await this.state(id),
-      rows = effectiveRows(id, await this.memory.readSession(id), s);
+  private async candidates(id: string, inspection?: MemoryInspection, opts?: SearchOptions, state?: ReturnType<typeof initial>) {
+    const historyRevision = opts?.revision;
+    const s = state ?? await this.state(id),
+      rows = effectiveRows(id, await this.memory.readSession(id, Infinity, opts?.episodes), s);
     // Keep legacy experience records on disk, but do not recall the shortened
     // delivery summary again when the same communication has complete history.
     const outgoing = rows.filter(row => row.type === "message" && row.delivery_id);
@@ -781,6 +828,9 @@ export class MemoryEngine {
         continue;
       }
       if (row.type !== "message" || !row.text) continue;
+      // A legacy conversation row with no known author version cannot establish
+      // membership in a persona's history. Non-chat records keep their own scope.
+      if (historyRevision && row.persona_revision !== historyRevision) continue;
       const rid = row.id || hash(JSON.stringify(row)).slice(0, 32);
       const speaker = speakerOf(row);
       // Older channels submitted a standalone fingerprint notice as the retained text.
@@ -814,10 +864,10 @@ export class MemoryEngine {
       .filter((x) => x.kind !== "event-state" && !x.context_excluded)
       .map((x) => ({ ...x, session: id }));
   }
-  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>) {
+  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>, opts?: SearchOptions) {
     const inspection = inspectBackground ? { session: id, routes } : undefined;
     const s = await this.state(id),
-      items = await this.candidates(id, inspection),
+      items = await this.candidates(id, inspection, opts),
       data = await this.spaceData();
     const seen = new Set(items.map((x) => x.session + ":" + x.id));
     const sources = new Map<string, any[]>();
@@ -825,6 +875,8 @@ export class MemoryEngine {
       s.memberships.includes(x.id),
     )) {
       for (const ref of space.refs) {
+        // Local rows were already considered under this turn's history scope.
+        if (ref.session === id) continue;
         if ((await this.memory.sessionMeta(ref.session))?.deleted) continue;
         const key = ref.session + ":" + ref.record;
         if (seen.has(key)) continue;
@@ -877,7 +929,7 @@ export class MemoryEngine {
   private async searchRecords(id: string, query: string, opts: SearchOptions, inspectBackground: boolean) {
     if (typeof query !== "string" || query.length > 16000)
       throw Error("检索文字无效");
-    const s = await this.state(id), all = await this.visible(id, inspectBackground);
+    const s = await this.state(id);
     if (!opts.manual && !s.settings.enabled)
       return {
         items: [],
@@ -889,6 +941,8 @@ export class MemoryEngine {
           omitted: 0,
         },
       };
+    const all = await this.visible(id, inspectBackground, undefined, opts);
+    const excluded = new Set(opts.exclude);
     const historical =
       opts.manual || /以前|过去|当时|去年|上个月|曾经|\d{4}[-年]/.test(query);
     const candidates = all.filter(
@@ -903,7 +957,7 @@ export class MemoryEngine {
           x.shared_space ||
           (!x.persona_revision && !x.delivery_id) ||
           x.persona_revision === opts.revision) &&
-        !(opts.exclude || []).some((text) => text === x.text),
+        !excluded.has(x.text),
     );
     const { terms, scored } = this.ranked(query, candidates, s.settings.half_life_days, !!historical);
     scored.sort((a, b) => b.score - a.score);
@@ -997,7 +1051,7 @@ export class MemoryEngine {
             .map(item => ({ ...item, freshness: this.freshness(item, s.settings.half_life_days) }));
     }
     return {
-      items: items.map(x => pagination && x.kind === "plugin_context" ? x : { ...x, text: cut(x.text, 1500) }),
+      items: items.map(x => pagination ? inspectionPreview(x, query) : { ...x, text: cut(x.text, 1500) }),
       ...pagination,
       trace: s.trace,
       usage: s.usage,
@@ -1006,6 +1060,112 @@ export class MemoryEngine {
       memberships: s.memberships,
     };
   }
+  async inspectRecord(id: string, source: string, recordId: string, revision: string) {
+    // Never look up the supplied source directly. Leaving a space revokes access.
+    const matches = (await this.visible(id)).filter(item => item.session === source && item.id === recordId);
+    if (matches.length !== 1 || recordRevision(matches[0]) !== revision)
+      throw Error("记忆已变化或不可见，请刷新后重试");
+    return { text: matches[0].text };
+  }
+  async change(id: string, recordId: string, action: string, spaceId?: string,
+    target?: { source_session?: string; record_revision?: string }) {
+    if (!["pin", "unpin", "archive", "restore", "share", "unshare", "undo"].includes(action))
+      throw Error("记忆操作无效");
+    const { source_session: source, record_revision: revision } = target ?? {};
+    // The console always supplies a preview object, even for an old tab.
+    // Restoring a backup can remove all evidence of a previous same-ID share.
+    // Only direct host operations without a UI selection omit the object.
+    if (target !== undefined && (!source || !revision))
+      throw Error("无法确认所选记忆，请刷新整个控制台页面，重新选择后再操作。");
+    if (source !== undefined && source !== id) throw Error("共享记录只读，请在原会话中操作");
+    const checkTarget = async (s: ReturnType<typeof initial>, spaces?: any[]) => {
+      const records = (await this.candidates(id, undefined, undefined, s)).filter(x => x.id === recordId);
+      if (!records.length) throw Error("记录不属于当前会话");
+      if (records.length !== 1) throw Error("记忆编号重复，无法确定操作对象");
+      if (source !== undefined || revision !== undefined) {
+        if (source !== id || revision !== recordRevision(records[0]))
+          throw Error("记忆已变化，请刷新后重试");
+      } else {
+        // Direct host calls without a preview still reject ambiguous references,
+        // including those in a space the session has since left.
+        const allSpaces = spaces ?? (await this.spaceData()).spaces;
+        if (allSpaces.some((space: any) =>
+          space.refs.some((ref: any) => ref.session !== id && ref.record === recordId)))
+          throw Error("共享记忆与本地记录编号相同，请刷新控制台后在原会话操作");
+      }
+    };
+
+    if (action === "unshare")
+      return this.memory.serial(async () => {
+        await this.valid(id);
+        const data = await this.spaceData();
+        const space = data.spaces.find((x: any) => x.id === spaceId);
+        if (!space) throw Error("共享空间不存在");
+        space.refs = space.refs.filter((x: any) => !(x.session === id && x.record === recordId));
+        await atomic(
+          await this.path("shared", "spaces.json"),
+          JSON.stringify(data, null, 2),
+        );
+        return { ok: true };
+      });
+
+    if (action === "share")
+      return this.memory.serial(async () => {
+        const s = await this.state(id),
+          data = await this.spaceData();
+        await checkTarget(s, data.spaces);
+        const space = data.spaces.find(
+          (x: any) => x.id === spaceId && s.memberships.includes(x.id),
+        );
+        if (!space) throw Error("请先加入共享空间");
+        if (
+          !space.refs.some(
+            (x: any) => x.session === id && x.record === recordId,
+          )
+        )
+          space.refs.push({ session: id, record: recordId });
+        await atomic(
+          await this.path("shared", "spaces.json"),
+          JSON.stringify(data, null, 2),
+        );
+        return { ok: true };
+      });
+    // A legacy session may have history but no index entry. Reject an unknown
+    // target before update() would create metadata, and recheck in the write queue.
+    if (!(await this.memory.sessionMeta(id))) await checkTarget(await this.state(id));
+    await this.update(id, async (s) => {
+      await checkTarget(s);
+      let item = s.records.find((x) => x.id === recordId);
+      if (!item) {
+        item = {
+          id: recordId,
+          kind: "event-state",
+          status: "active",
+          pinned: false,
+        };
+        s.records.push(item);
+      }
+      if (action === "undo") {
+        undoCognition(s.records, item);
+        return;
+      }
+      if (["archive", "restore"].includes(action) && item.superseded_by)
+        throw Error("该认知已被替代；请在新认知上撤回修订");
+      if (action === "restore" && item.reverted_at)
+        throw Error("已撤回的修订不能直接恢复，请根据新证据重新整理");
+      if (action === "pin" || action === "unpin")
+        item.pinned = action === "pin";
+      else {
+        item.status = action === "archive" ? "archived" : "active";
+        if (action === "restore" && item.review) {
+          item.review_resolved = { ...item.review, at: new Date().toISOString(), by: "user" };
+          delete item.review;
+        }
+      }
+    });
+    return { ok: true };
+  }
+
   /** Active episode/cognition candidates eligible for native recall (shared space + starmap pool). */
   async recallableRecords(id: string) {
     await this.valid(id);
@@ -1071,76 +1231,6 @@ export class MemoryEngine {
         return item;
       });
     } finally { release(); }
-  }
-  async change(id: string, recordId: string, action: string, spaceId?: string) {
-    if (!["pin", "unpin", "archive", "restore", "share", "unshare", "undo"].includes(action))
-      throw Error("记忆操作无效");
-    const record = (await this.candidates(id)).find((x) => x.id === recordId);
-    if (!record) throw Error("记录不属于当前会话");
-    if (action === "unshare")
-      return this.memory.serial(async () => {
-        await this.valid(id);
-        const data = await this.spaceData();
-        const space = data.spaces.find((x: any) => x.id === spaceId);
-        if (!space) throw Error("共享空间不存在");
-        space.refs = space.refs.filter((x: any) => !(x.session === id && x.record === recordId));
-        await atomic(
-          await this.path("shared", "spaces.json"),
-          JSON.stringify(data, null, 2),
-        );
-        return { ok: true };
-      });
-    if (action === "share")
-      return this.memory.serial(async () => {
-        await this.valid(id);
-        const s = await this.state(id),
-          data = await this.spaceData();
-        const space = data.spaces.find(
-          (x: any) => x.id === spaceId && s.memberships.includes(x.id),
-        );
-        if (!space) throw Error("请先加入共享空间");
-        if (
-          !space.refs.some(
-            (x: any) => x.session === id && x.record === recordId,
-          )
-        )
-          space.refs.push({ session: id, record: recordId });
-        await atomic(
-          await this.path("shared", "spaces.json"),
-          JSON.stringify(data, null, 2),
-        );
-        return { ok: true };
-      });
-    await this.update(id, (s) => {
-      let item = s.records.find((x) => x.id === recordId);
-      if (!item) {
-        item = {
-          id: recordId,
-          kind: "event-state",
-          status: "active",
-          pinned: false,
-        };
-        s.records.push(item);
-      }
-      if (action === "undo") {
-        undoCognition(s.records, item);
-        return;
-      }
-      if (["archive", "restore"].includes(action) && item.superseded_by)
-        throw Error("该认知已被替代；请在新认知上撤回修订");
-      if (action === "restore" && item.reverted_at)
-        throw Error("已撤回的修订不能直接恢复，请根据新证据重新整理");
-      if (action === "pin" || action === "unpin")
-        item.pinned = action === "pin";
-      else {
-        item.status = action === "archive" ? "archived" : "active";
-        if (action === "restore" && item.review) {
-          item.review_resolved = { ...item.review, at: new Date().toISOString(), by: "user" };
-          delete item.review;
-        }
-      }
-    });
-    return { ok: true };
   }
   async usage(id: string, category: "chat" | "memory", raw: any) {
     await this.update(id, (s) => {

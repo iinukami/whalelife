@@ -12,15 +12,15 @@
 
 | 插件 | 版本 | 程序文件数 | 此版验证的必需插件 |
 | --- | --- | ---: | --- |
-| QQ | 0.32.1 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
-| QQ 空间 | 0.5.2 | 136 | QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1（最低 0.22.0） |
+| QQ | 0.33.0 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
+| QQ 空间 | 0.5.2 | 136 | QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1、0.33.0（最低 0.22.0） |
 | 自主性 | 0.7.0 | 17 | — |
 | 图库 | 0.1.4 | 382 | — |
 | 网上冲浪 | 0.1.2 | 1239 | — |
 | B 站 | 0.2.11 | 339 | 网上冲浪 0.1.1、0.1.2（最低 0.1.1） |
 | 视听理解 | 0.6.0 | 386 | — |
-| 电脑与文件 | 0.4.0 | 28 | — |
-| 游戏平台 | 0.1.15 | 27 | — |
+| 电脑与文件 | 0.5.0 | 28 | — |
+| 游戏平台 | 0.1.16 | 27 | — |
 | 鲸湾商街 | 0.9.10 | 31 | 游戏平台（最低 0.1.5） |
 
 ## Linux 安装范围
@@ -95,7 +95,7 @@ Linux 外接模式需要用户自行提供 OneBot v11 正向 WebSocket 服务，
 
 ### QQ 桌面组件
 
-QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0 和 0.32.1 桌面版使用相同的 NapCat 4.18.41 Shell、Framework 和 Frida 17.24.0 原生绑定。维护者可以使用插件作者 v0.19.3 Release 已提供的同版本原包，两项资产的 GitHub 摘要与当前 `engine.lock.json`、`desktop-engine.lock.json` 一致。第三方使用和再分发条件见插件的 `THIRD_PARTY_NOTICES.md` 与 NapCat 原许可证。[Shell 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Shell.Windows.Node.zip) · [Framework 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Framework.zip)
+QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1 和 0.33.0 桌面版使用相同的 NapCat 4.18.41 Shell、Framework 和 Frida 17.24.0 原生绑定。维护者可以使用插件作者 v0.19.3 Release 已提供的同版本原包，两项资产的 GitHub 摘要与当前 `engine.lock.json`、`desktop-engine.lock.json` 一致。第三方使用和再分发条件见插件的 `THIRD_PARTY_NOTICES.md` 与 NapCat 原许可证。[Shell 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Shell.Windows.Node.zip) · [Framework 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Framework.zip)
 
 0.23.0 保留了本次桌面构建中的文件换行。QQ 主程序和随包的图库入口均已从对应提交独立编译并逐字节比对。需要相同缓存字节时可直接使用本版商店附件。[QQ v0.23.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.23.0)
 
@@ -116,13 +116,15 @@ node ./market/tools/vision-without-decoders.mjs check $part
 
 ### 电脑与文件
 
+电脑与文件 0.5.0 的 Windows x64 包从源码提交 `e0c9ff0375cc237c3ffd3d008dd3ada59cdbd4ef` 独立构建。25 个文本及源码文件与 Git 原始字节一致，两个原生程序均从同版源码重新编译，连同 `BUILD.json` 共 28 个文件。[v0.5.0 公开附件](https://github.com/iinukami/whalelife-plugin-computer/releases/tag/v0.5.0) 经下载复核为 119828 字节。最低宿主版本仍为 0.1.0。新装和从 0.4.0 升级均保留离线沙箱，使用本机执行须手动开启。
+
 电脑与文件 0.4.0 的 Windows x64 包从源码提交 `caca7fb3746d9bba1bd9368d84700287ff78db87` 独立构建。25 个文本及源码文件保留该提交的 Git 原始字节，`SandboxRunner.exe` 与 `DesktopPointer.exe` 使用 Windows 自带的 .NET Framework C# 编译器从同版源码重新编译；连同 `BUILD.json` 共 28 个文件。发行包不附带 MouseMux、Chrome 或 .NET 运行时，也不包含用户资料。重新编译的原生文件可能有不同的构建标识，需要与商店缓存逐字节一致时，请使用 [v0.4.0 公开附件](https://github.com/iinukami/whalelife-plugin-computer/releases/tag/v0.4.0)。
 
 ### 游戏平台与鲸湾商街
 
 游戏平台 0.1.14 与鲸湾商街 0.9.10 从各自公开源码提交 `9f9e73d4622edd6f1e2c6885cc6820320887918e`、`9d6ed8248cf0bbf0c175169c09c786b4f52e478c` 构建。使用 Node.js 24.22.1 执行各仓库的 `node scripts/build.mjs`，可重现发行包；不需要安装运行依赖。公开附件采用官方商店文件名，在本仓构建结果名称后加上 `-win32-x64`，内容不变。包内不含模型、配置和存档。
 
-两款插件的最低实测宿主为 0.1.8。游戏平台仍保留旧宿主调用方式；「仅本桌」上下文、固定受邀人格和首笔棋盘资料在宿主 0.1.10 上验证。商街的最低父插件为 0.1.5，安装时可沿用兼容父版；当前发行清单同时提供游戏平台 0.1.14 和 0.1.15。发行清单保留了商街 0.9.9 本地构建的文件指纹，使用该版本的用户可直接更新到 0.9.10。游戏平台 0.1.14 配合宿主 0.1.13 可将局后感想或完整对局静默保存到开桌会话。较早的兼容宿主会先把资料保存在本地；升级宿主后可在历史对局中补写。
+两款插件的最低实测宿主为 0.1.8。游戏平台仍保留旧宿主调用方式；「仅本桌」上下文、固定受邀人格和首笔棋盘资料在宿主 0.1.10 上验证。商街的最低父插件为 0.1.5，安装时可沿用兼容父版；当前发行清单同时提供游戏平台 0.1.14、0.1.15 和 0.1.16。发行清单保留了商街 0.9.9 本地构建的文件指纹，使用该版本的用户可直接更新到 0.9.10。游戏平台 0.1.14 配合宿主 0.1.13 可将局后感想或完整对局静默保存到开桌会话。较早的兼容宿主会先把资料保存在本地；升级宿主后可在历史对局中补写。
 
 2026-12-08，首批游戏平台 0.1.11 与商街 0.9.7 的 57 项、71 项单测和 24 项浏览器场景通过，覆盖开桌、邀请鲸鲸、逐格走棋、桌聊、买店收租、道具、结算和恢复。宿主 0.1.8、0.1.10 的隔离安装及集成验收通过；另在真实游戏平台 0.1.5 包上验证商街的十八轮对局、鲸鲸行动与桌聊、结算和重载。模型均使用本地测试替身。
 
@@ -223,3 +225,9 @@ B 站 0.2.11 由提交 `aa8b2a5a95ebb45689b1ad2d18dfef0693a60b8f` 构建。安�
 [自主性 0.7.0](https://github.com/iinukami/whalelife-plugin-autonomy/releases/tag/v0.7.0)（[源码](https://github.com/iinukami/whalelife-plugin-autonomy/tree/1d40a344c731168de9efab9f00961ba0b4ba5ee3)）继续使用纯 JavaScript 包。Windows x64、Linux x64 和 Linux ARM64 共用同一附件和文件清单，文件名沿用 win32-x64。最低实测宿主分别为 0.1.0、0.1.19 和 0.1.19。宿主提供商店接口时，自主判断可按需浏览并分别申请安装或更新，默认每次确认。旧宿主可继续使用已有功能。
 
 [QQ 0.32.1](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.32.1)（[源码](https://github.com/iinukami/whalelife-plugin-qq/tree/b6b7e3b05a7944f36165fea8e178ffdc52a732a2)）修复页面切换中断连接或设置保存、账号变更和多页面并发保存时的状态冲突，减少慢网下的重复请求。最低实测宿主仍为 0.1.3。Windows x64 为桌面包，Linux x64 和 ARM64 需外接 OneBot v11。
+
+[QQ 0.33.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.33.0)（[源码](https://github.com/iinukami/whalelife-plugin-qq/tree/1ee18244d9516ca7d9c2928b211afba844f7341f)）新增私聊和群聊共用的语音发送工具。默认不允许读取本地语音，须先在设置中指定目录。最低实测宿主仍为 0.1.3。Windows x64 为桌面包，Linux x64 和 ARM64 需外接 OneBot v11。
+
+[游戏平台 0.1.16](https://github.com/iinukami/whalelife-plugin-games/releases/tag/v0.1.16)（[源码](https://github.com/iinukami/whalelife-plugin-games/tree/b5e14689c534519ba7aa2666eb0180f9eecbed31)）修复不限轮对局按回合复盘时误报“回合无效”的问题。使用 Node.js 24.22.3 运行 `node scripts/build.mjs` 构建。Windows x64、Linux x64 和 ARM64 复用同一份纯 JS 包，共 27 个文件，81,964 字节，SHA-256 为 `6d81a9447ca1c4f17b90f411a9f45b1ed049143e405e58e4765b595d043d6d4a`。最低实测宿主仍为 Windows 0.1.8、Linux 0.1.19。
+
+双人跑团 0.2.15 的同一份发行包通过公开的 `registerGame` 接口注册，在游戏平台 0.1.15 和 0.1.16 上验证。该子包保留最低父版本 0.1.15，已登记 `parentCompatibility: "minimum"`。其他历史版本的依赖记录不变。

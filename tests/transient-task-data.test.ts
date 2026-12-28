@@ -12,6 +12,7 @@ import { diarySourceRevision, type DiaryEntry } from "../core/memory-diary.ts";
 import { collectTimes } from "../core/time.ts";
 import { TRANSIENT_REPLY } from "../core/tool-retention.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
+import { queuedStarter } from "./queued-starter.ts";
 
 const material = "TASK_DATA_PRIVATE_SENTINEL";
 const technical = "TASK_TECHNICAL_JSON_RESULT";
@@ -411,7 +412,8 @@ test("task queue dedup distinguishes materials, instructions, exclusions, contex
     excludes: { ...base, task: task({ marker: "A" }, ["outside_read"]) },
     isolated: { ...base, context: isolated(["task_echo"]), task: task({ marker: "A" }, ["outside_read", "task_followup"]) },
   };
-  for (const [name, input] of Object.entries(inputs)) await f.api().start(name, input);
+  const startQueued = queuedStarter(t, f.app.sessions.queue, f.id);
+  for (const [name, input] of Object.entries(inputs)) await startQueued(f.api(), name, input);
   release.resolve(); await running;
   const results: Record<string, string> = {};
   for (const name of Object.keys(inputs)) {

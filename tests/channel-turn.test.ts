@@ -7,9 +7,11 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Channels, type ChannelHandle } from "../core/channels.ts";
-import type { ChannelTurn, IncomingMessageData } from "../core/plugin-api.ts";
+import type { ChannelProgressEvent, ChannelTurn, IncomingMessageData } from "../core/plugin-api.ts";
+import { Tools } from "../core/tools.ts";
 import { Sessions } from "../core/session.ts";
 import { Memory } from "../core/memory.ts";
+import { MemoryAdmin } from "../core/memory-admin.ts";
 import { MemoryEngine } from "../core/memory-engine.ts";
 import { boot } from "../core/index.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
@@ -61,8 +63,8 @@ async function fixture(t: TestContext) {
   let runTool: (...args: any[]) => any = async () => ({ ok: true, result: "动作已完成" });
   let transport: (...args: any[]) => any = async () => {};
   const llm: any = { chat: async (input: any) => { requests.push(structuredClone(input.messages)); return respond(input); } };
-  const create = async () => {
-    const memory = new Memory(join(root, "memory"), logger);
+  const create = async (directory = "memory") => {
+    const memory = new Memory(join(root, directory), logger);
     await memory.init();
     const engine = new MemoryEngine(memory);
     const services: any = { memory, memoryEngine: engine, logger, llm, tools: {
@@ -73,7 +75,7 @@ async function fixture(t: TestContext) {
     engine.maintenance = id => sessions.memoryMaintenance || !!(id && sessions.blockedSessions.has(id));
     const channels = new Channels(memory, sessions, config);
     resources.push({ channels, sessions });
-    return { memory, engine, sessions, channels };
+    return { memory, engine, sessions, channels, admin: new MemoryAdmin(memory, sessions, logger) };
   };
   const state = await create();
   const adapter = { id: "mock", name: "测试渠道", account: "account", persona: "a", permission: "full" as const,
@@ -82,13 +84,170 @@ async function fixture(t: TestContext) {
   return { root, config, ...state, requests, calls, deliveries, handle,
     respond: (fn: typeof respond) => { respond = fn; }, tool: (fn: typeof runTool) => { runTool = fn; }, send: (fn: typeof transport) => { transport = fn; },
     gate: () => { const gate = deferred(); releases.push(gate.resolve); return gate; },
-    restart: async () => {
+    restart: async (directory?: string) => {
       handle.dispose();
-      const next = await create();
+      const next = await create(directory);
       return { ...next, handle: next.channels.register(adapter, "turn-test") };
     },
   };
 }
+
+// Two 1×1 PNGs with the same size and different pixels.
+const picture = (alternate = false) => ({
+  type: "image" as const, mimeType: "image/png" as const,
+  data: Buffer.from(alternate
+    ? "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    : "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
+});
+
+// Older hosts wrote the combined fingerprint but no separate image digest.
+async function legacyImageReceipts(memory: Memory, sessionId: string) {
+  const episodes = join(memory.sessionDir(sessionId), "episodes");
+  const files = [join(memory.root, "index.json"), ...(await readdir(episodes))
+    .filter(name => name.endsWith(".jsonl")).map(name => join(episodes, name))];
+  for (const file of files) {
+    const raw = await readFile(file, "utf8");
+    const lines = file.endsWith(".jsonl") ? raw.trimEnd().split("\n") : [raw];
+    await writeFile(file, lines.map(line => JSON.stringify(JSON.parse(line),
+      (key, value) => key === "input_image_digest" ? undefined : value)).join("\n") + "\n");
+  }
+}
+
+for (const legacy of [false, true]) for (const kind of ["image only", "captioned image", "appended image"]) {
+  test(`grouped ${kind} restores without replay (${legacy ? "legacy" : "current"} receipts)`, { timeout: 20000 }, async t => {
+    const f = await fixture(t), gate = f.gate();
+    await f.memory.saveSessionMeta("shared", {});
+    await f.handle.bind("friend", "shared");
+    const before = await f.admin.backup();
+    const image = { ...message("picture", kind === "image only" ? "" : "看这里"), images: [picture()] };
+    const leader = kind === "appended image" ? message("first") : image;
+    f.respond(async () => { await gate.promise; return answer(); });
+    const turn = await open(f.handle, leader);
+    if (leader !== image) {
+      await until(() => f.requests.length > 0);
+      assert.equal((await turn.append(image)).status, "accepted");
+    }
+    gate.resolve();
+    const sent = await turn.result();
+    assert.equal(sent.status, "sent", sent.error);
+    assert.ok(JSON.stringify(f.requests.at(-1)).includes("data:image/png;base64," + picture().data.toString("base64")));
+    const requests = f.requests.length;
+    if (legacy) await legacyImageReceipts(f.memory, sent.sessionId);
+    const completed = await f.admin.backup();
+    const stored = await diskText(join(f.admin.backupRoot, completed.id));
+    assert.doesNotMatch(stored, /iVBORw0KGgo|137,80,78,71,13,10,26,10/);
+    if (legacy) assert.doesNotMatch(stored, /input_image_digest/);
+    else assert.match(stored, /input_image_digest/);
+
+    const verify = async (handle: ChannelHandle) => {
+      const duplicate = await open(handle, leader);
+      assert.deepEqual(await duplicate.result(), { ...sent, duplicate: true });
+      const expected = { ...sent, messageId: image.messageId, duplicate: true };
+      assert.deepEqual(await handle.receive(image), expected);
+      assert.deepEqual(await handle.retry(image.peer, image.messageId), expected);
+      assert.equal((await duplicate.append(image)).status, "duplicate");
+      const changed = { ...image, images: [picture(true)] };
+      await rejects(() => open(handle, changed), /内容不一致/);
+      await rejects(() => duplicate.append(changed), /内容不一致/);
+      assert.equal(f.requests.length, requests);
+      assert.equal(f.deliveries.length, 1);
+    };
+    await t.test("preserve current receipts when reverting to before the image", async () => {
+      await f.admin.restore({ id: before.id });
+      assert.deepEqual(await f.memory.readSession(sent.sessionId), []);
+      await verify(f.handle);
+      // This second restore has no original image episodes to consult.
+      const retained = await f.admin.backup();
+      await f.admin.restore({ id: retained.id });
+      await verify(f.handle);
+    });
+    await t.test("recover the image snapshot into an empty store", async () => {
+      const fresh = await f.restart("empty");
+      await fresh.admin.restore({ id: completed.id });
+      const history = await fresh.memory.readSession(sent.sessionId);
+      assert.deepEqual(history.filter(row => row.type === "message" && row.role === "user")
+        .map(row => row.external_message_id), leader === image ? ["picture"] : ["first", "picture"]);
+      await verify(fresh.handle);
+    });
+  });
+}
+
+test("a legacy backup between image acceptance and archival requires matching independent evidence", async t => {
+  const f = await fixture(t), gate = f.gate();
+  const member = { ...message("mid-append", "图文"), images: [picture()] };
+  const append = f.memory.appendEvent.bind(f.memory);
+  let partial: string | undefined;
+  f.memory.appendEvent = async (row, options) => {
+    if (!partial && row.type === "channel_receipt" && row.external_message_id === member.messageId) {
+      // The old host had committed the grouped index, but not this episode yet.
+      await legacyImageReceipts(f.memory, row.session);
+      partial = (await f.admin.backup()).id;
+    }
+    return append(row, options);
+  };
+  f.respond(async () => { await gate.promise; return answer(); });
+  const turn = await open(f.handle, message("leader"));
+  await until(() => f.requests.length > 0);
+  assert.equal((await turn.append(member)).status, "accepted");
+  gate.resolve();
+  const result = await turn.result();
+  assert.equal(result.status, "sent");
+  assert.ok(partial);
+  const requests = f.requests.length;
+  await legacyImageReceipts(f.memory, result.sessionId);
+  for (let i = 0; i < 2; i++) {
+    await f.admin.restore({ id: partial });
+    assert.deepEqual(await f.handle.receive(member), { ...result, messageId: member.messageId, duplicate: true });
+    assert.equal(f.deliveries.length, 1);
+    assert.equal(f.requests.length, requests);
+  }
+  const other = await f.restart("unrelated");
+  await other.memory.saveSessionMeta("other", { name: "保留" });
+  const before = await diskText(other.memory.root);
+  await assert.rejects(other.admin.restore({ id: partial }), /渠道分组回执与原始记录不符或缺失/);
+  assert.equal(await diskText(other.memory.root), before);
+  // Even two identical incomplete indexes cannot corroborate each other.
+  const index = await readFile(join(other.admin.backupRoot, partial, "data", "index.json"));
+  await writeFile(join(other.memory.root, "index.json"), index);
+  await assert.rejects(other.admin.restore({ id: partial }), /渠道分组回执与原始记录不符或缺失/);
+  assert.deepEqual(await readFile(join(other.memory.root, "index.json")), index);
+});
+
+test("legacy image receipts remain verifiable after rebinding and deleting the original session", async t => {
+  const f = await fixture(t);
+  const image = { ...message("rebound-picture", "旧会话的图"), images: [picture()] };
+  const sent = await (await open(f.handle, image)).result();
+  assert.equal(sent.status, "sent");
+  await legacyImageReceipts(f.memory, sent.sessionId);
+  await f.memory.saveSessionMeta("later", {});
+  await f.handle.rebind(image.peer, { expectedSessionId: sent.sessionId, sessionId: "later" });
+  await f.admin.deleteSession({ id: sent.sessionId });
+  const backup = await f.admin.backup();
+  await f.admin.restore({ id: backup.id });
+  assert.equal((await f.memory.sessionMeta(sent.sessionId)).deleted, true);
+  assert.deepEqual(await f.memory.readSession(sent.sessionId), []);
+  assert.deepEqual(await f.handle.receive(image), { ...sent, duplicate: true });
+  assert.equal(f.deliveries.length, 1);
+});
+
+test("restoring a failed image delivery requires explicit retry and never repeats generation", async t => {
+  const f = await fixture(t);
+  f.send(async () => { throw Error("synthetic delivery failure"); });
+  const image = { ...message("failed", ""), images: [picture()] };
+  const failed = await (await open(f.handle, image)).result();
+  assert.equal(failed.status, "delivery_failed");
+  const backup = await f.admin.backup();
+  f.send(async () => {});
+  const fresh = await f.restart("empty");
+  await fresh.admin.restore({ id: backup.id });
+  assert.deepEqual(await fresh.handle.receive(image), { ...failed, duplicate: true });
+  assert.equal(f.deliveries.length, 1);
+  const retried = await fresh.handle.retry(image.peer, image.messageId);
+  assert.equal(retried.status, "sent");
+  assert.equal(retried.deliveryId, failed.deliveryId);
+  assert.deepEqual(f.deliveries.map(d => d.text), ["最终答案", "最终答案"]);
+  assert.equal(f.requests.length, 1);
+});
 
 test("active persona changes split live turns while preserving accepted inputs, history and delivery retries", { timeout: 10000 }, async t => {
   const f = await fixture(t), entered = deferred(), gate = f.gate();
@@ -218,6 +377,299 @@ test("an enabled adapter omits reasoning from intermediate tool calls and privat
   assert.doesNotMatch(await diskText(join(f.root, "memory")), /SYNTHETIC_(?:TOOL|IMAGE)_REASONING/);
 });
 
+function progressLog() {
+  const events: ChannelProgressEvent[] = [];
+  const onProgress = (batch: ChannelProgressEvent[]) => { events.push(...batch); };
+  return { events, onProgress };
+}
+
+async function progressFixture(t: TestContext) {
+  const f = await fixture(t);
+  f.config.channel_reasoning_visible = true;
+  const tools = new Tools(f.sessions.services.logger);
+  f.sessions.services.tools = tools;
+  const channel = f.channels.register({
+    id: "mock", account: "progress", persona: "a", permission: "full", receiveReplyReasoning: true,
+    async send(outgoing) { f.deliveries.push(outgoing); },
+  });
+  assert.equal(channel.supportsProgress, true);
+  return { ...f, channel, tools };
+}
+
+test("channel progress requires three opt-ins for reasoning and checks visibility before flushing", async t => {
+  const f = await progressFixture(t);
+  for (const mode of ["host-off", "adapter-off", "turn-off", "revoked", "shown"]) {
+    const { events, onProgress } = progressLog();
+    f.config.channel_reasoning_visible = mode !== "host-off";
+    f.respond(input => {
+      input.onReasoning?.("PRIVATE_ALIAS");
+      input.onReasoning?.("PRIVATE_STANDARD", true);
+      if (mode === "revoked") f.config.channel_reasoning_visible = false;
+      input.onChunk?.("正文");
+      return { ...answer("正文"), reasoning_content: "PRIVATE_STANDARD" };
+    });
+    const handle = mode === "adapter-off" ? f.handle : f.channel;
+    const result = await handle.receive(message(mode), { onProgress, ...(mode !== "turn-off" && { includeReasoning: true }) });
+    assert.equal(result.status, "sent");
+    await until(() => events.at(-1)?.type === "end");
+    assert.deepEqual(events.filter(e => e.type === "chunk"), [{ type: "chunk", round: 1, text: "正文" }]);
+    assert.deepEqual(events.at(-1), { type: "end", status: "completed" });
+    if (mode === "shown") {
+      assert.deepEqual(events.filter(e => e.type === "reasoning").at(-1),
+        { type: "reasoning", round: 1, text: "PRIVATE_STANDARD", replace: true });
+    } else assert.doesNotMatch(JSON.stringify(events), /reasoning|PRIVATE_/, mode);
+    assert.equal(f.deliveries.at(-1).reasoning, ["shown", "turn-off"].includes(mode) ? "PRIVATE_STANDARD" : undefined);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
+  }
+  assert.doesNotMatch(await diskText(f.memory.root), /PRIVATE_/);
+});
+
+test("channel progress resets a streamed candidate and never replays it for duplicate or retry callers", async t => {
+  const f = await fixture(t), gate = f.gate(), log = progressLog(), duplicate = progressLog();
+  const first = message("leader"), member = message("correction");
+  f.respond(async input => {
+    if (f.requests.length === 1) {
+      input.onChunk?.("旧"); input.onChunk?.("候选");
+      await gate.promise;
+      return answer("旧候选");
+    }
+    input.onChunk?.("新回复");
+    return answer("新回复");
+  });
+  f.send(async () => { throw Error("适配器错误中带有旧候选"); });
+  const turn = await f.handle.openTurn!(first, { onProgress: log.onProgress });
+  await until(() => log.events.some(e => e.type === "chunk"));
+  assert.equal((await f.handle.openTurn!(first, { onProgress: duplicate.onProgress })).duplicate, true);
+  assert.equal((await turn.append(member)).status, "accepted");
+  const repeated = await f.handle.openTurn!(member, { onProgress: duplicate.onProgress });
+  gate.resolve();
+  assert.equal((await turn.result()).status, "delivery_failed");
+  assert.deepEqual(await repeated.result(), { ...await turn.result(), messageId: member.messageId, duplicate: true });
+  await until(() => log.events.at(-1)?.type === "end");
+  const before = structuredClone(log.events);
+  assert.deepEqual(before, [
+    { type: "chunk", round: 1, text: "旧候选" }, { type: "reset" },
+    { type: "chunk", round: 2, text: "新回复" }, { type: "end", status: "completed" },
+  ], "progress tracks generation, even when delivery fails");
+  assert.equal((await f.handle.receive(member, { onProgress: duplicate.onProgress })).duplicate, true);
+  f.send(async () => {});
+  assert.equal((await f.handle.retry(member.peer, member.messageId)).status, "sent");
+  assert.deepEqual(log.events, before);
+  assert.deepEqual(duplicate.events, []);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.deliveries.map(d => d.text), ["新回复", "新回复"]);
+  assert.doesNotMatch(await diskText(f.memory.root), /旧候选/);
+});
+
+test("reopening a stored receipt releases the unused progress callback while the duplicate handle is live", async t => {
+  const f = await fixture(t), input = message("stored");
+  const original = await (await open(f.handle, input)).result();
+  assert.equal(original.status, "sent");
+
+  // A plugin can close over the returned handle. Check the host's side of the
+  // reference cycle directly, without waiting on finalizers or forcing GC.
+  const captured = t.mock.method(f.sessions, "captureRoute");
+  const previews: string[] = [];
+  let duplicate: ChannelTurn | undefined;
+  duplicate = await f.handle.openTurn!(input, {
+    onProgress() { previews.push(duplicate?.sessionId ?? "pending"); },
+  });
+  assert.equal(duplicate.duplicate, true);
+  const progress = captured.mock.calls[0].result?.progress;
+  assert.ok(progress);
+  assert.equal(progress["handler"], undefined, "a closed turn must not retain the plugin callback");
+  assert.equal((await duplicate.result()).deliveryId, original.deliveryId);
+  assert.equal((await duplicate.append(input)).status, "duplicate");
+  assert.deepEqual(previews, []);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.deliveries.length, 1);
+});
+
+test("channel progress exposes tool steps without raw IDs, parameters, results, errors or unregistered names", async t => {
+  const f = await progressFixture(t), { events, onProgress } = progressLog(), gate = f.gate();
+  const observed: string[] = [];
+  f.tools.observe = async event => { observed.push(event.result); };
+  f.tools.register({ name: "wait", origin: { action: "等待操作" }, description: "PRIVATE_DESCRIPTION",
+    schema: {}, run: async () => { await gate.promise; return "PRIVATE_RESULT"; } });
+  f.tools.register({ name: "fault", schema: {}, run: () => { throw Error("PRIVATE_ERROR"); } });
+  f.respond(() => f.requests.length === 1 ? { text: "", toolCalls: ["fault", "PRIVATE_UNKNOWN", "wait", "wait"].map((name, i) =>
+    ({ name, id: "PRIVATE_ID_" + i, arguments: JSON.stringify({ value: "PRIVATE_ARGUMENT" }) })) } : answer());
+  const turn = await f.channel.openTurn!(message("steps"), { onProgress });
+  await until(() => events.some(e => e.type === "tool" && e.name === "wait" && e.status === "started"));
+  assert.equal((await turn.append(message("stop"))).status, "accepted");
+  gate.resolve();
+  assert.equal((await turn.result()).status, "sent");
+  await until(() => events.at(-1)?.type === "end");
+  const steps = events.filter(e => e.type === "tool");
+  assert.deepEqual(steps.map(e => e.status), ["started", "failed", "started", "failed", "started", "completed", "skipped"]);
+  assert.deepEqual(steps.map(e => e.name), ["fault", "fault", steps[2].name, steps[2].name, "wait", "wait", "wait"]);
+  assert.deepEqual(steps.filter(e => e.label).map(e => e.label), ["等待操作", "等待操作", "等待操作"]);
+  assert.equal(new Set(steps.map(e => e.stepId)).size, 4);
+  for (const i of [0, 2, 4]) assert.equal(steps[i].stepId, steps[i + 1].stepId);
+  for (const step of steps) {
+    assert.deepEqual(Object.keys(step).filter(key => key !== "label").sort(), ["name", "round", "status", "stepId", "type"]);
+    assert.ok(typeof step.name === "string" && step.name);
+    assert.equal(step.round, 1);
+    assert.ok(typeof step.stepId === "string" && step.stepId);
+  }
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/);
+  assert.deepEqual(observed, ["PRIVATE_ERROR", "工具不存在", "PRIVATE_RESULT"], "ordinary tool events keep their original results");
+});
+
+for (const source of ["image", "appended image", "transient tool"]) {
+  test(`channel progress after a private ${source} keeps tool status and suppresses text and reasoning`, async t => {
+    const f = await progressFixture(t), { events, onProgress } = progressLog(), gate = f.gate();
+    const tool = { name: "read", schema: {}, run: () => ({ content: privateToolText, receipt: { action: "PRIVATE_RECEIPT" } }) };
+    if (source === "transient tool") f.tools.registerTransient(tool);
+    else f.tools.register({ ...tool, run: () => "ok" });
+    const image = { ...message("picture"), images: [picture()] };
+    f.respond(async input => {
+      if (source === "appended image" && f.requests.length === 1) { await gate.promise; return answer("旧答案"); }
+      if (f.requests.length === (source === "appended image" ? 2 : 1))
+        return { text: "", toolCalls: [{ name: "read", id: "PRIVATE_ID", arguments: "{}" }] };
+      input.onReasoning?.("PRIVATE_REASONING");
+      input.onChunk?.("已检查");
+      return { ...answer("已检查"), reasoning_content: "PRIVATE_REASONING" };
+    });
+    const turn = await f.channel.openTurn!(source === "image" ? image : message("first"), { onProgress, includeReasoning: true });
+    if (source === "appended image") {
+      await until(() => f.requests.length > 0);
+      assert.equal((await turn.append(image)).status, "accepted");
+      gate.resolve();
+    }
+    assert.equal((await turn.result()).status, "sent");
+    await until(() => events.at(-1)?.type === "end");
+    assert.match(JSON.stringify(f.requests.at(-1)), source === "transient tool" ? new RegExp(privateToolText) : /data:image\/png;base64,/);
+    assert.deepEqual(events.filter(e => e.type === "tool").map(e => e.status), ["started", "completed"]);
+    assert.deepEqual(events.at(-1), { type: "end", status: "completed" });
+    assert.doesNotMatch(JSON.stringify(events), /chunk|reasoning|PRIVATE_|已检查|iVBORw/);
+    assert.deepEqual(f.deliveries.map(d => [d.text, d.reasoning]), [["已检查", undefined]]);
+  });
+}
+
+test("a slow observer never delays delivery, only keeps bounded pending previews and drains the end in order", { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  for (const overflow of [false, true]) {
+    const model = f.gate(), observer = f.gate(), batches: ChannelProgressEvent[][] = [];
+    f.respond(async input => {
+      input.onChunk("开头");
+      await model.promise;
+      input.onChunk(overflow ? "字".repeat(65537) : "结尾");
+      return answer("最终回答");
+    });
+    const result = f.handle.receive(message(overflow ? "overflow" : "slow"), {
+      async onProgress(events) {
+        batches.push(events);
+        await observer.promise;
+      },
+    });
+    await until(() => batches.length > 0);
+    model.resolve();
+    assert.equal((await result).status, "sent");
+    assert.deepEqual(batches, [[{ type: "chunk", round: 1, text: "开头" }]]);
+    observer.resolve();
+    await until(() => batches.length === 2);
+    assert.deepEqual(batches[1], [
+      overflow ? { type: "reset" } : { type: "chunk", round: 1, text: "结尾" },
+      { type: "end", status: "completed" },
+    ]);
+  }
+  assert.deepEqual(f.deliveries.map(d => d.text), ["最终回答", "最终回答"]);
+});
+
+test("temporary context from a different plugin stays out of inbound previews", async t => {
+  const f = await progressFixture(t), { events, onProgress } = progressLog();
+  t.after(f.sessions.contextProviders.register("reference", new AbortController().signal, () => "PRIVATE_REFERENCE"));
+  f.respond(input => {
+    assert.match(JSON.stringify(input.messages), /PRIVATE_REFERENCE/);
+    input.onChunk?.("PRIVATE_PREVIEW");
+    input.onReasoning?.("PRIVATE_REFERENCE");
+    return answer("已确认");
+  });
+  const result = await f.channel.receive(message("external-source"), { onProgress, includeReasoning: true });
+  assert.equal(result.status, "sent");
+  assert.deepEqual(events, [{ type: "end", status: "completed" }]);
+  assert.deepEqual(f.deliveries.map(d => d.text), ["已确认"]);
+  assert.doesNotMatch(await diskText(f.memory.root), /PRIVATE_REFERENCE|PRIVATE_PREVIEW/);
+});
+
+test("cancelling from progress cannot pass a private reason into an in-flight tool or its records", { timeout: 10000 }, async t => {
+  const f = await progressFixture(t), controller = new AbortController();
+  let observed = "";
+  f.tools.register({ name: "observe_abort", schema: {}, async run(_: unknown, session: { signal: AbortSignal }) {
+    if (!session.signal.aborted) await new Promise<void>(resolve => {
+      session.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    observed = session.signal.reason.message;
+    session.signal.throwIfAborted();
+  } });
+  f.respond(input => {
+    input.onReasoning?.("PRIVATE_TOOL_CANCEL");
+    return { text: "", toolCalls: [{ id: "observe", name: "observe_abort", arguments: "{}" }] };
+  });
+  const events: ChannelProgressEvent[] = [];
+  const result = await f.channel.receive(message("cancel-tool"), {
+    signal: controller.signal, includeReasoning: true,
+    onProgress(batch) {
+      events.push(...batch);
+      if (events.some(e => e.type === "tool")) {
+        const thought = events.find(e => e.type === "reasoning");
+        controller.abort(Error(thought?.text));
+      }
+    },
+  });
+  assert.equal(result.status, "generation_failed");
+  assert.equal(observed, "本轮已取消");
+  assert.ok(events.some(e => e.type === "reasoning" && e.text === "PRIVATE_TOOL_CANCEL"));
+  assert.doesNotMatch(JSON.stringify(result) + await diskText(f.memory.root), /PRIVATE_TOOL_CANCEL/);
+});
+
+for (const method of ["receive", "openTurn"] as const) {
+  test(`${method} never persists a preview echoed during final cancellation or a failed retry`, async t => {
+    const f = await fixture(t), controller = new AbortController();
+    const input = message("cancel-on-end"), preview = "PRIVATE_PREVIEW_CANCEL";
+    f.respond(request => { request.onChunk(preview); return answer("正式正文"); });
+    const options = {
+      signal: controller.signal,
+      onProgress(events: ChannelProgressEvent[]) {
+        if (events.some(e => e.type === "end")) controller.abort(Error(preview));
+      },
+    };
+    const result = method === "receive" ? await f.handle.receive(input, options)
+      : await (await f.handle.openTurn!(input, options)).result();
+    assert.equal(result.status, "delivery_failed");
+    assert.equal(f.deliveries.length, 0);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PREVIEW_CANCEL/);
+    f.send(async () => { throw Error(preview); });
+    const failed = await f.handle.retry(input.peer, input.messageId);
+    assert.equal(failed.status, "delivery_failed");
+    assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_PREVIEW_CANCEL/);
+    assert.doesNotMatch(await diskText(f.memory.root), /PRIVATE_PREVIEW_CANCEL/);
+    f.send(async () => {});
+    assert.equal((await f.handle.retry(input.peer, input.messageId)).status, "sent");
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.deliveries.map(d => d.text), ["正式正文", "正式正文"]);
+  });
+}
+
+test("channel progress ends on generation failure or cancellation without forwarding exceptions or late output", async t => {
+  const f = await fixture(t);
+  for (const status of ["failed", "cancelled"]) {
+    const { events, onProgress } = progressLog(), controller = new AbortController();
+    f.respond(input => {
+      if (status === "failed") throw Error("PRIVATE_FAILURE");
+      controller.abort(Error("PRIVATE_CANCEL"));
+      input.onChunk?.("PRIVATE_LATE");
+      return answer("PRIVATE_LATE");
+    });
+    const turn = await f.handle.openTurn!(message(status), { signal: controller.signal, onProgress });
+    assert.equal((await turn.result()).status, "generation_failed");
+    await until(() => events.at(-1)?.type === "end");
+    assert.deepEqual(events, [{ type: "end", status }]);
+  }
+  assert.equal(f.deliveries.length, 0);
+});
+
 test("openTurn returns during generation; pending additions replace the candidate and retain individual source-bound history", { timeout: 10000 }, async t => {
   const f = await fixture(t), entered = deferred(), gate = f.gate();
   f.respond(async () => {
@@ -321,9 +773,12 @@ test("input during a tool preserves the completed action and closes every tool-c
   ] } : answer("已保留第一步，按补充结束"));
   f.tool(async () => { entered.resolve(); await gate.promise; return { ok: true, result: "第一步已确认成功" }; });
   const turn = await open(f.handle, message("tool", "执行两步")); await entered.promise;
-  assert.equal((await turn.append(message("tool-more", "不要执行第二步"))).status, "accepted");
+  const member = message("tool-more", "不要执行第二步");
+  assert.equal((await turn.append(member)).status, "accepted");
+  const repeated = await open(f.handle, member);
   gate.resolve();
   assert.equal((await turn.result()).status, "sent");
+  assert.deepEqual(await repeated.result(), { ...await turn.result(), messageId: member.messageId, duplicate: true });
   assert.deepEqual(f.calls.map(call => call[0]), ["first_action"]);
   assert.equal(f.requests.length, 2);
   const next = f.requests[1], results = next.filter(row => row.role === "tool");
@@ -354,6 +809,89 @@ test("closeInput retains accepted additions and automatic finalization closes in
   assert.equal(rows.some(row => ["late", "too-late", "after-final", "旧候选"].includes(row.text)), false);
 });
 
+for (const stage of ["generation", "delivery"]) test(`reopening an accepted member during ${stage} follows only the live result`, { timeout: 10000 }, async t => {
+  const f = await fixture(t), model = f.gate(), send = f.gate(), sending = deferred();
+  f.respond(async () => {
+    if (f.requests.length === 1) { await model.promise; return answer("旧候选"); }
+    return answer();
+  });
+  f.send(async () => { sending.resolve(); await send.promise; });
+  const turn = await open(f.handle, message("leader"));
+  await until(() => f.requests.length === 1);
+  const member = { ...message("member", "按这条补充"), images: [picture()] };
+  assert.equal((await turn.append(member)).status, "accepted");
+  if (stage === "delivery") { model.resolve(); await sending.promise; }
+  const interrupted = await f.admin.backup();
+  const [immediate, delayed] = await Promise.all([open(f.handle, member), open(f.handle, member)]);
+  for (const duplicate of [immediate, delayed]) {
+    assert.equal(duplicate.id, turn.id);
+    assert.equal(duplicate.sessionId, turn.sessionId);
+    assert.equal(duplicate.duplicate, true);
+  }
+  assert.equal((await immediate.append(member)).status, "duplicate");
+  assert.equal((await immediate.append(message("unrelated"))).status, "closed");
+  for (const change of [{ sender: "other" }, { text: "不同正文" }, { images: [picture(true)] }])
+    await rejects(() => open(f.handle, { ...member, ...change }), /内容不一致/);
+
+  let settled = false;
+  const waiting = immediate.result().finally(() => { settled = true; });
+  model.resolve(); await sending.promise; await tick();
+  assert.equal(settled, false, "the adapter has not confirmed delivery");
+  const closing = stage === "delivery" ? f.channels.close() : undefined;
+  send.resolve();
+  const sent = await turn.result();
+  await closing;
+  assert.equal(sent.status, "sent");
+  const expected = { ...sent, messageId: member.messageId, duplicate: true };
+  assert.deepEqual(await waiting, expected);
+  assert.deepEqual(await immediate.result(), expected);
+  assert.deepEqual(await delayed.result(), expected);
+  assert.equal(f.channels["inputTurns"].size, 0);
+  assert.deepEqual(f.deliveries.map(row => row.replyTo), ["leader"]);
+  assert.deepEqual((await f.memory.readSession(turn.sessionId)).filter(row => row.type === "message")
+    .map(row => row.text), ["leader", member.text, "最终答案"]);
+
+  // With the same receipts but no running turn, the host must still refuse replay.
+  const fresh = await f.restart("interrupted");
+  await fresh.admin.restore({ id: interrupted.id });
+  const recovered = await (await open(fresh.handle, member)).result();
+  assert.equal(recovered.status, "uncertain");
+  assert.match(recovered.error!, stage === "generation" ? /生成被中断/ : /发送结果未确认/);
+  assert.equal(recovered.deliveryId, sent.deliveryId);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.deliveries.length, 1);
+});
+
+test("an append winning the reservation race still resolves through its leader after completion", { timeout: 10000 }, async t => {
+  const f = await fixture(t), model = f.gate(), read = deferred(), resume = f.gate();
+  f.respond(async () => { await model.promise; return answer(); });
+  const turn = await open(f.handle, message("leader"));
+  await until(() => f.requests.length === 1);
+  const member = message("member");
+  const channelRoute = f.memory.channelRoute.bind(f.memory);
+  let pause = true;
+  f.memory.channelRoute = (async (key, update, selection) => {
+    const result = await channelRoute(key, update, selection);
+    if (pause && typeof selection === "object" && selection.leader && result === undefined) {
+      pause = false; read.resolve(); await resume.promise;
+    }
+    return result;
+  }) as Memory["channelRoute"];
+  const opening = open(f.handle, member);
+  await read.promise;
+  assert.equal((await turn.append(member)).status, "accepted");
+  model.resolve();
+  const sent = await turn.result();
+  assert.equal(sent.status, "sent");
+  resume.resolve();
+  const duplicate = await opening;
+  assert.equal(duplicate.id, turn.id);
+  assert.deepEqual(await duplicate.result(), { ...sent, messageId: member.messageId, duplicate: true });
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(f.channels["inputTurns"].size, 0);
+});
+
 test("leader and member duplicates share one result and stay linked after a fresh memory/channel instance", { timeout: 10000 }, async t => {
   const f = await fixture(t), entered = deferred(), gate = f.gate();
   f.respond(async () => { if (f.requests.length === 1) { entered.resolve(); await gate.promise; } return answer(); });
@@ -381,6 +919,60 @@ test("leader and member duplicates share one result and stay linked after a fres
     }
   }
   assert.equal(f.requests.length, before); assert.equal(f.deliveries.length, 1);
+});
+
+for (const scenario of ["normal", "cancel", "cancel after failed sent commit"]) test(`a queued retry cannot overwrite a confirmed reply (${scenario})`, { timeout: 10000 }, async t => {
+  const f = await fixture(t), entered = deferred(), gate = f.gate();
+  const leader = message("queued-leader");
+  const failedCommit = scenario === "cancel after failed sent commit";
+  if (failedCommit) {
+    const mutate = f.memory.channelRoute.bind(f.memory);
+    f.memory.channelRoute = ((key, update, selection) => mutate(key, async (route, sessions) => {
+      const next = await update(route, sessions);
+      if (next.route && Object.values<any>(next.route.receipts).some(({ receipt }) =>
+        receipt.external_message_id === leader.messageId && receipt.status === "sent")) throw Error("synthetic sent commit failure");
+      return next;
+    }, selection)) as Memory["channelRoute"];
+  }
+  f.send(async row => {
+    if (row.text === "barrier") { entered.resolve(); await gate.promise; }
+  });
+  const barrier = f.handle.send({ peer: leader.peer, messageId: "barrier", text: "barrier" });
+  await entered.promise;
+  // Observe admission to the real queue. Neither attempt can run until both are waiting.
+  const admission = t.mock.method(f.channels as any, "deliver");
+  const turn = await open(f.handle, leader);
+  await until(() => admission.mock.callCount() === 1);
+  const controller = new AbortController();
+  const retry = f.handle.retry(leader.peer, leader.messageId, { signal: controller.signal });
+  await until(() => admission.mock.callCount() === 2);
+  if (scenario !== "normal") controller.abort();
+  gate.resolve();
+  await barrier;
+  const [first, second] = await Promise.all([turn.result(), retry]);
+  assert.equal(first.status, "sent");
+  const restarted = await f.restart();
+  const read = await restarted.handle.receive(leader);
+  if (failedCommit) {
+    assert.match(first.error!, /回执保存失败/);
+    await assert.rejects(() => restarted.handle.retry(leader.peer, leader.messageId), /不能重放/);
+    assert.equal(second.status, "uncertain");
+    assert.equal(read.status, "uncertain");
+    assert.equal(f.deliveries.filter(row => row.deliveryId === first.deliveryId).length, 1);
+    assert.equal(f.requests.length, 1);
+    return;
+  }
+  const last = await restarted.handle.retry(leader.peer, leader.messageId);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.deliveries.filter(row => row.deliveryId === first.deliveryId).length, 1);
+  for (const result of [second, read, last]) {
+    assert.equal(result.deliveryId, first.deliveryId);
+    assert.equal(result.status, "sent");
+    assert.equal(result.duplicate, true);
+  }
+  const rows = (await restarted.memory.readSession(turn.sessionId))
+    .filter(row => row.type === "channel_receipt" && row.delivery_id === first.deliveryId);
+  assert.deepEqual(rows.map(row => row.status), ["pending", "generated", "delivering", "sent"]);
 });
 
 test("retrying a member retries only its leader's failed delivery with the same delivery ID", { timeout: 10000 }, async t => {
@@ -470,12 +1062,16 @@ test("caller cancellation and adapter disposal reject additions and suppress lat
       return { text: "不能留下的候选", toolCalls: [{ id: "late", name: "first_action", arguments: "{}" }] };
     });
     const turn = await open(f.handle, message(mode), controller.signal); await entered.promise;
-    await turn.append(message(mode + "-accepted", "取消前已接纳"));
+    const accepted = message(mode + "-accepted", "取消前已接纳");
+    await turn.append(accepted);
+    const repeated = await open(f.handle, accepted);
     if (mode === "signal") controller.abort(Error("synthetic cancel")); else f.handle.dispose();
     assert.equal(requestSignal!.aborted, true);
     assert.equal((await turn.append(message(mode + "-late"))).status, "cancelled");
     gate.resolve();
     assert.equal((await turn.result()).status, "generation_failed");
+    assert.deepEqual(await repeated.result(), { ...await turn.result(), messageId: accepted.messageId, duplicate: true });
+    assert.equal(f.channels["inputTurns"].size, 0);
     const rows = await f.memory.readSession(turn.sessionId);
     assert.equal(rows.some(row => row.type === "message" && row.role === "assistant"), false);
     assert.equal(JSON.stringify(rows).includes("不能留下的候选"), false);
@@ -546,11 +1142,14 @@ test("an isolated installed plugin uses open, append, close and result through t
   const turn = await f.api.open("one", message("rpc-first", "RPC原始输入")); await entered.promise;
   assert.equal(typeof turn.id, "string"); assert.equal(typeof turn.sessionId, "string");
   assert.equal((await f.api.append("one", message("rpc-second", "RPC追加输入"))).status, "accepted");
+  const repeated = await f.api.open("member", message("rpc-second", "RPC追加输入"));
+  assert.equal(repeated.id, turn.id); assert.equal(repeated.duplicate, true);
   await f.api.close("one");
   assert.equal((await f.api.append("one", message("rpc-closed"))).status, "closed");
   gate.resolve();
   const result = await f.api.result("one");
   assert.equal(result.status, "sent"); assert.equal(result.text, "RPC最终回复");
+  assert.deepEqual(await f.api.result("member"), { ...result, duplicate: true, messageId: "rpc-second" });
   assert.equal((await f.api.result("one")).deliveryId, result.deliveryId);
   assert.equal(f.requests.length, 2); assert.match(JSON.stringify(f.requests[1]), /RPC追加输入/);
   const delivered = await f.api.deliveries();

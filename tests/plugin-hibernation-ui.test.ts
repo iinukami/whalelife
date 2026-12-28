@@ -269,3 +269,83 @@ test("已保存的自定义分钟切走再切回仍留着；暂用全局的出�
   assert.equal(groupInput.value, "17");
   assert.equal(childSelect.options[1].textContent, "出厂默认（暂用全局 13 分钟）");
 });
+
+test("带秒的快照：全局与单插件都能选单位，秒数存平级、分钟兼容向上取整，出厂秒也有「出厂默认」", async t => {
+  const { app, button, dialog, snapshot } = fixture();
+  const snap = snapshot as any;
+  snap.idleMinutes = 5;
+  snap.idleSeconds = 20;
+  snap.idleSecondsByPlugin = {};
+  snap.idleMinutesByPlugin = { group: { mode: "plugin" } };
+  snap.plugins[0].idleMode = "plugin";
+  snap.plugins[0].pluginIdleSeconds = 37;
+  snap.plugins[0].pluginIdleMinutes = null;
+  snap.plugins[1].pluginIdleSeconds = null;
+  const payloads: any[] = [];
+  t.mock.method(globalThis, "fetch", async (_path: string, init: RequestInit) => {
+    if (init.method === "POST") payloads.push(JSON.parse(String(init.body)));
+    return Response.json(snapshot);
+  });
+  await bindPluginHibernation(app);
+  button.onclick();
+  // 全局显示的是实际生效的秒（20），不是分钟 5
+  assert.match(dialog.body, /name="idleMinutes" required value="20"/);
+  assert.match(dialog.body, /<select name="idleUnit"[^>]*>(?:(?!<\/select>)[\s\S])*?<option value="seconds" selected>/);
+  // 出厂声明 37 秒：这一行有「出厂默认」选项，数字框显示 37、单位是秒
+  assert.match(dialog.body, /name="idleMode:group" data-hibernation-mode="group" data-hibernation-default="37" data-hibernation-default-unit="seconds"/);
+  assert.match(dialog.body, /name="idleMode:group"[\s\S]*?<option value="plugin"[^>]*>出厂默认<\/option>/);
+  assert.match(dialog.body, /name="idleMinutesFor:group" value="37"/);
+  assert.match(dialog.body, /name="idleUnitFor:group"[^>]*>(?:(?!<\/select>)[\s\S])*?<option value="seconds" selected>/);
+  // 全局改 9 分钟、group 自定义 15 秒、child 跟随全局
+  const draft = new FormData();
+  draft.set("idleMinutes", "9");
+  draft.set("idleUnit", "minutes");
+  draft.set("idleMode:group", "custom");
+  draft.set("idleMinutesFor:group", "15");
+  draft.set("idleUnitFor:group", "seconds");
+  draft.set("idleMode:group/child", "global");
+  await dialog.submit(draft);
+  const payload = payloads.at(-1);
+  assert.equal(payload.idleMinutes, 9);
+  assert.equal(payload.idleSeconds, null);
+  assert.deepEqual(payload.idleMinutesByPlugin, { group: { mode: "custom", idleMinutes: 1 } });
+  assert.deepEqual(payload.idleSecondsByPlugin, { group: 15 });
+  // 秒超上限被拒；分钟后切回分钟则不再留秒
+  draft.set("idleMinutesFor:group", "86401");
+  await assert.rejects(dialog.submit(draft), /1–86400/);
+  draft.set("idleMinutesFor:group", "15");
+  draft.set("idleUnitFor:group", "minutes");
+  await dialog.submit(draft);
+  assert.deepEqual(payloads.at(-1).idleSecondsByPlugin, {});
+  assert.deepEqual(payloads.at(-1).idleMinutesByPlugin, { group: { mode: "custom", idleMinutes: 15 } });
+  // 全局用秒：idleMinutes 留原值、idleSeconds 是新值
+  draft.set("idleMinutes", "30");
+  draft.set("idleUnit", "seconds");
+  draft.set("idleMode:group", "plugin");
+  await dialog.submit(draft);
+  assert.equal(payloads.at(-1).idleSeconds, 30);
+  assert.equal(payloads.at(-1).idleMinutes, 5);
+  draft.set("idleMinutes", "86401");
+  draft.set("idleUnit", "seconds");
+  await assert.rejects(dialog.submit(draft), /1–86400/);
+});
+
+
+test("旧版快照（没有秒级字段）仍只发分钟字段，不发送旧宿主不认识的键", async t => {
+  const { app, button, dialog, snapshot } = fixture();
+  assert.equal("idleSecondsByPlugin" in snapshot, false);
+  const payloads: any[] = [];
+  t.mock.method(globalThis, "fetch", async (_path: string, init: RequestInit) => {
+    if (init.method === "POST") payloads.push(JSON.parse(String(init.body)));
+    return Response.json(snapshot);
+  });
+  await bindPluginHibernation(app);
+  button.onclick();
+  assert.doesNotMatch(dialog.body, /name="idleUnit"/);
+  const draft = new FormData();
+  draft.set("idleMinutes", "7");
+  draft.set("idleMode:group", "custom");
+  draft.set("idleMinutesFor:group", "45");
+  await dialog.submit(draft);
+  assert.deepEqual(Object.keys(payloads.at(-1)).sort(), ["alwaysOn", "enabled", "idleMinutes", "idleMinutesByPlugin", "revision"]);
+});

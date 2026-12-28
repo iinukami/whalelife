@@ -995,6 +995,7 @@ input.pref-toggle[type="checkbox"] {
 .service-line small {
   display: block;
   font-size: 11px;
+  overflow-wrap: anywhere;
 }
 .service-line .badge {
   margin-left: auto;
@@ -1072,6 +1073,22 @@ input.pref-toggle[type="checkbox"] {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 20px;
+}
+.bindings-side {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+.console-preference {
+  padding-block: 12px;
+}
+.console-preference p {
+  margin-bottom: 12px;
+  font-size: 13px;
+  line-height: 1.75;
+  text-wrap: balance;
+  color: #656b7b;
 }
 .binding-row {
   padding: 20px 0;
@@ -1185,13 +1202,18 @@ dialog:has(#plugin-hibernation-options) { width: min(640px, calc(100vw - 32px));
 .hibernation-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .hibernation-name { line-height: 1.35; }
 .hibernation-item code { color: var(--muted); font-size: 11px; margin-left: 4px; }
+.hibernation-item .hibernation-parent { padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 11px; }
 .hibernation-always { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; font-size: 12px; color: var(--muted); cursor: pointer; }
 .hibernation-idle { display: flex; align-items: center; gap: 6px; justify-self: end; }
-.hibernation-idle select { width: 168px; max-width: 168px; }
+.hibernation-idle > select { width: 168px; max-width: 168px; }
+.hibernation-idle select[data-hibernation-unit] { width: 46px; max-width: 46px; padding-inline: 4px; }
+.hibernation-global { display: inline-flex; align-items: center; gap: 4px; }
+#plugin-hibernation-options .hibernation-global select { width: auto; }
 .hibernation-minutes { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; color: var(--muted); }
 .hibernation-unit { font-size: 12px; color: var(--muted); }
 #plugin-hibernation-options .hibernation-idle input[type="number"] { width: 66px; text-align: right; }
-#plugin-hibernation-options .hibernation-idle input[type="number"]:disabled { opacity: .45; }
+#plugin-hibernation-options .hibernation-idle input[type="number"]:disabled,
+#plugin-hibernation-options .hibernation-idle select:disabled { opacity: .45; }
 @media (max-width: 560px) {
   .hibernation-item { grid-template-columns: minmax(0, 1fr); }
   .hibernation-idle { justify-self: start; }
@@ -2327,6 +2349,10 @@ html:has(#store-drawer[open]) { overflow: hidden; }
 .toast.error {
   background: #a74557;
 }
+/* 对话页的提示避开图片移除键和发送按钮，恢复跟随时也不遮挡输入区。 */
+body:has(#chat-form) .toast {
+  bottom: min(280px, 40vh);
+}
 dialog {
   border: 1px solid var(--line);
   border-radius: 17px;
@@ -2838,6 +2864,14 @@ dialog::backdrop {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 10px 0;
+}
+.memory-record-preview {
+  max-height: min(40vh, 340px);
+  overflow: auto;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
 }
 .memory-background { overflow-wrap: anywhere; }
 .memory-background .row { flex-wrap: wrap; }

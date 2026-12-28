@@ -37,22 +37,36 @@ function showSnapshot(app, button, data) {
   button.onclick = () => openSettings(app, button, data);
 }
 
-// 闲置时间三档：跟随全局 / 出厂默认（插件在 plugin.yaml 里声明 idleMinutes）/ 自定义。
+// 闲置时间三档：跟随全局 / 出厂默认（plugin.yaml 的 hibernation.idleMinutes 或 idleSeconds）/ 自定义。
+// 现代宿主（快照带 idleSecondsByPlugin 或 idleSeconds）另给单位：分钟 1–1440 或秒 1–86400。
+const isModern = data => data.idleSecondsByPlugin !== undefined || data.idleSeconds !== undefined;
+const globalIdle = data => Number.isFinite(data.idleSeconds) ? { value: data.idleSeconds, unit: "seconds" } : { value: data.idleMinutes, unit: "minutes" };
+const unitName = unit => unit === "seconds" ? "秒" : "分钟";
+
 function idleControls(id, plugin, data) {
   const setting = data.idleMinutesByPlugin?.[id];
+  const customSeconds = data.idleSecondsByPlugin?.[id];
   const mode = setting?.mode === "custom" ? "custom" : setting?.mode === "plugin" ? "plugin" : "global";
-  const pluginDefault = Number.isFinite(plugin.pluginIdleMinutes) ? plugin.pluginIdleMinutes : null;
-  // 选过「出厂默认」但插件这份版本暂时没声明分钟：仍保留这一档、注明暂用全局，保存时不当成「跟随全局」删掉；
+  const factorySeconds = Number.isFinite(plugin.pluginIdleSeconds) ? plugin.pluginIdleSeconds : null;
+  const factoryMinutes = Number.isFinite(plugin.pluginIdleMinutes) ? plugin.pluginIdleMinutes : null;
+  const factory = factorySeconds !== null ? { value: factorySeconds, unit: "seconds" }
+    : factoryMinutes !== null ? { value: factoryMinutes, unit: "minutes" } : null;
+  // 选过「出厂默认」但插件这份版本暂时没声明：仍保留这一档、注明暂用全局，保存时不当成「跟随全局」删掉；
   // 插件恢复声明后原选择照旧生效。
-  const pending = mode === "plugin" && pluginDefault === null;
+  const pending = mode === "plugin" && factory === null;
+  const g = globalIdle(data);
   const options = [
     `<option value="global"${mode === "global" ? " selected" : ""}>跟随全局</option>`,
-    ...(pluginDefault === null && !pending ? [] : [`<option value="plugin"${mode === "plugin" ? " selected" : ""}>${pending ? `出厂默认（暂用全局 ${e(data.idleMinutes)} 分钟）` : "出厂默认"}</option>`]),
+    ...(factory === null && !pending ? [] : [`<option value="plugin"${mode === "plugin" ? " selected" : ""}>${pending ? `出厂默认（暂用全局 ${e(g.value)} ${unitName(g.unit)}）` : "出厂默认"}</option>`]),
     `<option value="custom"${mode === "custom" ? " selected" : ""}>自定义</option>`,
   ];
-  const shown = mode === "custom" ? setting.idleMinutes : mode === "plugin" ? (pluginDefault ?? data.idleMinutes) : data.idleMinutes;
-  return `<span class="hibernation-idle"><select name="idleMode:${e(id)}" data-hibernation-mode="${e(id)}" data-hibernation-default="${pluginDefault ?? ""}" aria-label="闲置时间">${options.join("")}</select>
-    <span class="hibernation-minutes"><input type="number" min="1" max="1440" step="1" name="idleMinutesFor:${e(id)}" value="${e(shown)}" aria-label="自定义闲置分钟" title="自定义闲置分钟（1–1440）"${mode === "custom" ? "" : " disabled"}><span class="hibernation-unit">分</span></span></span>`;
+  const unit = mode === "custom" ? (customSeconds !== undefined ? "seconds" : "minutes") : mode === "plugin" ? (factory?.unit ?? g.unit) : g.unit;
+  const shown = mode === "custom" ? (customSeconds !== undefined ? customSeconds : setting.idleMinutes) : mode === "plugin" ? (factory?.value ?? g.value) : g.value;
+  const unitSelect = isModern(data)
+    ? `<select name="idleUnitFor:${e(id)}" data-hibernation-unit="${e(id)}" aria-label="闲置时间单位"${mode === "custom" ? "" : " disabled"}><option value="minutes"${unit === "minutes" ? " selected" : ""}>分</option><option value="seconds"${unit === "seconds" ? " selected" : ""}>秒</option></select>`
+    : '<span class="hibernation-unit">分</span>';
+  return `<span class="hibernation-idle"><select name="idleMode:${e(id)}" data-hibernation-mode="${e(id)}" data-hibernation-default="${factory ? e(factory.value) : ""}" data-hibernation-default-unit="${factory ? e(factory.unit) : ""}" aria-label="闲置时间">${options.join("")}</select>
+    <span class="hibernation-minutes"><input type="number" min="1" max="${unit === "seconds" ? 86400 : 1440}" step="1" name="idleMinutesFor:${e(id)}" value="${e(shown)}" aria-label="自定义闲置时间" title="自定义闲置时间（分钟 1–1440，秒 1–86400）"${mode === "custom" ? "" : " disabled"}>${unitSelect}</span></span>`;
 }
 
 function bindIdleModes(app) {
@@ -60,38 +74,65 @@ function bindIdleModes(app) {
   const selects = root?.querySelectorAll?.("select[data-hibernation-mode]");
   if (!selects?.length) return;
   const global = root.querySelector?.("input[name=idleMinutes]");
+  const globalUnit = root.querySelector?.("select[name=idleUnit]");
   const field = select => root.querySelector(`input[name="idleMinutesFor:${select.dataset.hibernationMode}"]`);
-  // 本次在「自定义」里填过的数：切走再切回来还留着。
+  const unitField = select => root.querySelector(`select[data-hibernation-unit="${select.dataset.hibernationMode}"]`);
+  // 本次在「自定义」里填过的数及单位：切走再切回来还留着。
   const drafts = new Map();
+  const range = (input, unit) => { if (input) input.max = unit === "seconds" ? "86400" : "1440"; };
   const sync = select => {
     const input = field(select);
     if (!input) return;
-    input.disabled = select.value !== "custom";
-    // 非自定义时，数字框显示这一档实际会用到的分钟：出厂默认取插件声明值（缺声明时暂用全局），跟随全局取全局框当前值。
-    if (select.value === "plugin") input.value = select.dataset.hibernationDefault || (global?.value ?? "");
-    else if (select.value === "global") input.value = global?.value ?? "";
-    else if (drafts.has(select)) input.value = drafts.get(select);
+    const unit = unitField(select);
+    const mode = select.value;
+    input.disabled = mode !== "custom";
+    if (unit) unit.disabled = mode !== "custom";
+    // 非自定义时，数字框显示这一档实际会用到的值：出厂默认取插件声明值（缺声明时暂用全局），跟随全局取全局框当前值。
+    if (mode === "plugin") {
+      input.value = select.dataset.hibernationDefault || (global?.value ?? "");
+      if (unit) unit.value = select.dataset.hibernationDefaultUnit || globalUnit?.value || "minutes";
+    } else if (mode === "global") {
+      input.value = global?.value ?? "";
+      if (unit) unit.value = globalUnit?.value ?? "minutes";
+    } else if (drafts.has(select)) {
+      const draft = drafts.get(select);
+      input.value = draft.value;
+      if (unit) unit.value = draft.unit;
+    }
+    range(input, unit ? unit.value : "minutes");
   };
   for (const select of selects) {
     const input = field(select);
+    const unit = unitField(select);
     // 已保存的自定义值先记进草稿：没改数字就切走再切回，不至于被全局值顶掉。
-    if (input && select.value === "custom") drafts.set(select, input.value);
-    input?.addEventListener?.("input", () => { if (select.value === "custom") drafts.set(select, input.value); });
+    if (input && select.value === "custom") drafts.set(select, { value: input.value, unit: unit ? unit.value : "minutes" });
+    input?.addEventListener?.("input", () => { if (select.value === "custom") drafts.set(select, { value: input.value, unit: unit ? unit.value : "minutes" }); });
+    unit?.addEventListener?.("change", () => {
+      if (select.value !== "custom") return;
+      drafts.set(select, { value: input?.value ?? "", unit: unit.value });
+      range(input, unit.value);
+    });
     select.addEventListener("change", () => sync(select));
   }
-  global?.addEventListener?.("input", () => {
+  const syncGlobals = () => {
     for (const select of selects) {
       const input = field(select);
+      const unit = unitField(select);
       if (select.value === "global") {
-        if (input) input.value = global.value;
+        if (input) input.value = global?.value ?? "";
+        if (unit) unit.value = globalUnit?.value ?? "minutes";
+        range(input, unit ? unit.value : "minutes");
       } else if (select.value === "plugin" && !select.dataset.hibernationDefault) {
         // 「出厂默认（暂用全局）」：数字框和那一档的文字都跟着全局框走，别停在打开时的旧值。
-        if (input) input.value = global.value;
+        if (input) input.value = global?.value ?? "";
+        if (input) range(input, unit ? unit.value : "minutes");
         const option = [...(select.options ?? [])].find?.(item => item.value === "plugin");
-        if (option) option.textContent = `出厂默认（暂用全局 ${global.value} 分钟）`;
+        if (option) option.textContent = `出厂默认（暂用全局 ${global?.value ?? ""} ${unitName(globalUnit?.value === "seconds" ? "seconds" : "minutes")}）`;
       }
     }
-  });
+  };
+  global?.addEventListener?.("input", syncGlobals);
+  globalUnit?.addEventListener?.("change", syncGlobals);
 }
 
 // 搜索框：按插件名或 id 过滤候选行；被隐藏的行不卸载控件，表单里已填的内容照旧留用。
@@ -129,24 +170,26 @@ function settingsBody(data, names) {
   const choices = [], unavailable = [];
   const alwaysOn = new Set(data.alwaysOn);
   for (const plugin of data.plugins) {
-    const { id, eligible, reason } = plugin;
+    const { id, eligible, reason, parent } = plugin;
     const name = names.get(id);
     const title = name && name !== id ? `${e(name)} <code>${e(id)}</code>` : e(id);
+    // 子插件标一个「子插件」，一眼看出它不是顶层
+    const mark = parent ? ` <small class="hibernation-parent" title="子插件，属于 ${e(parent)}">子插件</small>` : "";
     if (eligible) {
-      choices.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}</span><label class="hibernation-always"><input type="checkbox" name="alwaysOn" value="${e(id)}" ${alwaysOn.has(id) ? "checked" : ""}><span>保持常驻</span></label></span>${idleControls(id, plugin, data)}</div>`);
+      choices.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}${mark}</span><label class="hibernation-always"><input type="checkbox" name="alwaysOn" value="${e(id)}" ${alwaysOn.has(id) ? "checked" : ""}><span>保持常驻</span></label></span>${idleControls(id, plugin, data)}</div>`);
     } else {
-      unavailable.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}</span><small class="pref-description">${e(reason || "当前不支持休眠")}</small></span></div>`);
+      unavailable.push(`<div class="hibernation-item"><span class="hibernation-meta"><span class="hibernation-name">${title}${mark}</span><small class="pref-description">${e(reason || "当前不支持休眠")}</small></span></div>`);
     }
   }
   return `<fieldset id="plugin-hibernation-options">
     <label class="pref-row"><span><span class="pref-title">空闲时自动休眠</span>
       <span class="pref-description">仅释放支持休眠的插件进程。下次使用时自动唤醒，首次响应可能稍慢。已停用的插件不会被唤醒。</span></span>
       <input class="pref-toggle" type="checkbox" role="switch" name="enabled" ${data.enabled ? "checked" : ""}></label>
-    <label class="pref-row"><span><span class="pref-title">闲置时间（分钟）</span><span class="pref-description">可填 1–1440 的整数，默认 5 分钟。</span></span>
-      <input type="number" min="1" max="1440" step="1" name="idleMinutes" required value="${e(data.idleMinutes)}"></label>
+    <label class="pref-row"><span><span class="pref-title">闲置时间</span><span class="pref-description">${isModern(data) ? "分钟可填 1–1440 的整数（默认 5）；秒可填 1–86400 的整数。秒级阈值每次唤醒都要重建进程，别设得比常用调用间隔还短。" : "可填 1–1440 的整数，默认 5 分钟。"}</span></span>
+      <span class="hibernation-global"><input type="number" min="1" max="${globalIdle(data).unit === "seconds" ? 86400 : 1440}" step="1" name="idleMinutes" required value="${e(globalIdle(data).value)}">${isModern(data) ? `<select name="idleUnit" aria-label="闲置时间单位"><option value="minutes"${globalIdle(data).unit === "minutes" ? " selected" : ""}>分</option><option value="seconds"${globalIdle(data).unit === "seconds" ? " selected" : ""}>秒</option></select>` : '<span class="hibernation-unit">分</span>'}</span></label>
     ${choices.length ? `<div class="hibernation-filter"><h3 class="pref-title">可休眠的插件</h3>
       <input type="search" id="plugin-hibernation-search" placeholder="搜索插件名或 id" aria-label="搜索插件（按名称或 id 过滤）" autocomplete="off"></div>
-      <p class="pref-description">每个可休眠插件的闲置时间可选：跟随全局、出厂默认（插件自带的默认分钟）或自定义。勾「保持常驻」后，即使开启自动休眠也不会休眠。</p>
+      <p class="pref-description">每个可休眠插件的闲置时间可选：跟随全局、出厂默认（插件自带的阈值）或自定义（分钟或秒）。勾「保持常驻」后，即使开启自动休眠也不会休眠。</p>
       <div class="hibernation-list">${choices.join("")}</div>` : '<p class="pref-description">当前没有可休眠的插件。</p>'}
     ${unavailable.length ? `<details class="hibernation-unavailable"><summary>暂不参与休眠（${unavailable.length}）</summary><div class="hibernation-list">${unavailable.join("")}</div></details>` : ""}
     ${choices.length ? '<p id="plugin-hibernation-nomatch" class="pref-description" hidden>没有匹配的插件。</p>' : ""}
@@ -171,31 +214,47 @@ function openSettings(app, button, data) {
     input?.select?.();
   };
   app.dialog("插件休眠", settingsBody(data, names), async form => {
-    const idleMinutes = Number(form.get("idleMinutes"));
-    if (!Number.isInteger(idleMinutes) || idleMinutes < 1 || idleMinutes > 1440)
-      throw Error("请填写 1–1440 之间的整数分钟。");
+    const modern = isModern(data);
+    const unit = modern && String(form.get("idleUnit") || "minutes") === "seconds" ? "seconds" : "minutes";
+    const idleValue = Number(form.get("idleMinutes"));
+    if (!Number.isInteger(idleValue) || idleValue < 1 || idleValue > (unit === "seconds" ? 86400 : 1440))
+      throw Error(unit === "seconds" ? "请填写 1–86400 之间的整数秒。" : "请填写 1–1440 之间的整数分钟。");
     // 未安装、已停用或暂不支持休眠的插件没有可编辑项，原有偏好随版本一起提交。
     const alwaysOn = data.alwaysOn.filter(id => !editable.has(id));
     alwaysOn.push(...form.getAll("alwaysOn").filter(id => editable.has(id)));
     const idleMinutesByPlugin = {};
+    const idleSecondsByPlugin = {};
     for (const [id, setting] of Object.entries(data.idleMinutesByPlugin ?? {})) if (!editable.has(id)) idleMinutesByPlugin[id] = setting;
+    for (const [id, seconds] of Object.entries(data.idleSecondsByPlugin ?? {})) if (!editable.has(id)) idleSecondsByPlugin[id] = seconds;
     for (const id of editable) {
       const mode = String(form.get(`idleMode:${id}`) || "global");
       if (mode === "plugin") idleMinutesByPlugin[id] = { mode: "plugin" };
       else if (mode === "custom") {
+        const rowUnit = modern && String(form.get(`idleUnitFor:${id}`) || "minutes") === "seconds" ? "seconds" : "minutes";
         const raw = form.get(`idleMinutesFor:${id}`);
-        const minutes = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
-        if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+        const value = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+        if (!Number.isInteger(value) || value < 1 || value > (rowUnit === "seconds" ? 86400 : 1440)) {
           revealRow(id);
-          throw Error(`「${names.get(id) || id}」的自定义闲置分钟须为 1–1440 之间的整数。`);
+          throw Error(`「${names.get(id) || id}」的自定义闲置时间须为 ${rowUnit === "seconds" ? "1–86400 之间的整数秒" : "1–1440 之间的整数分钟"}。`);
         }
-        idleMinutesByPlugin[id] = { mode: "custom", idleMinutes: minutes };
+        if (rowUnit === "seconds") {
+          // 旧版只认 idleMinutesByPlugin：兼容分钟向上取整，精确秒数另存平级 idleSecondsByPlugin
+          idleMinutesByPlugin[id] = { mode: "custom", idleMinutes: Math.max(1, Math.ceil(value / 60)) };
+          idleSecondsByPlugin[id] = value;
+        } else idleMinutesByPlugin[id] = { mode: "custom", idleMinutes: value };
       }
     }
     const options = app.content.ownerDocument.getElementById("plugin-hibernation-options");
     options.disabled = true;
     try {
-      const saved = await api(endpoint, { revision: data.revision, enabled: form.has("enabled"), idleMinutes, alwaysOn, idleMinutesByPlugin });
+      const payload = { revision: data.revision, enabled: form.has("enabled"), alwaysOn,
+        idleMinutes: unit === "seconds" ? data.idleMinutes : idleValue, idleMinutesByPlugin };
+      // 秒级字段只有新版宿主才认（快照里有）：旧宿主只发生它认识的。
+      if (modern) {
+        payload.idleSeconds = unit === "seconds" ? idleValue : null;
+        payload.idleSecondsByPlugin = idleSecondsByPlugin;
+      }
+      const saved = await api(endpoint, payload);
       if (currentButton(app) === button) showSnapshot(app, button, saved);
       else if (currentButton(app)) void bindPluginHibernation(app);
       app.toast("插件休眠设置已保存");

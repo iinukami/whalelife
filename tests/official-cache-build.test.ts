@@ -86,6 +86,8 @@ test("cross-build CLI selects only a verified target and rechecks the published 
   const result = await f.pack("linux", "arm64");
   const script = join(f.root, "market/tools/cache-official.mjs");
   await mkdir(join(f.root, "market/tools"), { recursive: true });
+  await mkdir(join(f.root, "core"), { recursive: true });
+  await copyFile(new URL("../core/package-mutable-json.ts", import.meta.url), join(f.root, "core/package-mutable-json.ts"));
   await copyFile(tool, script);
   const register = (sha256: string) => writeFile(join(f.root, "market/official-releases.json"), JSON.stringify({
     plugins: [{ ...f.plugin, verifiedReleases: [{ ...f.release, platform: "linux", arch: "arm64", ...result, sha256 }] }],

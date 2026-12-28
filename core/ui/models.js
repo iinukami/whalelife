@@ -93,6 +93,17 @@ const templates = [
     mark: "C",
   },
   {
+    id: "opencode-go",
+    label: "OpenCode Go",
+    chatSubtitle: "OpenCode Console 密钥",
+    types: ["chat"],
+    protocol: "openai-compatible",
+    base_url: "https://opencode.ai/inference/go/openai/v1",
+    example: "deepseek-v4.1-flash",
+    note: "需要 OpenCode Go 套餐（官方 Go 套餐面向编码代理流量，如主要用于日常陪聊请按需选用）。Key 取自 OpenCode Console；主干会按服务要求发送对话会话与客户端标识。",
+    mark: "OC",
+  },
+  {
     id: "local",
     label: "本地服务 · OpenAI 兼容",
     chatSubtitle: "填写本地模型服务地址",
@@ -153,6 +164,11 @@ function issueFor(config, model) {
 }
 export const visibleModels = (config, type) =>
   config.models.filter((m) => m.type === type && !issueFor(config, m));
+function isOpencodeGoUrl(url) {
+  const h = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (h !== "opencode.ai" && !h.endsWith(".opencode.ai")) return false;
+  return url.pathname === "/inference/go" || url.pathname.startsWith("/inference/go/");
+}
 function inferTemplate(provider, type) {
   if (!["openai-compatible", "dashscope"].includes(provider.protocol)) return "plugin";
   if (provider.protocol === "dashscope") return "dashscope";
@@ -163,14 +179,16 @@ function inferTemplate(provider, type) {
       t.protocol === provider.protocol && (t.base_url === endpoint || t.alternateUrls?.includes(endpoint)),
     );
     if (exact) return exact.id;
-    const h = url.hostname;
+    const h = url.hostname.toLowerCase().replace(/\.$/, "");
     if (h === "api.deepseek.com" && type === "chat") return "deepseek";
     if (h === "api.openai.com") return "openai";
     if (h.includes("dashscope") && type === "chat") return "bailian-chat";
+    if (isOpencodeGoUrl(url) && type === "chat") return "opencode-go";
     if (["localhost", "127.0.0.1", "::1"].includes(h)) return "local";
   } catch {}
   return "custom";
 }
+export { inferTemplate };
 const claudeNativeParams = new Set(["max_tokens", "max_completion_tokens", "stop"]);
 function isOfficialClaudeModel(provider, model) {
   return Boolean(provider && inferTemplate(provider, model?.type || "chat") === "claude" &&
@@ -236,6 +254,28 @@ function selectedDraft(app, models) {
   if (!selected) return null;
   app.state.modelSelection = selected.id;
   return (app.state.modelDraft = draftFor(app, selected));
+}
+export function syncModelBinding(app, before) {
+  const { config, modelDraft: d, page } = app.state;
+  const selected = config.bindings[d.type];
+  if (d.use === (before.bindings[d.type] === d.id)) d.use = selected === d.id;
+  d.revision = config.revision;
+  // 费用确认和检测结果绑定原版本，更新后不得沿用。
+  d.cacheDiagnostics?.controller?.abort();
+  delete d.cacheDiagnostics;
+  d.compatibilityRun?.abort();
+  if (page !== "models") return;
+  // 原地同步使用标记，避免在用户连续输入时替换编辑器、丢失光标。
+  const form = app.content.querySelector("#connection-form");
+  if (!form) return;
+  // 手动刷新可能先读到了本次写入。确认后只撤掉版本提示，保留旧连接的修复说明。
+  app.content.querySelector("[data-model-revision-warning]")?.remove();
+  const use = form.querySelector("#setting-use");
+  if (use) use.checked = d.use;
+  for (const row of app.content.querySelectorAll("[data-edit-model]"))
+    row.querySelector("[data-current-model]").hidden = row.dataset.editModel !== selected;
+  const panel = form.querySelector(".model-cache");
+  if (panel) panel.innerHTML = cachePanelBody(app, d);
 }
 export function renderModels(app) {
   // A full render replaces the request's form. Stop its diagnostic work as well
@@ -530,7 +570,7 @@ function renderEditor(app, d) {
   return `<form id="connection-form"><header class="connection-editor-header"><div><h2>${e(d.providerName || "新服务连接")}</h2><p>${e(d.base_url || "填写下面的连接设置")}</p></div><div class="row"><button type="button" class="btn link" data-probe-draft ${supported ? "" : "disabled"}>${icon("bolt")}测试当前模型</button><button type="submit" class="btn primary" id="connection-save" ${d.dirty && !app.state.modelSaving ? "" : "disabled"}>${icon("check")}保存</button></div></header>
     <div class="connection-settings"><div class="settings-section-title"><h3>设置</h3><span id="draft-state">${d.dirty ? "有未保存的修改" : "已保存"}</span></div>
     ${d.repair ? '<div class="configuration-warning repair-note">旧记录已保留。请选择正确的服务类型并填写该服务的 Key；旧 DeepSeek 密钥不会转移到新地址。</div>' : ""}
-    ${d.revision !== app.state.config.revision ? '<div class="configuration-warning repair-note">已保存的配置发生了变化。当前未保存的内容仍保留；请先放弃修改，再根据最新配置重新编辑。</div>' : ""}
+    ${d.revision !== app.state.config.revision ? '<div class="configuration-warning repair-note" data-model-revision-warning>已保存的配置发生了变化。当前未保存的内容仍保留；请先放弃修改，再根据最新配置重新编辑。</div>' : ""}
     <div class="service-notice">${icon("info")}<p>${d.preset
       ? `预设由插件 <bdi>${e(d.preset.owner)}</bdi> 提供，请核对服务地址后再填写密钥。${d.preset.note ? `<br>插件说明 · ${e(d.preset.note)}` : ""}`
       : e(t?.note || "选择要连接的服务，然后填写实际模型名称。")}</p></div>
@@ -603,7 +643,7 @@ function renderConnectionModels(app, d) {
   const models = visibleModels(app.state.config, d.type).filter(
     (m) => m.provider === d.providerId,
   );
-  return `<section class="connection-models"><div class="settings-section-title"><h3>已配置的模型 <span class="badge">${models.length}</span></h3><div class="row"><button type="button" class="btn small tonal" data-fetch-models ${!["openai-compatible", "dashscope"].includes(d.protocol) ? 'disabled title="此协议请自定义添加模型，或使用对应插件获取模型列表"' : ""}>${icon("download")}获取模型列表</button><button type="button" class="btn small" data-custom-model>${icon("plus")}自定义模型</button></div></div><div id="model-list-error" class="form-error" role="alert"></div>${d.protocol === "dashscope" ? '<p class="hint">此连接使用百炼原生嵌入接口，获取文本嵌入模型。千问对话和识图模型请在“对话”中配置百炼兼容接口。</p>' : ""}${models.map((m) => `<button type="button" class="configured-model ${d.id === m.id ? "selected" : ""}" data-edit-model="${e(m.id)}"><span><strong>${e(m.name)}</strong><small>${e(m.model)}</small></span><span class="badge ${m.enabled ? "green" : ""}">${m.enabled ? "已启用" : "已停用"}</span>${app.state.config.bindings[d.type] === m.id ? '<span class="badge">当前使用</span>' : ""}<span class="btn small link">编辑 ${icon("sliders")}</span></button>`).join("") || '<p class="muted">填写下方连接后，获取模型列表并勾选添加，也可手动填写模型。</p>'}</section>`;
+  return `<section class="connection-models"><div class="settings-section-title"><h3>已配置的模型 <span class="badge">${models.length}</span></h3><div class="row"><button type="button" class="btn small tonal" data-fetch-models ${!["openai-compatible", "dashscope"].includes(d.protocol) ? 'disabled title="此协议请自定义添加模型，或使用对应插件获取模型列表"' : ""}>${icon("download")}获取模型列表</button><button type="button" class="btn small" data-custom-model>${icon("plus")}自定义模型</button></div></div><div id="model-list-error" class="form-error" role="alert"></div>${d.protocol === "dashscope" ? '<p class="hint">此连接使用百炼原生嵌入接口，获取文本嵌入模型。千问对话和识图模型请在“对话”中配置百炼兼容接口。</p>' : ""}${models.map((m) => `<button type="button" class="configured-model ${d.id === m.id ? "selected" : ""}" data-edit-model="${e(m.id)}"><span><strong>${e(m.name)}</strong><small>${e(m.model)}</small></span><span class="badge ${m.enabled ? "green" : ""}">${m.enabled ? "已启用" : "已停用"}</span><span class="badge" data-current-model ${app.state.config.bindings[d.type] === m.id ? "" : "hidden"}>当前使用</span><span class="btn small link">编辑 ${icon("sliders")}</span></button>`).join("") || '<p class="muted">填写下方连接后，获取模型列表并勾选添加，也可手动填写模型。</p>'}</section>`;
 }
 export function configWithModels(next, d, choices) {
   if (d.isNew && !d.model.trim()) {
@@ -653,7 +693,7 @@ async function addModels(app, d, choices) {
     await app.saveConfig(next);
     app.state.modelDraft = null;
     app.state.modelSelection = selected?.id;
-    app.render();
+    if (app.state.page === "models") app.render();
   } finally {
     app.state.modelSaving = false;
     refreshCompatibilityButton(app);
@@ -812,6 +852,8 @@ export function bindModels(app) {
   const form = root.querySelector("#connection-form");
   if (!form) return;
   const d = app.state.modelDraft;
+  // 保存期间切出再回来，重建的表单也不能补写随后会被清空的内容。
+  if (d.saving) form.inert = true;
   const cachePanel = form.querySelector(".model-cache");
   if (cachePanel) cachePanel.onclick = (event) => {
     const button = event.target.closest("[data-cache-action]");
@@ -917,21 +959,29 @@ export function bindModels(app) {
     capture(form, d);
     const button = form.querySelector("#connection-save");
     button.disabled = true;
+    d.saving = form.inert = true;
     app.state.modelSaving = true;
     const compatibilityButton = form.querySelector("[data-ai-compatibility]");
     if (compatibilityButton) compatibilityButton.disabled = true;
     try {
       const next = configWithDraft(app.configDraft(), d);
       await app.saveConfig(next);
+    } catch (error) {
+      const current = app.state.modelDraft === d && app.content.querySelector("#connection-form");
+      if (current) {
+        current.inert = false;
+        current.querySelector("#connection-error").textContent = error.message;
+        current.querySelector("#connection-save").disabled = false;
+      } else app.toast(error.message, true);
+      return;
+    } finally {
+      d.saving = app.state.modelSaving = false;
+      refreshCompatibilityButton(app);
+    }
+    if (app.state.modelDraft === d) {
       app.state.modelDraft = null;
       app.state.modelSelection = d.id;
-      app.render();
-    } catch (error) {
-      form.querySelector("#connection-error").textContent = error.message;
-      button.disabled = false;
-    } finally {
-      app.state.modelSaving = false;
-      refreshCompatibilityButton(app);
+      if (app.state.page === "models") app.render();
     }
   };
   form
@@ -1333,7 +1383,7 @@ function deleteConnection(app, d) {
         );
       await app.saveConfig(next);
       app.state.modelDraft = null;
-      app.render();
+      if (app.state.page === "models") app.render();
     },
     "删除配置",
     true,

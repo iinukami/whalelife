@@ -4,6 +4,7 @@
  */
 import { receiveMessageOnPort, type MessagePort } from "node:worker_threads";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { currentToolCall, inToolCall } from "./tool-caller.ts";
 
 type Packet = Record<string, any>;
 type Encoding = "external" | "reply" | "mirror" | "refresh" | "passive";
@@ -19,6 +20,13 @@ const symbols = new Map<string, symbol>([["iterator", Symbol.iterator], ["asyncI
 const keyWire = (key: PropertyKey) => typeof key === "symbol" ? { symbol: [...symbols].find(([, value]) => value === key)?.[0] ?? Symbol.keyFor(key) } : String(key);
 const keyValue = (key: any): PropertyKey => typeof key === "object" ? symbols.get(key.symbol) ?? Symbol.for(key.symbol) : key;
 const messageOf = (error: any) => error?.message ?? String(error);
+
+// The worker keeps waiting for the ordinary synchronous reply while the host
+// can finish asynchronous work. Ordinary Promise results still cross as promises.
+export class DeferredSyncReply {
+  readonly reply: Promise<{ value: unknown }>;
+  constructor(pending: Promise<unknown>) { this.reply = pending.then(value => ({ value })); }
+}
 
 /** Internal transport only. Core APIs remain ordinary typed values and methods. */
 export class PluginRPC {
@@ -179,6 +187,10 @@ export class PluginRPC {
   }
   private send(message: Packet) {
     if (this.ended) throw this.ended;
+    if (message.type === "request") {
+      const caller = currentToolCall();
+      if (caller) message.toolCall = caller;
+    }
     this.transport.send(message);
   }
   encode(value: any, seen = new Set<object>(), origin: Encoding = "external", path?: Settlement, getter = false): any {
@@ -471,6 +483,12 @@ export class PluginRPC {
       return;
     }
     if (message.type !== "request") return;
+    // A nested sync wait can dispatch an unrelated request. Always enter the
+    // packet's own context, including when it has no calling tool.
+    const caller = typeof message.toolCall === "string" ? message.toolCall : undefined;
+    inToolCall(caller, () => this.handleRequest(message));
+  }
+  private handleRequest(message: Packet) {
     try {
       const object = this.objects.get(message.target);
       if (!object) throw Error("插件接口引用已失效");
@@ -480,7 +498,7 @@ export class PluginRPC {
       const source = mirroredSources.get(properties);
       if (source && ["get", "set", "has", "keys"].includes(message.operation)) {
         const fields = { key: message.key, ...(message.operation === "set" ? { value: source.peer.encode(this.decode(message.value)) } : {}) };
-        this.forward(message, source.peer, message.operation, source.id, fields);
+        this.forward(message, source.peer.initial(message.operation, source.id, fields));
         return;
       }
       let result: any, inputs: unknown;
@@ -497,7 +515,7 @@ export class PluginRPC {
         const args = this.decode(message.args), remote = forwarded.get(object);
         inputs = args;
         if (remote) {
-          this.forward(message, remote.peer, "apply", remote.id, { args: remote.peer.encode(args) });
+          this.forward(message, remote.peer.initial("apply", remote.id, { args: remote.peer.encode(args) }));
           return;
         }
         result = object(...args);
@@ -507,6 +525,10 @@ export class PluginRPC {
         result = object[key!](...args);
       }
       else throw Error("未知插件接口操作");
+      if (result instanceof DeferredSyncReply) {
+        this.forward(message, result.reply);
+        return result.reply;
+      }
       if (result instanceof Promise && inputs !== undefined) {
         this.callInputs.set(message.id, inputs);
         const release = () => { this.callInputs.delete(message.id); };
@@ -514,14 +536,16 @@ export class PluginRPC {
       }
       this.flush();
       this.send({ type: "reply", id: message.id, sync: message.sync, ok: true, value: this.encode(result, undefined, "reply") });
+      // Keep the local caller reference only for the lifetime of this handler.
+      if (result instanceof Promise) return result;
     } catch (error) {
       this.send({ type: "reply", id: message.id, sync: message.sync, ok: false, value: this.encode(Error(messageOf(error))) });
     }
   }
-  private forward(message: Packet, peer: PluginRPC, operation: string, id: string, fields: Packet) {
-    void peer.initial(operation, id, fields).then((box) => {
+  private forward(message: Packet, reply: Promise<{ value: any }>) {
+    void reply.then((box) => {
       if (this.ended) return;
-      const value = operation === "get" && box.value && typeof box.value === "object" && mirroredSources.has(box.value)
+      const value = message.operation === "get" && box.value && typeof box.value === "object" && mirroredSources.has(box.value)
         ? this.expose(box.value) : box.value;
       this.send({ type: "reply", id: message.id, sync: message.sync, ok: true, value: this.encode(value) });
     }, (error) => {

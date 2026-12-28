@@ -62,6 +62,29 @@ function serve(t: TestContext, replies: Map<string, unknown>) {
   return requests;
 }
 
+test("reviewed moves use the installed source for matching and only the new repository for delivery", async t => {
+  const fromRepository = github + "original", toRepository = author.repository;
+  const plugin = { ...installed[1], repository:fromRepository };
+  const migration = { fromRepository, toRepository, version:plugin.version, sha256:"b".repeat(64) };
+  serve(t, new Map([[catalogURL, {official:[],community:[{...reviewed,repositoryMigrations:[migration]}]}]]));
+  let authorized = false;
+  const service = new PluginUpdates(new AbortController().signal, async (_reviews, ids) => {
+    assert.ok(ids.has(plugin.id));
+    return authorized ? new Map([[plugin.id,"1.10.0"]]) : new Map();
+  }, registry);
+  assert.deepEqual((await service.list([plugin],unrecognized)).updates, []);
+  authorized = true;
+  const result = await service.list([plugin],unrecognized);
+  assert.deepEqual(result.updates, [{ id:plugin.id, runtimeId:plugin.id, source:"community",
+    migratedFrom:fromRepository, repository:toRepository, installedVersion:plugin.version,
+    latestVersion:"1.10.0", url:toRepository+"/releases/tag/v1.10.0" }]);
+  assert.deepEqual(service.snapshot([plugin]).updates, result.updates);
+  const other = [{...plugin, repository:github+"unknown"}];
+  assert.deepEqual(service.snapshot(other).updates, []);
+  assert.deepEqual((await service.list(other,unrecognized)).updates, []);
+  assert.deepEqual((await service.list([{...plugin, version:"1.8.0"}],unrecognized)).updates, []);
+});
+
 test("updates compare local installations to compatible reviewed packages without disclosing them", async t => {
   const newest = { ...asset("1.10.0"), hostRange: "0.0.9" };
   const publicEntries = [{ ...child, verifiedReleases: [

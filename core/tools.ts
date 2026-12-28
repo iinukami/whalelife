@@ -8,6 +8,7 @@ import type { Logger } from "./logger.ts";
 import { randomUUID, createHash } from "node:crypto";
 import { pluginOrigin } from "./provenance.ts";
 import { receiptSnapshot, type ToolTurn } from "./tool-retention.ts";
+import { runToolHandler } from "./tool-caller.ts";
 import { toolContentSnapshot, ToolContentError } from "./tool-content.ts";
 import type { ToolContentPart } from "./plugin-api.ts";
 import type { ExecutionArchive } from "./execution-archive.ts";
@@ -191,7 +192,8 @@ export class Tools {
       signal.throwIfAborted();
       // Archival writes above can yield while the task completes. Do not start a late delegate.
       if (!this.withinContext(session, tool)) throw Error("隔离任务已结束或工具范围已失效");
-      const result = await tool.run(args, { ...session, signal, ...(turn.transient ? { transientContext: true } : {}) });
+      const result = await runToolHandler(() =>
+        tool.run(args, { ...session, signal, ...(turn.transient ? { transientContext: true } : {}) }));
       // Cancellation cannot undo a completed external operation or replace its true result.
       if (tool.transientResult) {
         if (!result || typeof result !== "object" || !Object.hasOwn(result, "content") || !Object.hasOwn(result, "receipt"))

@@ -55,9 +55,9 @@ test("persona import snapshots the confirmation, creates only a new default pers
   assert.deepEqual(stored.channels, original.channels);
   assert.deepEqual(stored.personas.active, original.personas.active);
   assert.deepEqual(stored.personas[persona.id], {
-    name: draft.name, file: join(dir, persona.id + ".md"), permission: "ask", model: null,
+    name: draft.name, file: `data/personas/${persona.id}.md`, permission: "ask", model: null,
   });
-  assert.equal(await readFile(stored.personas[persona.id].file, "utf8"), draft.prompt);
+  assert.equal(await readFile(join(dir, persona.id + ".md"), "utf8"), draft.prompt);
   assert.deepEqual(manager.config.personas, stored.personas);
   assert.doesNotMatch(JSON.stringify(messages), /SYNTHETIC_PRIVATE/);
 });

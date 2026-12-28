@@ -7,6 +7,7 @@ import { icon, whale } from "./icons.js";
 import { renderRich, detailsState, applyDetailsState, hasVisibleText, avatarLabel } from "./rich.js";
 import { renderModels, bindModels } from "./models.js";
 import { renderPersonas, bindPersonas } from "./personas.js";
+import { watchEditors } from "./persona-transfer.js";
 import { renderMemory, bindMemory, loadMemory } from "./memory.js";
 import { renderContextMeter } from "./context.js";
 import { renderStore, bindStore } from "./plugin-store.js";
@@ -15,9 +16,13 @@ import { togglePassword } from "./console-access.js";
 import { extensionPage, extensionNavigation, extensionActiveKey, extensionSignature, updateExtensionContent } from "./extensions.js";
 import {
   renderOverview,
+  renderOverviewSummary,
   bindOverview,
   renderBindings,
   bindBindings,
+  syncBindingEditors,
+  refreshBindingSession,
+  updateSessionChoice,
   renderPlugins,
   bindPlugins,
   renderChat,
@@ -25,6 +30,9 @@ import {
   renderLogs,
   bindLogs,
 } from "./views.js";
+
+// 旧版不接收新版的编辑草稿。清掉升级前或新版启动未完成时遗留的单次刷新数据。
+try { sessionStorage.removeItem("whalelife.personaEditDrafts"); } catch { /* 浏览器禁用存储 */ }
 
 const pages = {
   memory: { name: "记忆管理", render: renderMemory, bind: bindMemory },
@@ -84,6 +92,7 @@ function plainText(text) {
 
 class ConsoleApp {
   nudges = this.readNudges();
+  pendingTexts = this.readPendingTexts();
   content = $("content");
   chatWS = null;
   logWS = null;
@@ -94,6 +103,7 @@ class ConsoleApp {
   sessionSync = 0;
   sessionReady = false;
   sessionChanging = false;
+  sessionFollowPaused = false;
   pinnedPlugins = readPinnedPlugins();
   state = {
     page: "overview",
@@ -405,7 +415,46 @@ class ConsoleApp {
   get logConnected() {
     return this.logWS?.readyState === WebSocket.OPEN;
   }
+  // 只在默认入口应用偏好，保留经典版功能页书签。切换标记只在目标页接收，
+  // 取消确认、浏览器中止导航或宿主返回 204 都不会提前改掉原选择。
+  openPreferredConsole() {
+    const key = "whalelife.console";
+    const from = new URL(document.referrer || "about:blank");
+    const fromNew = from.origin === location.origin && (from.pathname === "/new" || from.pathname === "/new/");
+    if (location.hash === "#switch-console") {
+      history.replaceState(history.state, "", "/");
+      try {
+        if (fromNew) localStorage.removeItem(key);
+      } catch { /* 不允许存储时本次仍进入经典版 */ }
+      return false;
+    }
+    // 从新版另开经典链接只看本次，不自动跳回新版，也不覆盖原偏好。
+    if (fromNew || location.pathname !== "/" || location.search || (location.hash && location.hash !== "#overview")) return false;
+    try {
+      if (localStorage.getItem(key) === "vue") {
+        location.replace("/new" + location.hash);
+        return true;
+      }
+    } catch { /* 浏览器禁用存储时保留经典版 */ }
+    return false;
+  }
   async start() {
+    if (this.openPreferredConsole()) {
+      // 导航可能被停止或返回 204。等待时始终可以重试或只用一次经典版。
+      $("login-form").hidden = true;
+      $("login").insertAdjacentHTML("beforeend", `
+        <section class="login-card" aria-labelledby="console-opening">
+          <div class="brand-mark">${whale}</div>
+          <h1 id="console-opening">正在打开新版控制台</h1>
+          <p>如果没有自动打开，可以重试或临时使用经典版。下次仍会打开新版。</p>
+          <div class="row">
+            <a class="btn primary full" href="/new">重试新版</a>
+            <a class="btn full" href="/?classic">临时用经典版</a>
+          </div>
+        </section>`);
+      return;
+    }
+    watchEditors(this);
     try {
       await this.load();
       await this.enter();
@@ -415,10 +464,14 @@ class ConsoleApp {
     }
   }
   async load() {
+    const previous = this.state.config;
     const config = await api("/api/model-config");
     const status = await api("/api/status");
-    this.state.status = status;
-    this.state.config = config;
+    // 读取期间可能已经收到了保存回执，不能把旧版本放回表单。
+    if (this.state.config === previous) {
+      this.state.status = status;
+      this.state.config = config;
+    }
     await this.syncSession();
   }
   async login() {
@@ -452,7 +505,9 @@ class ConsoleApp {
     this.connect("logs");
   }
   async refreshStatus() {
-    this.state.status = await api("/api/status");
+    const config = this.state.config;
+    const status = await api("/api/status");
+    if (this.state.config === config) this.state.status = status;
   }
   async useSession(id) {
     if (this.state.chatBusy || this.sessionChanging) throw Error("请等待当前操作结束后切换会话");
@@ -460,7 +515,9 @@ class ConsoleApp {
     this.updateChatControls();
     try {
       await this.syncSession({ id });
-      this.render();
+      if (this.state.page === "bindings" && this.bindingFieldsDirty)
+        refreshBindingSession(this, { applied: true });
+      else this.render();
     } finally {
       this.sessionChanging = false;
       this.updateChatControls();
@@ -522,6 +579,14 @@ class ConsoleApp {
     }
     if (sequence !== this.sessionSync || this.state.chatBusy) return;
     this.sessionReady = true;
+    // 在真正更换会话前检查，连请求在途时才粘贴的图也要留在原会话。
+    if (this.state.session && this.state.session !== id && (!input || options.adopt) && this.hasUnsentImages()) {
+      this.sessionFollowPaused = true;
+      this.state.sessions = choices.items;
+      this.toast("其他窗口已切换会话。为保留未发图片，已暂停自动切换。请移除图片，或在「使用配置」切回原会话后发送。", true);
+      return;
+    }
+    this.sessionFollowPaused = false;
     if (this.state.session !== id) {
       // 回填或取回的文字也属于原会话。手动切换和跟随其他窗口共用这条路径。
       const drafts = this.chatDrafts ||= new Map();
@@ -556,6 +621,7 @@ class ConsoleApp {
       if (message.role === "assistant" && reasoningById.has(message.id)) message.reasoning = reasoningById.get(message.id);
     }
     this.reconcilePendingAttachments(id, page.items);
+    this.reconcilePendingTexts(id, this.state.messages);
     this.reconcileNudges(id, this.state.messages);
     this.renderPendingImages();
 
@@ -1123,6 +1189,11 @@ class ConsoleApp {
     this.syncing = true;
     try {
       await this.load();
+      // 会话列表返回时，用户可能已在首屏选好人格或模型。
+      if (this.state.page === page && page === "bindings" && this.bindingsDirty) {
+        if (!this.sessionChanging) refreshBindingSession(this);
+        return;
+      }
       if (this.state.page === page && !this.state.chatBusy &&
           !(page === "overview" && this.content.querySelector("[data-console-access] :focus"))) this.render();
     } catch (error) {
@@ -1136,8 +1207,9 @@ class ConsoleApp {
    * 切回窗口时和服务端对一下当前会话：别的窗口换过了就跟着换，
    * 否则这一窗还在往旧会话里发，服务端只会一直拒。
    */
-  async reconcileSession() {
+  async reconcileSession(imageError) {
     if (!this.state.session || this.state.chatBusy || this.sessionChanging) return;
+    const sequence = this.sessionSync;
     let current = null;
     try {
       const value = await api("/api/session/current");
@@ -1145,10 +1217,16 @@ class ConsoleApp {
     } catch {
       return;
     }
-    if (!current || current === this.state.session) return;
+    if (!current || sequence !== this.sessionSync || this.sessionChanging || this.state.chatBusy) return;
+    if (current === this.state.session) {
+      this.sessionFollowPaused = false;
+      return;
+    }
     await this.syncSession({ id: current }, { adopt: true });
+    if (this.state.session !== current) return;
     if (this.state.page === "chat") this.render();
-    this.toast("其他窗口已切换会话，这里已跟着换过来");
+    const notice = "其他窗口已切换会话，这里已跟着换过来";
+    this.toast(imageError ? imageError.message + "。 " + notice : notice, !!imageError);
   }
   async reload() {
     const button = $("refresh");
@@ -1157,7 +1235,7 @@ class ConsoleApp {
       await this.load();
       if (this.state.page === "memory") await loadMemory(this);
       this.render(extensionActiveKey(this.state.status, this.state.page).startsWith("plugin:"));
-      this.toast("状态已刷新");
+      if (!this.sessionFollowPaused) this.toast("状态已刷新");
     } catch (error) {
       this.toast(error.message, true);
     } finally {
@@ -1209,13 +1287,39 @@ class ConsoleApp {
       ),
     };
   }
-  async saveConfig(next) {
+  async saveConfig(next, { bindingsOnly = false } = {}) {
+    const before = this.state.config;
     const result = await api("/api/model-config", next);
-    this.state.config = result;
+    if (this.state.config === before) {
+      this.state.config = result;
+      // 使用配置也走此入口。即使状态暂时不可用，聊天也要用已确认的人格。
+      if (next.activePersona && this.state.status) {
+        const active = result.personas.find(p => p.id === result.activePersona);
+        if (active) Object.assign(this.state.status, { persona: active.id, personaName: active.name });
+      }
+    }
     this.state.probes = {};
-    await this.refreshStatus();
-    this.render();
-    this.toast("配置已保存，将用于下一次请求");
+    // 写入已确认。后续读取失败不能让编辑器拿旧版本再次提交。
+    try {
+      const current = this.state.config;
+      if (current.revision !== result.revision) {
+        const latest = await api("/api/model-config");
+        if (this.state.config === current) this.state.config = latest;
+      }
+      // 只沿用本窗口刚确认的绑定修改。状态栏刷新较慢时，编辑器也能立即保存。
+      if (bindingsOnly && before.revision === next.revision)
+        syncBindingEditors(this, before, result.revision);
+      await this.refreshStatus();
+      this.toast("配置已保存，将用于下一次请求");
+    } catch {
+      this.toast("配置已保存，刷新状态失败，请稍后刷新核对，无需重复保存。", true);
+    }
+    const { page } = this.state;
+    if (page === "overview") {
+      // 保留概览下方正在编辑的网络、访问设置。
+      const summary = this.content.querySelector("[data-overview-summary]");
+      if (summary) summary.innerHTML = renderOverviewSummary(this);
+    } else if (page === "chat" || (page === "bindings" && !this.bindingsDirty)) this.render();
   }
   toast(message, error = false) {
     clearTimeout(this.toastTimer);
@@ -1285,7 +1389,7 @@ class ConsoleApp {
       if (kind === "logs") this.state.logs = [];
       this.updateConnection();
       if (kind === "chat" && attempt > 0 &&
-          (this.state.pendingAttachmentsBySession?.[this.state.session] || this.unsentNudges.length))
+          (this.state.pendingAttachmentsBySession?.[this.state.session] || this.unsentNudges.length || this.unsentTexts.length))
         this.syncView();
       if (this.state.page === "chat") this.updateChatControls();
       if (this.state.page === "logs") this.render();
@@ -1371,7 +1475,8 @@ class ConsoleApp {
           const sid = sent?.session || this.state.session;
           if (this.state.sessionNotice) delete this.state.sessionNotice[sid];
           // 回执必须对应待确认的那次发送。
-          if (sent?.clientId && data.clientMessageId === sent.clientId) {
+          if (sent?.clientId && data.clientMessageId === sent.clientId && (data.session == null || data.session === sid)) {
+            this.forgetPendingText(sid, sent.clientId);
             const rounds = this.state.pendingAttachmentsBySession[sid] || [];
             if (rounds.some((entry) => entry.clientId === sent.clientId)) {
               this.clearPendingAttachments(sid, sent.clientId);
@@ -1386,20 +1491,29 @@ class ConsoleApp {
           // 已经跑过。这时再撤气泡回填，等于让用户顺手把同一条再发一遍。勘 2026-12-08
           const sid = pending?.session || this.state.session;
           this.rememberPendingAttachments(pending);
-          // 输入框里已经有字的话，"文字请从上面复制"这句就是废话；
-          // 纯图消息根本没有文字可复制，两种情况都不提。勘 2026-12-09
+          // 已经进入会话但历史还可能没写完。重读后本地气泡可能不在，不能只让用户复制气泡。
           const textNote =
             data.entered && (pending?.text || "").trim() && !($("chat-input")?.value || this.state.chatDraft || "").trim()
-              ? "；这条已经送进去了，别急着再发，文字请从上面那条气泡里复制"
+              ? "；这条已经交给会话处理，请先核对历史，不要重复发送"
               : "";
-          if (!data.entered) {
+          let restoreNote = "";
+          if (data.entered === false && sid === this.state.session && (data.session == null || data.session === sid) &&
+              (data.clientMessageId == null || data.clientMessageId === pending?.clientId)) {
             // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入框，省得重打一遍
             if (pending && this.state.messages[pending.index]?.role === "user")
               this.state.messages.splice(pending.index, 1);
             const box = $("chat-input");
-            if (pending && !(box?.value || this.state.chatDraft || "").trim()) {
-              if (box) box.value = pending.text;
-              this.state.chatDraft = pending.text;
+            if (pending && !(box?.value || this.state.chatDraft) && !this.hasUnsentImages()) {
+              const item = this.unsentTexts.find(item => item.clientId === pending.clientId);
+              if (item) {
+                // 回填后仍保留发送时的备份。刷新后只在原会话提供手动取回，不再自动填入。
+                item.inComposer = true;
+                restoreNote = this.unsavedTextSessions?.has(sid)
+                  ? " 浏览器存储受限，刷新前请先复制原文。"
+                  : " 未编辑的原文可在刷新后回到原会话取回。";
+              }
+              this.state.chatDraft = item?.text ?? pending.text;
+              if (box) box.value = this.state.chatDraft;
             }
           }
           this.state.messages.push({ role: "error", text: data.error + textNote });
@@ -1408,7 +1522,7 @@ class ConsoleApp {
           // 另存一份，等新一版历史铺上来再贴回去，别让图的下落一闪就没。勘 2026-12-09
           if (textNote || pending?.images.length)
             (this.state.sessionNotice ||= {})[sid] = data.error + textNote;
-          this.toast(data.error + textNote, true);
+          this.toast(data.error + textNote + restoreNote, true);
         }
         this.state.chatBusy = false;
         this.reply = null;
@@ -1458,6 +1572,7 @@ class ConsoleApp {
     this.authenticated = false;
     this.packageMonitor?.dispose();
     this.markUnconfirmedNudges();
+    this.pendingSend = null;
     this.reply = null;
     this.turn = null;
     this.state.chatBusy = false;
@@ -1483,6 +1598,8 @@ class ConsoleApp {
       `<i class="status-dot" style="${online ? "" : "background:#c5ac72"}"></i> ${online ? "核心已连接" : "正在连接"}`;
   }
   updateChatControls() {
+    const session = $("active-session");
+    if (session) updateSessionChoice(this, session, $("apply-session"));
     const activePersona = $("active-persona");
     if (activePersona)
       activePersona.disabled =
@@ -1507,6 +1624,82 @@ class ConsoleApp {
   composerImages() {
     return [...(this.state.pendingImages || [])];
   }
+  hasUnsentImages() {
+    return this.composerImages().length > 0 || this.state.decodingBySession?.[this.state.session] > 0;
+  }
+  async resumeAfterImages(imageError) {
+    if (!this.sessionFollowPaused || this.hasUnsentImages()) return;
+    try {
+      await this.reconcileSession(imageError);
+      if (!this.sessionFollowPaused && this.state.page === "bindings") refreshBindingSession(this);
+    } catch (error) {
+      this.toast(error.message, true);
+    }
+  }
+  // 换版会整页跳转。待确认的附件、补充消息和后来写的草稿可能同时丢失，逐项提示。
+  switchLoss() {
+    const items = [];
+    const box = $("chat-input");
+    const text = (box && box.value) || this.state.chatDraft || "";
+    const unsaved = (session, value) => String(value || "").trim() &&
+      !this.pendingTexts?.some(item => item.inComposer && item.session === session && item.text === value);
+    if (unsaved(this.state.session, text) || this.hasUnsentImages() ||
+        (this.chatDrafts && [...this.chatDrafts].some(([session, value]) => unsaved(session, value)))) {
+      items.push("未发送的配文或图片");
+    }
+    if (this.pendingAttachmentsAtRisk()) items.push("只在当前页面可恢复的待确认附件");
+    if (this.pendingNudgesAtRisk()) items.push("待确认的补充消息");
+    if (this.unsavedTextSessions?.size) items.push("只在当前页面可找回的待确认文字");
+    const drafts = this.state.personaDrafts || {};
+    // 只有实际输入了内容的新建草稿才提示，空白新建不误报。
+    const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
+      if (!draft?.dirty) return false;
+      if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim()) return false;
+      return true;
+    });
+    if (hasDirtyDraft) items.push("未保存的人格修改");
+    return items;
+  }
+  // 内存中的待确认补充未写入 sessionStorage（配额不足等）时，换版后无法恢复或取回。
+  pendingNudgesAtRisk() {
+    const list = (this.nudges || []).filter((entry) => entry && entry.text && entry.status !== "accepted");
+    if (!list.length) return false;
+    try {
+      const stored = JSON.parse(sessionStorage.getItem("whalelife.pendingNudges") || "[]");
+      return list.some((entry) => !stored.some((row) => row?.messageId === entry.messageId && row?.text === entry.text));
+    } catch {
+      return true;
+    }
+  }
+  // 待确认附件只在内存里（已降级）或写入会话存储失败：换版后无法恢复。
+  pendingAttachmentsAtRisk() {
+    const entries = this.state.pendingAttachmentsBySession || {};
+    for (const list of Object.values(entries)) {
+      for (const entry of list || []) {
+        if (!entry?.images?.length) continue;
+        if (entry.imagesDegraded === true || this.pendingAttachmentsSaveFailed) return true;
+      }
+    }
+    return false;
+  }
+  // 换到新版控制台（整页跳转）前检查有没有会丢失的内容。
+  hasUnsentComposer() {
+    return this.switchLoss().length > 0;
+  }
+  openNewConsole() {
+    location.assign("/new#switch-console");
+  }
+  confirmSwitchConsole() {
+    const items = this.switchLoss();
+    const what = items.length ? items.join("、") : "未发送的配文或图片";
+    this.dialog(
+      "切换控制台",
+      '<p class="hint">当前有' + e(what) + '，切换控制台后会丢失。确定要继续切换吗？</p>',
+      async () => this.openNewConsole(),
+      "继续切换",
+      true,
+    );
+  }
   rememberPendingAttachments(pending) {
     if (!pending?.images.length) return;
     const { session, text, images, clientId } = pending;
@@ -1522,6 +1715,17 @@ class ConsoleApp {
   }
   savePendingAttachments(newest) {
     const entries = this.state.pendingAttachmentsBySession;
+    // 一条待确认都没有了：直接删键，别再写 "{}"——会话存储被别的数据占满时，
+    // 连两个字节也写不进去，会把 saveFailed 重新立起来，发送成功后警告一直挂着。勘 2026-12-27
+    if (!Object.values(entries).some((list) => (list || []).length)) {
+      try {
+        sessionStorage.removeItem(pendingAttachmentsKey);
+        this.pendingAttachmentsSaveFailed = false;
+      } catch {
+        this.pendingAttachmentsSaveFailed = true;
+      }
+      return;
+    }
     const imageRounds = Object.values(entries).flat().reverse()
       .filter(entry => entry.images.length)
       .sort((a, b) => b.at - a.at || Number(b === newest) - Number(a === newest));
@@ -1614,7 +1818,7 @@ class ConsoleApp {
     if (pending.text && input && input.value !== pending.text) {
       const hasDraft = Boolean(input.value.trim());
       input.value = hasDraft ? input.value + "\n" + pending.text : pending.text;
-      this.state.chatDraft = input.value;
+      this.editChatDraft(input.value);
       if (hasDraft) this.toast("原配文已追加到输入框末尾");
     }
     this.clearPendingAttachments(session, key);
@@ -1628,9 +1832,28 @@ class ConsoleApp {
   }
   renderPendingAttachments() {
     const session = this.state.session;
-    const list = this.state.pendingAttachmentsBySession[session] || [];
+    // 刚发出去、这一轮还在跑的那条不算「待确认」：发送时就记下它是为了刷新后还能找回，
+    // 不滤掉的话消息一发出去，输入框下面就冒出「上次那一轮的图还没确认」。勘 2026-12-27
+    const inflight = this.pendingSend?.session === session ? this.pendingSend.clientId : null;
+    // 键按滤之前的下标算：pendingRoundKey 对没有 clientId 的老条目用 idx+下标，
+    // 先 filter 再编号会让下标错位，按钮带着错键回来，restorePendingRound 找不到人、点了没反应。勘 2026-12-27
+    const all = (this.state.pendingAttachmentsBySession[session] || [])
+      .map((entry, index) => ({ entry, key: this.pendingRoundKey(entry, index) }));
+    const list = all.filter(({ entry }) => !inflight || entry.clientId !== inflight);
+    // 恢复/丢弃按钮跟着那一轮一起藏，但存储警告不能跟着藏：会话存储写不下时图只在当前页面里，
+    // 刷新就没了，得让用户刷新前看见。核销成功、那条从列表里清掉并重写存储后，警告自然消失。勘 2026-12-27
+    const inflightWarning = all
+      .filter(({ entry }) => inflight && entry.clientId === inflight && entry.imagesDegraded === true)
+      .map(({ entry }) => entry.images.length
+        ? '<p class="pending-note" role="alert">这一轮的图只在当前页面有效，刷新后无法恢复</p>'
+        : '<p class="pending-note" role="alert">这一轮的图未能保存，刷新后无法恢复</p>')
+      .join("");
+    const anyPending = Object.values(this.state.pendingAttachmentsBySession || {})
+      .some((list) => (list || []).length);
+    const warning = (this.pendingAttachmentsSaveFailed && anyPending
+      ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "") + inflightWarning;
     let banner = $("pending-attachments");
-    if (!list.length) {
+    if (!list.length && !warning) {
       banner?.remove?.();
       return;
     }
@@ -1641,10 +1864,7 @@ class ConsoleApp {
       banner.id = "pending-attachments";
       input.before(banner);
     }
-    const warning = this.pendingAttachmentsSaveFailed
-      ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "";
-    banner.innerHTML = warning + list.map((pending, index) => {
-      const key = this.pendingRoundKey(pending, index);
+    banner.innerHTML = warning + list.map(({ entry: pending, key }, index) => {
       const when = list.length > 1
         ? (index === list.length - 1 ? "最近那一轮" : "更早的一轮")
         : "上次那一轮";
@@ -1679,8 +1899,11 @@ class ConsoleApp {
     };
   }
   sendMessage() {
-    const text = ($("chat-input")?.value || "").trim();
+    const original = $("chat-input")?.value || "";
+    const text = original.trim();
     const session = this.state.session;
+    if (this.sessionFollowPaused)
+      return this.toast("其他窗口已切换会话，请先到「使用配置」切回原会话，或移除图片后刷新。", true);
     // 图还在解码：这一发既等不到它，换空数组又会把它判死。勘 2026-12-10
     if (this.state.decodingBySession?.[session] > 0) return this.toast("图片还在处理，转完再发", true);
     const images = this.composerImages();
@@ -1709,9 +1932,31 @@ class ConsoleApp {
       return;
     }
     const clientId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    try {
+      this.chatWS.send(JSON.stringify({
+        session,
+        expectedSession: session,
+        clientMessageId: clientId,
+        text,
+        persona: this.state.status.persona,
+        ...(images.length
+          ? { images: images.map((image) => ({ mimeType: image.mimeType, data: image.dataUrl.slice(image.dataUrl.indexOf(",") + 1) })) }
+          : {}),
+      }));
+    } catch {
+      return this.toast("消息未发出，原文和图片仍在输入区。", true);
+    }
     this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl) });
     // 记下这一条，服务端没接住时好把原文放回输入框
     this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };
+    // 不能等到断线才保存，刷新或换版时可能没有关闭回调。
+    // 只有成功交给连接之后才替换拒收回填的旧 ID，发送抛错时仍能刷新取回。
+    const previous = this.pendingTexts || [];
+    const remaining = previous.filter(item => item.session !== session || !item.inComposer);
+    if (images.length) {
+      if (remaining.length !== previous.length) this.savePendingTexts(remaining);
+      this.rememberPendingAttachments(this.pendingSend);
+    } else this.savePendingTexts([...remaining, { session, clientId, text: original }]);
     this.state.chatBusy = true;
     this.state.chatDraft = "";
     this.state.pendingImages = [];
@@ -1719,18 +1964,6 @@ class ConsoleApp {
     $("chat-input").value = "";
     this.renderPendingImages();
     this.replyPersonaName = this.state.status.personaName;
-    this.chatWS.send(
-      JSON.stringify({
-        session: this.state.session,
-        expectedSession: this.state.session,
-        clientMessageId: clientId,
-        text,
-        persona: this.state.status.persona,
-        ...(images.length
-          ? { images: images.map((image) => ({ mimeType: image.mimeType, data: image.dataUrl.slice(image.dataUrl.indexOf(",") + 1) })) }
-          : {}),
-      }),
-    );
     this.updateChatControls();
     this.renderMessages();
   }
@@ -1779,6 +2012,7 @@ class ConsoleApp {
     if (failed) this.toast(failed.message, true);
     else if (skipped) this.toast("一次最多发送 4 张图片", true);
     this.renderPendingImages();
+    await this.resumeAfterImages(failed);
   }
   renderPendingImages() {
     const strip = $("composer-images");
@@ -1797,6 +2031,7 @@ class ConsoleApp {
       button.onclick = () => {
         this.state.pendingImages.splice(Number(button.dataset.drop), 1);
         this.renderPendingImages();
+        void this.resumeAfterImages();
       };
     });
   }
@@ -1848,7 +2083,9 @@ class ConsoleApp {
     this.updateChatControls();
     try {
       await this.syncSession({ create: true });
-      this.render();
+      if (this.state.page === "bindings" && this.bindingFieldsDirty)
+        refreshBindingSession(this, { applied: true });
+      else this.render();
     } catch (error) {
       this.toast(error.message, true);
     } finally {
@@ -2002,6 +2239,7 @@ class ConsoleApp {
         hasMore: page.hasMore,
       };
       const rows = messageRows(page.items, page.positions);
+      this.reconcilePendingTexts(id, rows);
       this.reconcileNudges(id, rows);
       if (this.reconcilePendingAttachments(id, page.items)) this.renderPendingAttachments();
       // 只有拉到顶（start 0）才敢说「前面没有更早的了」，这时已加载的轮序就是全会话轮序。
@@ -2048,6 +2286,78 @@ class ConsoleApp {
     else node.append(text);
     if (nearBottom) box.scrollTop = box.scrollHeight;
     this.syncRail();
+  }
+  // 两版只在当前标签页暂存未确认的普通文字，不占附件名额，也不接收补充的回执。
+  readPendingTexts(strict = false) {
+    try {
+      const items = JSON.parse(sessionStorage.getItem("whalelife.pendingTexts") || "[]");
+      const seen = new Set();
+      const result = [];
+      for (const item of items) {
+        if (typeof item?.session !== "string" || !item.session || typeof item.text !== "string" || !item.text.trim() ||
+            typeof item.clientId !== "string" || !/^web_[A-Za-z0-9_-]{4,40}$/.test(item.clientId)) continue;
+        const key = item.session + ":" + item.clientId;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push({ session: item.session, clientId: item.clientId, text: item.text });
+      }
+      return result;
+    } catch (error) {
+      if (strict) throw error;
+      return [];
+    }
+  }
+  savePendingTexts(list) {
+    const previous = this.pendingTexts || [];
+    this.pendingTexts = list;
+    this.unsavedTextSessions = new Set();
+    this.textCleanupFailed = false;
+    const key = "whalelife.pendingTexts";
+    const write = rows => {
+      // inComposer 仅标记当前页面已回填，不进入两版共用的备份。
+      if (rows.length) sessionStorage.setItem(key, JSON.stringify(rows, ["session", "clientId", "text"]));
+      else sessionStorage.removeItem(key);
+    };
+    try { write(list); }
+    catch {
+      // 新消息太长时仍要从已存列表中移除丢弃、取回或已送达的记录。
+      const id = item => item.session + ":" + item.clientId;
+      const ids = new Set(list.map(id));
+      const removed = new Set(previous.map(id).filter(key => !ids.has(key)));
+      const saved = new Map();
+      try {
+        const stored = this.readPendingTexts(true);
+        const kept = stored.filter(item => !removed.has(id(item)));
+        for (const item of kept) saved.set(id(item), item.text);
+        if (kept.length !== stored.length) write(kept);
+      } catch { this.textCleanupFailed = removed.size > 0; }
+      for (const item of list) {
+        if (saved.get(id(item)) !== item.text) this.unsavedTextSessions.add(item.session);
+      }
+    }
+  }
+  editChatDraft(text) {
+    this.state.chatDraft = text;
+    const returned = this.pendingTexts?.find(item => item.session === this.state.session && item.inComposer);
+    if (!returned || returned.text === text) return;
+    this.forgetPendingText(returned.session, returned.clientId);
+    this.renderUnsentNudges();
+  }
+  get unsentTexts() {
+    return (this.pendingTexts || []).filter(item => item.session === this.state.session && !item.inComposer &&
+      !(item.session === this.pendingSend?.session && item.clientId === this.pendingSend.clientId));
+  }
+  forgetPendingText(session, clientId) {
+    if (!this.pendingTexts?.length) return;
+    const left = this.pendingTexts.filter(item => item.session !== session || item.clientId !== clientId);
+    if (left.length !== this.pendingTexts.length) this.savePendingTexts(left);
+  }
+  reconcilePendingTexts(session, rows) {
+    if (!this.pendingTexts?.length) return;
+    const ids = new Set(rows.filter(row => row.role === "user" && row.originChannel === "web" &&
+      (row.session == null || row.session === session)).map(row => row.external_message_id));
+    const left = this.pendingTexts.filter(item => item.session !== session || !ids.has(item.clientId));
+    if (left.length !== this.pendingTexts.length) this.savePendingTexts(left);
   }
   // 回执只有 messageId。保留每条补充发出时的会话，不能从回执到达时的页面推断。
   readNudges() {
@@ -2138,22 +2448,27 @@ class ConsoleApp {
     // 页面没渲染这一块，或者和消息容器是同一个节点（桩环境里常见），就别碰它，
     // 否则清空自己就等于把正文一起擦了。
     if (!bar || bar === $("messages")) return;
-    const list = this.unsentNudges;
-    if (!list.length) {
+    const texts = this.unsentTexts;
+    const list = [...texts, ...this.unsentNudges];
+    const textWarning = this.unsavedTextSessions?.has(this.state.session);
+    if (!list.length && !textWarning && !this.textCleanupFailed) {
       bar.hidden = true;
       bar.innerHTML = "";
       return;
     }
     bar.hidden = false;
+    bar.dataset.session = this.state.session;
     bar.innerHTML =
+      (textWarning ? '<span role="alert">浏览器存储受限，部分待确认文字仅在当前页面保留，刷新前请处理。</span>' : "") +
+      (this.textCleanupFailed ? '<span role="alert">浏览器未能清理待确认文字，刷新后可能再次出现，请核对记录。</span>' : "") +
       (this.nudgeSaveFailed ? '<span role="alert">补充仅在当前页面保留，刷新前请处理。</span>' : "") +
       list
         .map(
           (item) =>
-            `<span class="nudge-unsent-item" title="${e(item.text)}"><span class="nudge-unsent-label">${item.status === "failed" ? "未送达" : "待确认，请先核对记录"}</span>` +
+            `<span class="nudge-unsent-item" title="${e(item.text)}"><span class="nudge-unsent-label">${item.clientId ? "文字待确认，请先核对记录" : item.status === "failed" ? "未送达" : "待确认，请先核对记录"}</span>` +
             e(item.text.length > 24 ? item.text.slice(0, 24) + "…" : item.text) +
-            `<button type="button" class="btn small" data-nudge-resend="${e(item.messageId)}">取回</button>` +
-            `<button type="button" class="btn small" data-nudge-drop="${e(item.messageId)}">丢弃</button></span>`,
+            `<button type="button" class="btn small" data-nudge-resend="${e(item.clientId || item.messageId)}">取回</button>` +
+            `<button type="button" class="btn small" data-nudge-drop="${e(item.clientId || item.messageId)}">丢弃</button></span>`,
         )
         .join("");
     if (bar.dataset.bound) return;
@@ -2163,17 +2478,19 @@ class ConsoleApp {
       const drop = event.target.closest("[data-nudge-drop]");
       if (!resend && !drop) return;
       const id = (resend || drop).dataset[resend ? "nudgeResend" : "nudgeDrop"];
-      const item = this.unsentNudges.find(entry => entry.messageId === id);
-      if (!item || this.sessionChanging) return;
+      const item = this.unsentTexts.find(entry => entry.clientId === id) || this.unsentNudges.find(entry => entry.messageId === id);
+      if (!item || this.sessionChanging || bar !== $("nudge-unsent") || item.session !== bar.dataset.session) return;
       if (resend) {
         const box = $("chat-input");
         if (!box) return;
-        if (box.value || this.composerImages().length) return this.toast("请先处理输入框中的草稿或图片", true);
+        if (item.clientId && this.state.chatBusy) return this.toast("请等本轮结束后再取回文字", true);
+        if (box.value || this.hasUnsentImages()) return this.toast("请先处理输入框中的草稿或图片", true);
         box.value = item.text;
         this.state.chatDraft = item.text;
         box.focus();
       }
-      this.forgetNudge(item);
+      if (item.clientId) this.forgetPendingText(item.session, item.clientId);
+      else this.forgetNudge(item);
       this.renderUnsentNudges();
     });
   }

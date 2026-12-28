@@ -85,6 +85,38 @@ jobs:
       - name: node --test
         run: npm test
 
+  console:
+    name: 控制台前端
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 准备 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: 类型检查
+        working-directory: frontend
+        run: pnpm run typecheck
+
+      - name: 独立构建并只读核对新版控制台的六个产物
+        working-directory: frontend
+        run: pnpm run build:check
+
   image:
     name: 镜像冒烟
     runs-on: ubuntu-latest

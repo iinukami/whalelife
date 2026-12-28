@@ -15,14 +15,30 @@ import { PluginState, validPluginId } from "./plugin-state.ts";
 import { PackageProgress } from "./package-progress.ts";
 import { PluginEvents } from "./plugin-events.ts";
 import { PluginProcess, pluginRuntimeOptions, type PluginRuntimeOptions } from "./plugin-process.ts";
-import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMinutes, pluginHibernationDeclaration, type HibernationSettings } from "./plugin-hibernation.ts";
+import { DeferredSyncReply } from "./plugin-rpc.ts";
+import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMs, idleThresholdFields, pluginHibernationDeclaration, type HibernationSettings } from "./plugin-hibernation.ts";
 import { assertPluginCompatibility, PLUGIN_API_VERSION } from "./plugin-compatibility.ts";
 import { OptionalServices } from "./optional-services.ts";
 import { PersonaTransferRegistry } from "./persona-transfer.ts";
 import { normalizeModelPreset } from "./model-config.ts";
 import type { MarketplaceAPI, ModelPreset, ModelPresetsAPI } from "./plugin-api.ts";
 
+/**
+ * 休眠插件可以调用的只读查询：按「服务 → 方法」列明。
+ * 不在表里的方法一被调用就把插件 pin 成常驻（「使用其他服务或依赖」）。
+ */
+const HIBERNATION_QUERY_METHODS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  models: ["list"],
+  personas: ["list"],
+  sessions: ["list"],
+});
+
 type MarketplaceHost = { plugin(id: string, signal: AbortSignal): MarketplaceAPI };
+type ConfigWrites = {
+  tail?: Promise<void>;
+  replacing?: { owner: AbortSignal; readers: Set<() => void> };
+};
+const configKey = (target: string) => process.platform === "win32" ? target.toLowerCase() : target;
 
 export class Runtime {
   readonly personaTransfers = new PersonaTransferRegistry();
@@ -35,6 +51,8 @@ export class Runtime {
   readonly packageRecoveryBlocks = new Map<string, string>();
   events: PluginEvents;
   private actions: Promise<unknown> = Promise.resolve();
+  private readonly loadingPaths = new Map<string, Promise<any>>();
+  private readonly configWrites = new Map<string, ConfigWrites>();
   private closing = false;
   private managementLifetime = new AbortController();
   get packageSignal() { return this.managementLifetime.signal; }
@@ -86,10 +104,28 @@ export class Runtime {
     };
     this.scheduleIdle();
   }
+  /**
+   * 闲置轮询间隔：取「实际生效的最小阈值」的一半，夹在 1s–15s；没有生效的秒级阈值时保持旧的 15s。
+   * 只算真能睡（有 hibernator、没被 pin、没设常驻）且正在跑的插件：清单声明 1 秒但用户选了全局 5 分钟，
+   * 就按 5 分钟算——停用、重载、改选之后重新排（load / stop / setHibernation 都调 scheduleIdle）。
+   */
+  private idlePollMs() {
+    if (!this.hibernation.enabled) return 15_000;
+    let minimum = Infinity;
+    for (const record of this.records.values()) {
+      if (!record.hibernator || record.status !== "active" || record.hibernator.reason) continue;
+      if (this.hibernation.alwaysOn.includes(record.id)) continue;
+      const ms = effectiveIdleMs(this.hibernation, record.id as string,
+        { idleMinutes: record.hibernationIdleMinutes, idleSeconds: record.hibernationIdleSeconds });
+      if (ms < minimum) minimum = ms;
+    }
+    if (!Number.isFinite(minimum) || minimum >= 60_000) return 15_000;
+    return Math.min(15_000, Math.max(1_000, Math.round(minimum / 2)));
+  }
   private scheduleIdle() {
     clearInterval(this.idleTimer);
     if (!this.closing && this.hibernation.enabled)
-      this.idleTimer = setInterval(() => void this.collectIdle(), 15_000).unref();
+      this.idleTimer = setInterval(() => void this.collectIdle(), this.idlePollMs()).unref();
   }
   hibernationSnapshot() {
     return [...this.records.values()].filter(r => !r.manifest.builtin).map(record => {
@@ -98,11 +134,17 @@ export class Runtime {
       const reason = !active ? "插件未运行" : !sleep ? "插件未声明支持休眠" : sleep.reason;
       const id = record.id as string;
       const pluginIdleMinutes = Number.isSafeInteger(record.hibernationIdleMinutes) ? record.hibernationIdleMinutes as number : null;
+      const pluginIdleSeconds = Number.isSafeInteger(record.hibernationIdleSeconds) ? record.hibernationIdleSeconds as number : null;
+      // 阈值与快照来自同一份最终生效时间：出厂声明被撤掉后，这里跟着回落到全局。
+      const threshold = idleThresholdFields(effectiveIdleMs(this.hibernation, id,
+        { idleMinutes: pluginIdleMinutes ?? undefined, idleSeconds: pluginIdleSeconds ?? undefined }));
       return { id, state: active ? (sleep?.state ?? "running") : "inactive",
         eligible: !reason, reason, rssBytes: active ? (record.execution?.rssBytes ?? null) as number | null : null,
-        idleMinutes: effectiveIdleMinutes(this.hibernation, id, pluginIdleMinutes ?? undefined),
+        parent: (record.parent?.id as string | undefined) ?? null,
+        idleMinutes: threshold.idleMinutes,
+        idleSeconds: threshold.idleSeconds,
         idleMode: this.hibernation.idleMinutesByPlugin[id]?.mode ?? "global",
-        pluginIdleMinutes };
+        pluginIdleMinutes, pluginIdleSeconds };
     });
   }
   async setHibernation(settings: HibernationSettings) {
@@ -120,9 +162,10 @@ export class Runtime {
     await Promise.all([...this.records.values()].map(async record => {
       if (!record.hibernator || record.status !== "active" || settings.alwaysOn.includes(record.id)) return;
       try {
-        const idleMinutes = effectiveIdleMinutes(settings, record.id as string, record.hibernationIdleMinutes);
+        const idleMs = effectiveIdleMs(settings, record.id as string,
+          { idleMinutes: record.hibernationIdleMinutes, idleSeconds: record.hibernationIdleSeconds });
         await record.hibernator.collect(now, () => settings === this.hibernation && !this.packageCommit &&
-          !this.closing && record.status === "active", idleMinutes * 60_000);
+          !this.closing && record.status === "active", idleMs);
       } catch (error) {
         if (!record.controller.signal.aborted) this.logger.warn("插件休眠检查失败", { id: record.id, error });
       }
@@ -308,10 +351,29 @@ export class Runtime {
       }
     }
   }
-  async loadPath(id: string) {
+  async loadPath(id: string): Promise<any> {
     if (this.closing) throw Error("核心正在关闭");
     if (!validPluginId(id)) throw Error("插件 ID 无效");
+    // Parallel ctx.plugin calls and directory discovery must share the entire
+    // load, from manifest lookup through cleanup on failure. Siblings can run
+    // independently, including when their parent is still in apply().
+    const pending = this.loadingPaths.get(id);
+    if (pending) {
+      // A parent can reload before its first child lookup creates a record.
+      // Finish that lookup, then let the new parent load its own child.
+      const parent = id.includes("/") && this.records.get(id.slice(0, id.lastIndexOf("/")));
+      const loaded = await pending;
+      if (parent && loaded.parent !== parent && this.records.get(parent.id) === parent)
+        return this.loadPath(id);
+      return loaded;
+    }
     if (this.records.get(id)?.status === "active") return this.records.get(id);
+    const loading = this.loadInstalled(id);
+    this.loadingPaths.set(id, loading);
+    try { return await loading; }
+    finally { this.loadingPaths.delete(id); }
+  }
+  private async loadInstalled(id: string) {
     const parts = id.split("/");
     const parent =
       parts.length > 1
@@ -400,6 +462,7 @@ export class Runtime {
     record.fork = (parent?.cordis ?? this.bus).plugin(async (native: any) => {
       record.cordis = native;
       const controller = new AbortController();
+      let generation: AbortController | undefined;
       record.controller = controller;
       controller.signal.addEventListener("abort", () => this.optionalServices.refresh(), { once: true });
       const alive = () => controller.signal.throwIfAborted();
@@ -411,7 +474,10 @@ export class Runtime {
       const pin = (reason: string) => record.hibernator?.pin(reason);
       const get = (name: string, strict = true) => {
         alive();
-        if (!["web", "tools", "logger"].includes(name)) pin("使用其他服务或依赖");
+        // 只有明确列出的只读查询（服务 → 方法）不让插件常驻；其余服务依赖一律 pin 成常驻。
+        // 同一个服务既能查列表、也能注册长期回调（上下文提供器、人格转换器、渠道账号、游戏大厅），
+        // 睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开、不按方法名推断。
+        if (!["web", "tools", "logger"].includes(name) && !HIBERNATION_QUERY_METHODS[name]) pin("使用其他服务或依赖");
         const value = lookup(name);
         if (value === undefined && strict) {
           record.missingDependencies.add(name);
@@ -452,7 +518,14 @@ export class Runtime {
               };
               return sleep ? sleep.page(path, handler, entry, install) : install(handler);
             },
-            api: (path: string, handler: any) => { alive(); pin("注册了写入接口"); const dispose = value.registerPlugin(id, controller.signal, "POST", path, handler); return native.effect(() => dispose); },
+            api: (path: string, handler: any) => {
+              alive();
+              const install = (run: any) => {
+                const dispose = value.registerPlugin(id, controller.signal, "POST", path, run);
+                return native.effect(() => dispose);
+              };
+              return sleep ? sleep.api(path, handler, install) : install(handler);
+            },
           };
           const register = (mode: string) => (tool: any) => {
             alive();
@@ -484,13 +557,43 @@ export class Runtime {
               },
             }) };
           if (name === "sessions") facade = value.plugin(id, controller.signal, callTimeoutMs);
+          const queries = HIBERNATION_QUERY_METHODS[name];
+          if (queries) {
+            const guarded: any = {};
+            for (const key of Object.keys(facade)) {
+              const member = facade[key];
+              guarded[key] = typeof member === "function"
+                ? (...args: any[]) => {
+                    if (!queries.includes(key)) { alive(); pin("使用其他服务或依赖"); }
+                    return member.apply(facade, args);
+                  }
+                : member;
+            }
+            facade = guarded;
+          }
           Object.freeze(facade); facades.set(name, facade); return facade;
         }
         return value;
       };
-      const config: any = (file = manifest.config ?? "config.json") => {
-        alive();
-        const target = configPath(file);
+      // Only an atomic replacement already in progress can outlive its worker.
+      // A queued save from the new worker must not hide that replacement.
+      const pendingConfig = (target: string) => {
+        const active = this.configWrites.get(configKey(target))?.replacing;
+        if (!active || active.owner === (generation?.signal ?? controller.signal)) return;
+        const signal = generation ? AbortSignal.any([controller.signal, generation.signal]) : controller.signal;
+        return new Promise<void>((resolve, reject) => {
+          const done = () => {
+            active.readers.delete(done);
+            signal.removeEventListener("abort", done);
+            if (signal.aborted) reject(signal.reason);
+            else resolve();
+          };
+          signal.throwIfAborted();
+          active.readers.add(done);
+          signal.addEventListener("abort", done, { once: true });
+        });
+      };
+      const readConfigSync = (target: string) => {
         try {
           return JSON.parse(requireRead(target));
         } catch (error: any) {
@@ -498,6 +601,13 @@ export class Runtime {
             this.logger.warn("插件配置损坏，使用默认值", { id, error });
           return {};
         }
+      };
+      const config: any = (file = manifest.config ?? "config.json") => {
+        alive();
+        const target = configPath(file);
+        const pending = isolated && pendingConfig(target);
+        if (pending) return new DeferredSyncReply(pending.then(() => readConfigSync(target)));
+        return readConfigSync(target);
       };
       const configPath = (file: string) => {
         const base = join(dir ?? join(this.root, "config"), "data");
@@ -517,9 +627,15 @@ export class Runtime {
       };
       config.read = async (file = manifest.config ?? "config.json") => {
         alive();
+        const worker = generation?.signal;
         try {
-          return JSON.parse(await readFile(configPath(file), "utf8"));
+          const target = configPath(file);
+          const pending = pendingConfig(target);
+          if (pending) await pending;
+          return JSON.parse(await readFile(target, "utf8"));
         } catch (error: any) {
+          alive();
+          worker?.throwIfAborted();
           if (error.code !== "ENOENT")
             this.logger.warn("插件配置损坏，使用默认值", { id, error });
           return {};
@@ -529,8 +645,32 @@ export class Runtime {
         alive();
         record.hibernator?.startupAction();
         const target = configPath(file);
-        await mkdir(join(target, ".."), { recursive: true });
-        await atomic(target, JSON.stringify(value, null, 2));
+        const key = configKey(target);
+        const data = JSON.stringify(value, null, 2);
+        const worker = generation?.signal;
+        const queue: ConfigWrites = this.configWrites.get(key) ?? {};
+        // A host-side rename (including its retries) can outlive the worker.
+        // Order saves to this file across reloads without holding up stop or other files.
+        const save = async () => {
+          alive();
+          worker?.throwIfAborted();
+          await mkdir(join(target, ".."), { recursive: true });
+          alive();
+          worker?.throwIfAborted();
+          const readers = new Set<() => void>();
+          queue.replacing = { owner: worker ?? controller.signal, readers };
+          try { await atomic(target, data); }
+          finally {
+            queue.replacing = undefined;
+            // Success or failure: let the new worker read the actual file.
+            for (const done of readers) done();
+          }
+        };
+        const write = queue.tail ? queue.tail.then(save, save) : save();
+        queue.tail = write;
+        this.configWrites.set(key, queue);
+        try { await write; }
+        finally { if (queue.tail === write) this.configWrites.delete(key); }
       };
       // Each instance owns its entries, even across reloads of the same plugin ID.
       const modelPresets: ModelPresetsAPI = {
@@ -622,10 +762,14 @@ export class Runtime {
               }
             }
             if (!target) throw Error("无法确定子插件目录，请导出 id");
+            alive(); // A delayed module must not register on a replacement parent.
             const child = await this.loadPath(id + "/" + target);
             return { id: child.id, status: child.status, error: child.error };
           });
-          record.pending.push(task);
+          // A task can reject before apply returns. Observe it immediately, but
+          // keep the original rejection for the caller and the startup wait.
+          void task.catch(() => {});
+          if (record.status === "loading") record.pending.push(task);
           return task;
         },
       };
@@ -706,21 +850,29 @@ export class Runtime {
         parentSignal?.addEventListener("abort", () => controller.abort(Error("父插件已停用")), {
           once: true, signal: controller.signal,
         });
-        let generation: AbortController | undefined;
         const hibernationDeclaration = pluginHibernationDeclaration(manifest.hibernation);
         if (isolated && hibernationDeclaration) {
           if (hibernationDeclaration.idleMinutes !== undefined) record.hibernationIdleMinutes = hibernationDeclaration.idleMinutes;
+          if (hibernationDeclaration.idleSeconds !== undefined) record.hibernationIdleSeconds = hibernationDeclaration.idleSeconds;
+
+          // 父插件开始停用或重载后（父级 controller 已取消），等待唤醒的子插件请求不再分发；
+          // 慢兄弟在清理时也不能例外。
+          const ancestorsValid = () => {
+            for (let at = (record as any).parent; at; at = at.parent)
+              if (at.controller?.signal.aborted || this.records.get(at.id) !== at) return false;
+            return true;
+          };
           const valid = () => !this.closing && !controller.signal.aborted && this.records.get(id) === record &&
-            this.pluginState.enabled(id);
+            this.pluginState.enabled(id) && ancestorsValid();
           record.hibernator = new PluginHibernation({
             valid,
             execution: () => record.execution,
             start: () => this.wakeQueue.run(controller.signal, async () => {
-              if (!valid()) throw Error("插件已停用");
+              if (!valid()) throw Object.assign(Error("插件已停用"), { status: 503 });
               const current = parse(await readFile(join(dir!, "plugin.yaml"), "utf8"));
               this.validateManifest(current, dir!, id);
               if (!isDeepStrictEqual(manifest, current)) throw Error("插件清单已变化，请重新加载插件");
-              if (!valid()) throw Error("插件已停用");
+              if (!valid()) throw Object.assign(Error("插件已停用"), { status: 503 });
               await startProcess();
             }),
             retire: async execution => {
@@ -730,7 +882,7 @@ export class Runtime {
             },
             fault: error => fault(error),
           });
-          if (parent || manifest.sub !== undefined) pin("存在父子插件关系");
+          if (manifest.sub !== undefined) pin("声明了子插件");
           if (manifest.optionalDepends?.length) pin("声明了可选服务");
         }
         const fault = (error: Error) => {
@@ -768,11 +920,14 @@ export class Runtime {
         this.optionalServices.refresh();
         await Promise.all(record.pending);
         if (dir) await this.children(record);
+        // 插件装上/重载后可按实际生效的阈值再排一次轮询（声明撤掉、改选都要回到 15 秒）
+        this.scheduleIdle();
         this.logger.info("插件加载", { id });
       } catch (error) {
         fail(error);
         controller.abort(error);
       } finally {
+        record.pending.length = 0;
         finish();
       }
     });
@@ -791,19 +946,26 @@ export class Runtime {
     if (!record) throw Error("插件不存在");
     if (record.manifest.builtin && !internal) throw Error("内置插件不可卸载");
     if (record.stopping) return record.stopping;
+    const loading = this.loadingPaths.get(id);
+    const interrupted = record.status === "loading";
     record.stopping = (async () => {
     record.controller?.abort(Error("插件已停用"));
     for (const child of this.records.values())
-      if (child.parent === record && child.status === "active")
+      if (child.parent === record && (child.status === "active" || child.status === "loading"))
         await this.stop(child.id, true, "父插件未启用：" + id);
     await record.fork?.dispose();
     await record.execution?.close();
-    if (record.status !== "failed") { record.status = "stopped"; record.error = undefined; }
+    // Closing the worker interrupts a pending start. Finish that attempt before
+    // a reload can join it or its failure can overwrite the requested stop.
+    if (loading) await loading;
+    if (interrupted || record.status !== "failed") { record.status = "stopped"; record.error = undefined; }
     if (reason && this.pluginState.enabled(id)) { record.status = "blocked"; record.error = reason; }
+    this.scheduleIdle();
     this.logger.info("插件卸载", { id });
     for (const other of this.records.values())
       if (
-        other.status === "active" &&
+        // An ancestor may already be waiting for this child's cleanup.
+        other.status === "active" && !other.stopping &&
         [...other.dependencies].some((n: any) => {
           let at = other;
           while (at) {
@@ -840,7 +1002,14 @@ export class Runtime {
         await this.pluginState.setEnabled(id, true);
       }
       if (action === "reload" && record) await this.stop(id);
-      const loaded = await this.loadPath(id);
+      let loaded = await this.loadPath(id);
+      // A concurrent parent scan may have read the old disabled choice before
+      // this start. Retry only that discovery, never a failed or interrupted start.
+      const parent = loaded.parent;
+      if (action === "start" && loaded.status === "stopped" && !loaded.stopping &&
+          this.records.get(id) === loaded && this.pluginState.enabled(id) &&
+          parent?.status === "active" && !parent.controller.signal.aborted && this.records.get(parent.id) === parent)
+        loaded = await this.loadPath(id);
       await this.resumeBlocked();
       return loaded;
     });

@@ -9,6 +9,32 @@ const persistent = new Set(["data", "config", "config.json", "config.yml", "conf
 const reserved = /^(?:package|package-lock|npm-shrinkwrap|plugin|manifest|build|index|(?:ts|js)config(?:[.-].+)?)\.json$/i;
 const executable = /\.(?:[cm]?[jt]sx?|node|wasm|exe|dll|bat|cmd|ps1|sh|py|lnk)\./i;
 
+const webViewSuffix = ".exe.WebView2";
+export function isWebView2DataDir(path: string) {
+  return /(?:^|\/)[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.exe\.WebView2$/i.test(path);
+}
+
+// Keep this directory class separate on disk. Older hosts reject any ".exe."
+// in runtimePaths and would drop the entire catalog entry or receipt file.
+export function reviewedRuntimePaths(value: unknown, webView2DataDirs: unknown, mutableJson: readonly string[] = []) {
+  if (value !== undefined && !Array.isArray(value)) throw Error("runtimePaths 必须是运行数据路径列表。");
+  if (value?.some(p => typeof p === "string" && isWebView2DataDir(p)))
+    throw Error("runtimePaths 中的 WebView2 资料目录须单独登记在 webView2DataDirs。");
+  if (webView2DataDirs === undefined) return runtimePaths(value, mutableJson);
+  if (!Array.isArray(webView2DataDirs) || webView2DataDirs.some(p => typeof p !== "string" || !isWebView2DataDir(p)))
+    throw Error("webView2DataDirs 只接受与程序同名的 .exe.WebView2 资料目录。");
+  return runtimePaths([...(value ?? []), ...webView2DataDirs], mutableJson);
+}
+
+// Catalog records can pass through review more than once before installation.
+export function reviewedRuntimeFields(value: unknown, dirs: unknown, mutableJson: readonly string[] = []) {
+  const paths = reviewedRuntimePaths(value, dirs, mutableJson);
+  return {
+    ...(value !== undefined ? {runtimePaths:paths.filter(p => !isWebView2DataDir(p))} : {}),
+    ...(dirs !== undefined ? {webView2DataDirs:paths.filter(isWebView2DataDir)} : {}),
+  };
+}
+
 // Runtime data is created by the plugin, never shipped as part of its program.
 // Check both lists together so that a directory cannot hide a reviewed JSON file.
 export function runtimePaths(value: unknown, mutableJson: readonly string[] = []): string[] {
@@ -21,11 +47,15 @@ export function runtimePaths(value: unknown, mutableJson: readonly string[] = []
     if (typeof path !== "string" || path.length > 256) throw Error("运行数据路径必须是最多 256 个字符的相对路径。");
     const parts = path.split("/");
     if (runtime && (persistent.has(parts[0].toLowerCase()) ||
-        parts.some(part => !/^\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(part) ||
+        parts.some((part, i) => {
+          // Only the final directory can have this suffix. Check its stem too.
+          if (i === parts.length - 1 && isWebView2DataDir(part)) part = part.slice(0, -webViewSuffix.length);
+          return !/^\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(part) ||
           /^(?:sub|node_modules|\.git|\.github|\.svn|\.hg)$/i.test(part) ||
           /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|\.env)(?:\.|$)/i.test(part) ||
           /^(?:plugin\.ya?ml|plugin\.json)$/i.test(part) || reserved.test(part) ||
-          executable.test(part + ".") || /\.(?:so|dylib|com|vbs|asar|jar|msi|scr|psm1|pyd)$/i.test(part))))
+          executable.test(part + ".") || /\.(?:so|dylib|com|vbs|asar|jar|msi|scr|psm1|pyd)$/i.test(part);
+        })))
       throw Error("runtimePaths 包含不允许的运行数据路径。");
     for (let i = 1; i <= parts.length; i++) {
       const prefix = parts.slice(0, i).join("/"), key = prefix.toLowerCase();

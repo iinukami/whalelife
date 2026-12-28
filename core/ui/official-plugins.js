@@ -251,6 +251,9 @@ export async function confirmPluginUpdate(app, entry, update, stillCurrent) {
     app.storeOfficialChange?.();
   }
   const body = `<p class="official-dialog-text">${e(entry.name)} 将从 v${e(plan.installedVersion)} 更新到 <strong>v${e(plan.version)}</strong>。配置、数据和该插件原有的启停状态都会保留。</p>` +
+    (plan.migratedFrom ? `<div class="official-dialog-text">仓库迁移已通过审核，更新成功后将使用新仓库。
+原仓库　<strong>${e(plan.migratedFrom.replace("https://github.com/", ""))}</strong>
+新仓库　<strong>${e(plan.repository.replace("https://github.com/", ""))}</strong></div>` : "") +
     installSteps(plan);
   openDialog(app, entry, "确认更新 " + entry.name, body, async () => {
     if (!stillCurrent()) throw Error("更新计划已变化，请关闭并重新检查。");

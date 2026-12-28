@@ -76,6 +76,77 @@ test("卸载原子替换安装回执和最小保留记录，同源重装后仅�
   await assert.rejects(readPackageInstalls(root), /冲突/);
 });
 
+test("WebView2 回执兼容旧版路径，混合和仅含目录的留存记录可反复读取并分别重装", async () => {
+  const root = await temporaryDirectory("whale-webview-receipts-");
+  const file = join(root, "config/community-installs.json");
+  const web = "desktop/Sample.exe.WebView2";
+  const community = {id:"notes", repository:"https://github.com/example/notes", name:"记事", version:"1.0.0",
+    sha256:"a".repeat(64), dependencies:[], runtimePaths:["desktop/logs", web]};
+  const official = {...community, id:"sample", repository:"https://github.com/example/sample", platform:process.platform,
+    arch:process.arch, preserve:[], bundledPluginIds:[], runtimePaths:[web]};
+  await recordPackageInstalls(root, [community], [official]);
+  const raw = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(raw.installs, [{...community, runtimePaths:["desktop/logs"], webView2DataDirs:[web]}]);
+  assert.deepEqual(raw.officialInstalls[0].webView2DataDirs, [web]);
+  assert.ok(!Object.hasOwn(raw.officialInstalls[0], "runtimePaths"));
+  const receipts = await readPackageInstalls(root);
+  assert.deepEqual(receipts.community.get(community.id), community);
+  assert.deepEqual(receipts.official.get(official.id), official);
+  const kept = {id:community.id, repository:community.repository, community:true, platform:process.platform,
+    arch:process.arch, runtimePaths:community.runtimePaths};
+  const other = {...kept, id:official.id, repository:official.repository, community:false, runtimePaths:[web]};
+  await removePackageInstall(root, community.id, community, true, new Set([community.id]), new Map(), kept);
+  await removePackageInstall(root, official.id, official, false, new Set([official.id]), new Map(), other);
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(saved.retainedRuntime, [{...kept, runtimePaths:["desktop/logs"], webView2DataDirs:[web]}]);
+  assert.deepEqual(saved.retainedWebView2, [{id:other.id, repository:other.repository, community:false,
+    platform:other.platform, arch:other.arch, webView2DataDirs:[web]}]);
+  const ledger = new Map([[kept.id,kept],[other.id,other]]);
+  assert.deepEqual((await readPackageInstalls(root)).retained, ledger);
+  const legacy = {id:"demo", name:"示例", version:"1.0.0", sha256:"b".repeat(64), dependencies:[]};
+  await recordPackageInstalls(root, [legacy]);
+  const rewritten = await readPackageInstalls(root);
+  assert.deepEqual(rewritten.retained, ledger);
+  assert.deepEqual(rewritten.community.get(legacy.id), legacy);
+  await recordPackageInstalls(root, [community]);
+  assert.deepEqual((await readPackageInstalls(root)).retained, new Map([[other.id,other]]));
+  await recordPackageInstalls(root, [], [official]);
+  assert.equal((await readPackageInstalls(root)).retained, undefined);
+  assert.ok(!Object.hasOwn(JSON.parse(await readFile(file, "utf8")), "retainedWebView2"));
+});
+
+test("WebView2 收据分列时仍校验路径总量、配置冲突、留存来源和重复记录", async () => {
+  const root = await temporaryDirectory("whale-webview-invalid-");
+  const file = join(root, "config/community-installs.json");
+  const web = "desktop/Sample.exe.WebView2";
+  const item = {id:"sample", name:"示例", version:"1.0.0", dependencies:[], sha256:"b".repeat(64)};
+  await recordPackageInstalls(root, [item]);
+  const initial = await readFile(file, "utf8");
+  const injected = {...item, webView2DataDirs:[web]};
+  await assert.rejects(recordPackageInstalls(root, [injected]));
+  assert.equal(await readFile(file, "utf8"), initial);
+  const kept = {id:item.id, repository:"https://github.com/example/sample", platform:"win32", arch:"x64",
+    community:true, webView2DataDirs:[web]};
+  for (const row of [
+    {runtimePaths:[web]}, {webView2DataDirs:["desktop/logs"]}, {webView2DataDirs:[web,web]}, {webView2DataDirs:null},
+    {webView2DataDirs:[web], runtimePaths:["desktop"]}, {webView2DataDirs:[web], mutableJson:["Desktop/settings.json"]},
+    {webView2DataDirs:[web], runtimePaths:Array.from({length:32}, (_,i) => "log" + i)},
+  ]) {
+    await writeFile(file, JSON.stringify({format:1, installs:[{...item,...row}]}));
+    await assert.rejects(readPackageInstalls(root));
+  }
+  for (const data of [
+    {retainedWebView2:null}, {retainedWebView2:[null]}, {retainedWebView2:[kept,kept]},
+    {retainedWebView2:[{...kept,repository:"file:///unknown"}]}, {retainedWebView2:[{...kept,webView2DataDirs:[]}]},
+    {retainedWebView2:[{...kept,runtimePaths:["logs"]}]}, {retainedRuntime:[kept]},
+    {retainedRuntime:[{...kept,runtimePaths:["logs"]}],retainedWebView2:[kept]},
+    {installs:[item],retainedWebView2:[kept]},
+  ]) {
+    await writeFile(file, JSON.stringify({format:1, installs:[], ...data}));
+    await assert.rejects(readPackageInstalls(root));
+  }
+});
+
 test("只有每份回执逐项登记的运行资料可留在已卸载目录，其他文件和链接仍算占用", async () => {
   const root = await temporaryDirectory("whale-runtime-receipts-");
   const runtimePaths = ["desktop/.user-data", "desktop/logs", "desktop/window.json", "shots"];

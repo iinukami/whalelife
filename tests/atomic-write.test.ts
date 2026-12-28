@@ -245,6 +245,55 @@ async function episodeTail(lastLine: string) {
   return { file, original, event, memory, warnings, recorded };
 }
 
+test("appending to a complete JSONL file checks only its final byte", async t => {
+  const f = await episodeTail(JSON.stringify({ id: "large", text: "海".repeat(200000) }) + "\n");
+  let checked = 0;
+  mockIO(t, {
+    readFile: async (path: string, ...args: any[]) => {
+      assert.notEqual(path, f.file, "a normal append must not load the entire month");
+      return real.readFile(path, ...args);
+    },
+    open: async (path: string, ...args: any[]) => {
+      const file = await real.open(path, ...args);
+      if (path === f.file) {
+        file.readFile = () => assert.fail("no full-file fallback for a terminated line");
+        const read = file.read.bind(file);
+        file.read = async (...params: any[]) => {
+          const result = await read(...params);
+          checked += result.bytesRead;
+          return result;
+        };
+      }
+      return file;
+    },
+  });
+  await f.memory.appendEvent(f.event);
+  assert.equal(checked, 1);
+  assert.ok((await real.readFile(f.file, "utf8")).startsWith(f.original));
+});
+
+test("a failed JSONL tail probe leaves the old file intact and a retry appends just once", async t => {
+  const f = await episodeTail(JSON.stringify({ id: "complete", text: "末行" }) + "\n");
+  const failure = Error("tail read failed");
+  let first = true;
+  mockIO(t, {
+    open: async (path: string, ...args: any[]) => {
+      const file = await real.open(path, ...args);
+      if (path === f.file && first) {
+        first = false;
+        file.read = async () => { throw failure; };
+      }
+      return file;
+    },
+  });
+  await assert.rejects(f.memory.appendEvent(f.event), error => error === failure);
+  assert.equal(await real.readFile(f.file, "utf8"), f.original);
+  assert.deepEqual(f.recorded, []);
+  await f.memory.appendEvent(f.event);
+  assert.deepEqual((await f.memory.readSession("one")).map(row => row.id), ["first", "complete", "next"]);
+  assert.deepEqual(f.recorded, ["next"]);
+});
+
 for (const persisted of [false, true]) {
   test(`a failed separator append preserves the complete JSONL tail on retry (persisted=${persisted})`, async t => {
     const f = await episodeTail(JSON.stringify({ session: "one", type: "message", id: "last", text: "完整的末条" }));

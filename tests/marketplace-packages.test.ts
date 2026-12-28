@@ -66,6 +66,25 @@ test("browse, install and update run real reviewed packages in child processes a
   assert.equal(f.downloads.filter(url => url.endsWith(".gz")).length, 2);
 });
 
+test("changing a community repository requires confirmation in the store even with auto-update enabled", async t => {
+  const f = await setup(t), old = f.plugin("notes");
+  f.publish([old]);
+  await f.store.apply(install, (await f.store.plan(install)).key);
+  const next = f.plugin("notes", update.version);
+  const repository = "https://github.com/new-owner/notes";
+  const release = next.verifiedReleases![0];
+  release.assetUrl = release.assetUrl.replace(next.repository, repository);
+  f.publish([{ ...next, repository, installation:repository, repositoryMigrations:[
+    {fromRepository:old.repository,toRepository:repository,version:install.version,sha256:old.verifiedReleases![0].sha256},
+  ] }]);
+  await f.store.list(true);
+  const plan = await f.store.plan(update);
+  assert.equal(plan.manualOnly,true);
+  await assert.rejects(f.store.apply(update, plan.key), /商店手动确认/);
+  assert.ok(!f.downloads.includes(release.assetUrl));
+  assert.equal(f.runtime.records.get("notes")?.manifest.version, install.version);
+});
+
 test("replaced approvals, mismatched requests and unsupported operations cannot start a download", async t => {
   const f = await setup(t);
   const notes = f.plugin("notes");

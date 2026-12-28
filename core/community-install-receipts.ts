@@ -9,7 +9,7 @@ import { atomic } from "./memory.ts";
 import { directoryAt, isPackageDataPath, verifyRuntimePath } from "./official-package-files.ts";
 import { validPluginId } from "./plugin-state.ts";
 import { parseHostRange } from "./package-host-range.ts";
-import { mutableJsonPaths, runtimePaths } from "./package-mutable-json.ts";
+import { isWebView2DataDir, mutableJsonPaths, reviewedRuntimePaths, runtimePaths } from "./package-mutable-json.ts";
 
 export type CommunityInstallReceipt = { id: string; name: string; version: string; sha256: string; dependencies: string[];
   hostRange?: string; dependencyVersions?: Record<string, string>; transactionId?: string;
@@ -21,6 +21,13 @@ type PackageInstalls = { community: Map<string, CommunityInstallReceipt>; offici
   retained?: Map<string, RetainedRuntime> };
 const filename = "community-installs.json";
 const maxReceiptBytes = 4 * 1024 * 1024;
+
+// Older hosts validate every receipt together. Keep their runtimePaths free of .exe. names.
+function storedReceipt(item: CommunityInstallReceipt | RetainedRuntime) {
+  if (!item.runtimePaths?.some(isWebView2DataDir)) return item;
+  const paths = item.runtimePaths.filter(path => !isWebView2DataDir(path));
+  return {...item, runtimePaths:paths.length ? paths : undefined, webView2DataDirs:item.runtimePaths.filter(isWebView2DataDir)};
+}
 
 // A removed package leaves only the origin and paths of its data. No install or delivery metadata survives here.
 function retainedRuntime(item: RetainedRuntime): RetainedRuntime {
@@ -45,6 +52,7 @@ export async function readPackageInstalls(root: string) {
   const record = JSON.parse(await readFile(file, "utf8"));
   if (record?.format !== 1 || !Array.isArray(record.installs) ||
       (record.retainedRuntime !== undefined && !Array.isArray(record.retainedRuntime)) ||
+      (record.retainedWebView2 !== undefined && !Array.isArray(record.retainedWebView2)) ||
       (record.officialInstalls !== undefined && !Array.isArray(record.officialInstalls))) throw Error("插件安装记录格式无效。");
   for (const item of [...record.installs, ...(record.officialInstalls ?? [])]) {
     if (!validPluginId(item?.id) || typeof item.name !== "string" || typeof item.version !== "string" ||
@@ -57,7 +65,11 @@ export async function readPackageInstalls(root: string) {
           Array.isArray(item.dependencyVersions) || Object.keys(item.dependencyVersions).length !== item.dependencies.length ||
           !item.dependencies.every((id: string) => typeof item.dependencyVersions[id] === "string" && /^\d+\.\d+\.\d+$/.test(item.dependencyVersions[id])))))
       throw Error("社区插件安装记录不完整。");
-    runtimePaths(item.runtimePaths, mutableJsonPaths(item.mutableJson));
+    const paths = reviewedRuntimePaths(item.runtimePaths, item.webView2DataDirs, mutableJsonPaths(item.mutableJson));
+    if (item.webView2DataDirs !== undefined) {
+      item.runtimePaths = paths;
+      delete item.webView2DataDirs;
+    }
   }
   for (const item of record.installs) {
     if (receipts.community.has(item.id)) throw Error("社区插件安装记录重复。");
@@ -74,8 +86,12 @@ export async function readPackageInstalls(root: string) {
         !item.bundledPluginIds.every((id: unknown) => validPluginId(id) && id.startsWith(item.id + "/"))) throw Error("官方插件安装记录无效。");
     receipts.official.set(item.id,item);
   }
-  for (const item of record.retainedRuntime ?? []) {
-    const kept = retainedRuntime(item);
+  // A legacy retainedRuntime row must have at least one path that the old host understands.
+  if (record.retainedRuntime?.some((row: RetainedRuntime) => !row?.runtimePaths?.length) ||
+      record.retainedWebView2?.some((row: RetainedRuntime) => row?.runtimePaths !== undefined))
+    throw Error("插件保留的运行资料路径格式无效。");
+  for (const item of [...(record.retainedRuntime ?? []), ...(record.retainedWebView2 ?? [])]) {
+    const kept = retainedRuntime({...item, runtimePaths:reviewedRuntimePaths(item?.runtimePaths, item?.webView2DataDirs)});
     if (receipts.community.has(kept.id) || receipts.official.has(kept.id) || receipts.retained?.has(kept.id))
       throw Error("插件保留的运行资料记录重复或与安装记录冲突。");
     (receipts.retained ??= new Map()).set(kept.id, kept);
@@ -84,10 +100,14 @@ export async function readPackageInstalls(root: string) {
 }
 
 /** Called inside the host's package transaction, after every newly installed plugin is active. */
-export async function recordPackageInstalls(root: string, installs: CommunityInstallReceipt[], official: OfficialInstallReceipt[] = []) {
+export async function recordPackageInstalls(root: string, installs: CommunityInstallReceipt[], official: OfficialInstallReceipt[] = [],
+  migratingFrom?: CommunityInstallReceipt) {
   if (!installs.length && !official.length) return;
   const current = await readPackageInstalls(root);
+  if (migratingFrom && !isDeepStrictEqual(current.community.get(migratingFrom.id), migratingFrom))
+    throw Error("原仓库的安装记录已变化，请重新检查更新。");
   for (const item of [...installs, ...official]) {
+    if (Object.hasOwn(item, "webView2DataDirs")) throw Error("安装回执内部请使用合并后的 runtimePaths。");
     runtimePaths(item.runtimePaths, mutableJsonPaths(item.mutableJson));
     current.retained?.delete(item.id);
   }
@@ -161,8 +181,12 @@ export async function removeCommunityInstall(root: string, id: string, expectedS
 }
 
 async function savePackageInstalls(root: string, current: PackageInstalls) {
-  const content = JSON.stringify({ format: 1, installs: [...current.community.values()], officialInstalls: [...current.official.values()],
-    ...(current.retained?.size && {retainedRuntime:[...current.retained.values()]}) }, null, 2);
+  const kept = Array.from(current.retained?.values() ?? [], storedReceipt);
+  const retainedRuntime = kept.filter(row => row.runtimePaths);
+  const retainedWebView2 = kept.filter(row => !row.runtimePaths);
+  const content = JSON.stringify({ format: 1, installs: Array.from(current.community.values(), storedReceipt),
+    officialInstalls: Array.from(current.official.values(), storedReceipt),
+    ...(retainedRuntime.length && {retainedRuntime}), ...(retainedWebView2.length && {retainedWebView2}) }, null, 2);
   if (Buffer.byteLength(content) > maxReceiptBytes) throw Error("社区插件安装记录超过大小限制。");
   const config = (await directoryAt(root, "config", true))!;
   await atomic(join(config, filename), content);

@@ -30,6 +30,17 @@ const state = {
   })),
 };
 
+test("only the matching old installation shows the approved move on the new catalog card", () => {
+  const migratedFrom = "https://github.com/previous/color-note";
+  const plugin = { ...status.plugins[2], repository:migratedFrom };
+  const moved = { ...state, storeSearch:note.id, status:{plugins:[plugin]},
+    pluginUpdates:[{...state.pluginUpdates[2], migratedFrom}] };
+  assert.match(renderStore({state:moved}), /更新到 v1\.10\.0/);
+  assert.match(pluginCard(moved.status,plugin,moved), /有更新/);
+  assert.doesNotMatch(renderStore({state:{...moved,pluginUpdates:state.pluginUpdates}}), /更新到 v/);
+  assert.doesNotMatch(renderStore({state:{...moved,status:{plugins:[{...plugin,repository:migratedFrom+"2"}]}}}), /更新到 v/);
+});
+
 test("installed official and community plugins show a notice in both views and a release link in details", () => {
   for (const [i, [plugin, runtimeId]] of fixtures.entries()) {
     const card = renderStore({ state: { ...state, storeSearch: plugin.id } });

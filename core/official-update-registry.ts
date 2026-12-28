@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { PackageEntry, PackageRelease } from "./official-plugins.ts";
 import { parseHostRange } from "./package-host-range.ts";
-import { mutableJsonPaths, runtimePaths } from "./package-mutable-json.ts";
+import { mutableJsonPaths, reviewedRuntimeFields } from "./package-mutable-json.ts";
 import { marketAsset, marketMetadata } from "./market-download.ts";
 import { validPluginId } from "./plugin-state.ts";
 
@@ -50,6 +50,7 @@ export function officialUpdateEntries(registry: any, known = local.plugins, sign
     if (!matches.length) return { ...entry, verifiedReleases: history };
     if (Object.hasOwn(remote, "mutableJson")) throw Error("mutableJson 须登记在已审核发行包中：" + entry.id);
     if (Object.hasOwn(remote, "runtimePaths")) throw Error("runtimePaths 须登记在已审核发行包中：" + entry.id);
+    if (Object.hasOwn(remote, "webView2DataDirs")) throw Error("webView2DataDirs 须登记在已审核发行包中：" + entry.id);
     if (matches.length !== 1 || remote.repository !== entry.repository || remote.parentId !== entry.parentId || remote.name !== entry.name ||
         !Array.isArray(remote.requiredPlugins) || !remote.requiredPlugins.every((id: string) => known.some(e => e.id === id)) ||
         !Array.isArray(remote.preserve ?? []) || !(remote.preserve ?? []).every((p: unknown) => typeof p === "string") ||
@@ -60,7 +61,7 @@ export function officialUpdateEntries(registry: any, known = local.plugins, sign
     for (const published of remote.verifiedReleases) {
       if (!published || (!published.recognitionOnly && published.delivery !== "github-release" && published.delivery !== "inventory")) continue;
       let r = published.mutableJson === undefined ? published : {...published, mutableJson:mutableJsonPaths(published.mutableJson)};
-      if (r.runtimePaths !== undefined) r = {...r, runtimePaths:runtimePaths(r.runtimePaths, r.mutableJson)};
+      r = {...r, ...reviewedRuntimeFields(r.runtimePaths, r.webView2DataDirs, r.mutableJson)};
       // Older catalogs omit conditional registration. Reuse the local review only for
       // the very same published record. An explicit remote list (including []) wins.
       if (r.conditionalBundledPluginIds === undefined) {
@@ -94,6 +95,7 @@ export function officialUpdateEntries(registry: any, known = local.plugins, sign
             dependencies:r.dependencies, bundledPluginIds:r.bundledPluginIds, conditionalBundledPluginIds:r.conditionalBundledPluginIds,
             ...(r.mutableJson !== undefined ? {mutableJson:r.mutableJson} : {}),
             ...(r.runtimePaths !== undefined ? {runtimePaths:r.runtimePaths} : {}),
+            ...(r.webView2DataDirs !== undefined ? {webView2DataDirs:r.webView2DataDirs} : {}),
             sha256:r.sha256, recognitionOnly:true});
         }
         continue;

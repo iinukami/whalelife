@@ -3,9 +3,11 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import type { RepositoryMigration } from "./community-packages.ts";
 import { readFileSync } from "node:fs";
 import { checkPackageUpdate, directoryAt, existingRuntimePaths, inspectOfficialFiles, installOfficialFiles, matchesReleaseManifest, replaceOfficialFiles, uninstallOfficialFiles } from "./official-package-files.ts";
-import { mutableJsonPaths, runtimePaths } from "./package-mutable-json.ts";
+import { mutableJsonPaths, reviewedRuntimePaths, runtimePaths } from "./package-mutable-json.ts";
 import { applyPluginRemoval, inspectPluginRemoval, pluginRemovalBackups } from "./plugin-removal-files.ts";
 import { ensureCachedPackage, ensureOfficialPackage } from "./official-package-download.ts";
 import { compareVersions as compare, compatibleHostFloor, stableVersion } from "./package-host-range.ts";
@@ -21,23 +23,25 @@ export type PackageRelease = {
   conditionalBundledPluginIds?: string[];
   mutableJson?: string[];
   runtimePaths?: string[];
+  webView2DataDirs?: string[];
 };
 type Release = PackageRelease;
 export type PackageEntry = { id: string; name: string; repository: string; parentId: string | null; requiredPlugins: string[]; preserve?: string[]; verifiedReleases: Release[];
-  community?: boolean; readInventory?: (sha256: string) => Promise<Buffer> };
+  community?: boolean; repositoryMigrations?: RepositoryMigration[]; readInventory?: (sha256: string) => Promise<Buffer> };
 type Entry = PackageEntry;
 type ReviewedChild = { id: string; repository: string; verifiedReleases?: readonly PackageRelease[] };
 type InstalledBuild = { runtimeId: string; version: string; platform: string; arch: string; sha256: string; sourceCommit: string };
 type Card = { id: string; description: string; installation: string };
 type CommunityPolicy = {
   available(root: string, id: string, paths?: readonly string[], deep?: boolean): Promise<void>;
-  verify(root: string, entry: Entry, release: Release): Promise<void>;
+  verify(root: string, entry: Entry, release: Release, migrating?: boolean): Promise<void>;
   managedIds?: ReadonlySet<string>;
 };
 type Step = { action: "install" | "enable" | "reuse" | "uninstall" | "update"; id: string; name: string; version: string };
 type Item = { entry: Entry; pathId: string; eligible: Release[]; target?: Release; existing?: Release; installedVersion?: string; installed: boolean; reason: string; enabled: boolean; active: boolean; inventoryUnavailable?: boolean;
   verifiedInstalledHash?: string; bundledPluginIds?: string[]; independentPluginIds?: string[]; receiptBundledPluginIds?: string[];
   mutableDigest?: string; modifiedJson?: string[]; installedArchive?: string;
+  migration?: RepositoryMigration; sourceConflict?: boolean;
   removalRuntime?: string[]; removalConflict?: string; childData?: string[];
   removal?: Awaited<ReturnType<typeof inspectPluginRemoval>>; extraPluginIds?: string[] };
 const read = (file: string) => JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8"));
@@ -83,6 +87,12 @@ const removalSpec = (item: Item) => ({...baseSpec(item), runtimePaths:item.exist
 const spec = (item: Item, release: Release) => ({...baseSpec(item), sha256:release.sha256, recognitionOnly:release.recognitionOnly,
   ...(release.runtimePaths?.length && {runtimePaths:release.runtimePaths}),
   ...(release.mutableJson && {mutableJson:release.mutableJson})});
+function releaseRuntime(release: Release): Release {
+  if (release.webView2DataDirs === undefined) return release;
+  const {webView2DataDirs, ...rest} = release;
+  return {...rest, runtimePaths:reviewedRuntimePaths(rest.runtimePaths, webView2DataDirs, rest.mutableJson)};
+}
+
 function withRuntime(release: Release, prior?: readonly string[]): Release {
   if (!prior?.length) return release;
   const paths = new Set([...runtimePaths(prior), ...runtimePaths(release.runtimePaths)]);
@@ -106,8 +116,9 @@ function shippedReview(entry: Entry, id: string, version: string, sha256: string
   const source = entry.community ? shippedChildren.find(e => e.id === id)
     : registry.plugins.find(e => (e.parentId ? e.parentId + "/" + e.id : e.id) === id);
   if (!source || repositoryKey(source.repository) !== repositoryKey(entry.repository)) return;
-  return source.verifiedReleases?.find(r => r.sha256 === sha256 && r.version === version &&
+  const match = source.verifiedReleases?.find(r => r.sha256 === sha256 && r.version === version &&
     (r.platform === process.platform || r.platform === "any") && (r.arch === process.arch || r.arch === "any"));
+  return match && releaseRuntime(match);
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const releaseFor = (part: Item, version: string) => part.existing?.version === version ? part.existing : part.eligible.find(r => r.version === version)!;
@@ -144,6 +155,7 @@ export class PluginPackages {
       retained.community === !!entry.community && repositoryKey(retained.repository) === repositoryKey(entry.repository);
     const releases = entry.verifiedReleases.filter(r => (r.platform === process.platform || (entry.community && r.platform === "any")) &&
       (r.arch === process.arch || (entry.community && r.arch === "any")))
+      .map(releaseRuntime)
       .sort((a, b) => compare(b.version, a.version) || compare(
         compatibleHostFloor(b.hostRange, hostVersion) ?? "", compatibleHostFloor(a.hostRange, hostVersion) ?? ""));
     const eligible = releases.filter(r => !r.recognitionOnly && compatibleHostFloor(r.hostRange, hostVersion));
@@ -189,19 +201,37 @@ export class PluginPackages {
     }
     const receipt = entry.community && this.communityReceipts.get(pathId);
     const repository = record?.manifest.repository;
-    const normalizeRepo = (url: string) => url.replace(/\/$/, "").toLowerCase();
     const source = entry.repository || (receipt && receipt.repository);
-    if ((updating || removing) && entry.community && record && source && ((repository != null &&
-        (typeof repository !== "string" || normalizeRepo(repository) !== normalizeRepo(source))) ||
-        (receipt && receipt.repository && normalizeRepo(receipt.repository) !== normalizeRepo(source)))) {
-      item.reason = "已安装插件声明的仓库与社区审核记录不同，请核对来源。";
-      return item;
+    if (entry.community && record && source) {
+      // Only an exact, locally receipted build may cross a reviewed, one-way move.
+      // The manifest can veto a migration but cannot authorize one.
+      const origin = receipt && receipt.repository;
+      const moved = origin && repositoryKey(origin) !== repositoryKey(source);
+      if (!removing && moved && receipt && receipt.version === item.installedVersion) {
+        item.migration = entry.repositoryMigrations?.find(m =>
+          repositoryKey(m.fromRepository) === repositoryKey(origin) && repositoryKey(m.toRepository) === repositoryKey(source) &&
+          m.version === receipt.version && m.sha256 === receipt.sha256);
+      }
+      const expected = item.migration?.fromRepository ?? source;
+      const needsProof = receipt || entry.repositoryMigrations?.some(m => m.version === item.installedVersion);
+      if (updating && needsProof && !origin && repository == null &&
+          !candidates.some(r => !receipt || r.sha256 === receipt.sha256)) {
+        item.sourceConflict = true;
+        item.reason = "原安装记录缺少仓库，当前仓库也没有核准这个旧包，无法确认来源。";
+        return item;
+      }
+      if ((moved && !item.migration) || (repository != null &&
+          (typeof repository !== "string" || repositoryKey(repository) !== repositoryKey(expected)))) {
+        item.sourceConflict = true;
+        item.reason = "已安装插件声明的仓库与社区审核记录不同，请核对来源。";
+        return item;
+      }
     }
     const local = receipt && shippedReview(entry, pathId, receipt.version, receipt.sha256);
-    const listedReceipt = receipt && receipt.repository && source && normalizeRepo(receipt.repository) === normalizeRepo(source) &&
+    const listedReceipt = receipt && receipt.repository && source && repositoryKey(receipt.repository) === repositoryKey(source) &&
       (receipt.mutableJson?.length || receipt.runtimePaths?.length || candidates.some(r => r.mutableJson?.length || r.runtimePaths?.length) ||
         (local && (local.mutableJson?.length || local.runtimePaths?.length)));
-    if ((updating || removing || listedReceipt) && record) {
+    if ((updating || removing || listedReceipt || item.migration) && record) {
       const historical = {version: record.manifest.version, platform: process.platform, arch: process.arch, hostRange: "", dependencies: {}};
       if (!updating && receipt && receipt.version !== item.installedVersion) {
         item.reason = "当前版本与本机社区插件安装记录不同，请核对程序文件归属。";
@@ -209,7 +239,7 @@ export class PluginPackages {
       }
       if (receipt && receipt.version === item.installedVersion) {
         // A review may retain only the newest version. A receipt pins the package that actually ran here.
-        const approved = candidates.filter(r => r.sha256 === receipt.sha256);
+        const approved = item.migration ? [] : candidates.filter(r => r.sha256 === receipt.sha256);
         if (removing) item.receiptBundledPluginIds = receipt.bundledPluginIds ?? approved[0]?.bundledPluginIds;
         candidates.splice(0, candidates.length, ...approved);
         if (!approved.length) candidates.push({...historical, sha256: receipt.sha256, mutableJson:receipt.mutableJson, runtimePaths:receipt.runtimePaths,
@@ -242,8 +272,8 @@ export class PluginPackages {
     for (const reviewed of candidates) try {
       const proof = receipt || (item.installedArchive ? official : undefined);
       const pinned = proof && proof.version === reviewed.version && proof.sha256 === reviewed.sha256 &&
-        proof.repository && repositoryKey(proof.repository) === repositoryKey(entry.repository);
-      const shipped = record && shippedReview(entry, pathId, reviewed.version, reviewed.sha256);
+        proof.repository && repositoryKey(proof.repository) === repositoryKey(item.migration?.fromRepository ?? entry.repository);
+      const shipped = record && !item.migration ? shippedReview(entry, pathId, reviewed.version, reviewed.sha256) : undefined;
       const mutableJson = reviewed.mutableJson ?? (pinned ? proof.mutableJson : undefined) ?? shipped?.mutableJson;
       const paths = reviewed.runtimePaths ?? shipped?.runtimePaths;
       const release = withRuntime({...reviewed, ...(mutableJson?.length && {mutableJson:mutableJsonPaths(mutableJson)}),
@@ -510,6 +540,7 @@ export class PluginPackages {
       ...(item.removal ? [item.pathId, item.removal.fingerprint, item.extraPluginIds, item.bundledPluginIds,
         (item.entry.community ? this.communityReceipts : this.officialReceipts).get(item.pathId)?.sha256] : []),
       ...(update ? [item.existing?.sha256, item.installedVersion, item.pathId, item.entry.repository] : []),
+      ...(update && item.migration ? [item.migration] : []),
       ...(update && item.existing?.mutableJson?.length ? [item.existing.mutableJson, item.mutableDigest, item.installedArchive] : []),
       ...(item.existing?.runtimePaths?.length || item.removalRuntime?.length ?
         [item.existing?.runtimePaths ?? item.removalRuntime, item.entry.repository, item.installedArchive] : []),
@@ -519,6 +550,7 @@ export class PluginPackages {
         ...(r?.runtimePaths?.length && !update && !p.entry.community ? [r.runtimePaths] : []),
         ...(p.entry.community || update ? [p.entry.repository, r] : [])]; })])).digest("hex") : "";
     return { id: item.entry.id, runtimeId: item.pathId, name: item.entry.name, description: card?.description, repository: item.entry.repository,
+      ...(update && item.migration && {migratedFrom:item.migration.fromRepository}),
       installation: card?.installation, version: updateVersion ?? item.target?.version ?? item.installedVersion ?? null,
       installedVersion: item.installedVersion ?? null, installed: item.installed, recognized: Boolean(item.existing),
       enabled: item.installed && item.enabled,
@@ -658,7 +690,7 @@ export class PluginPackages {
       const versions = new Map<string, string>();
       for (const id of ids) {
         const current = items.get(id);
-        if (!current?.installed) continue;
+        if (!current?.installed || current.sourceConflict || (current.migration && !current.existing)) continue;
         // Preview the replacement using the install planner's host, platform and dependency checks.
         // This plan stays local to the query and never authorizes replacing the installed files.
         const replacement = { ...current, installed: false, installedVersion: undefined, existing: undefined, reason: "" };
@@ -772,10 +804,12 @@ export class PluginPackages {
               sha256: target.sha256, sizeBytes: target.sizeBytes }, signal, transfers.get(step.id));
           }
           progress.stage("verifying");
-          if (p.entry.community) await this.community!.verify(runtime.root, p.entry, target);
+          if (p.entry.community) await this.community!.verify(runtime.root, p.entry, target, !!p.migration);
         }
         if (updating) {
           stage = item.entry.name + " · 核对原版本";
+          if (item.migration && !isDeepStrictEqual((await readPackageInstalls(runtime.root)).community.get(item.pathId),
+              this.communityReceipts.get(item.pathId))) throw Error("原仓库的安装记录已变化，请重新检查更新。");
           const old = item.existing!;
           if (oldTransfer && old.assetUrl && old.sizeBytes) {
             await ensureOfficialPackage(runtime.root, {repository:item.entry.repository, assetUrl:old.assetUrl,
@@ -955,7 +989,8 @@ export class PluginPackages {
             else official.push({...receipt, repository:p.entry.repository, platform:process.platform, arch:process.arch,
               bundledPluginIds:release.bundledPluginIds ?? [], preserve:p.entry.preserve ?? []});
           }
-          await recordPackageInstalls(runtime.root, community, official);
+          await recordPackageInstalls(runtime.root, community, official,
+            item.migration ? this.communityReceipts.get(item.pathId) : undefined);
         }
         if (replacement) {
           // The receipt and runtime have committed; a leftover backup is a cleanup issue, not a failed update.

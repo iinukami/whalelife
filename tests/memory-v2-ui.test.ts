@@ -190,6 +190,91 @@ test("local fact saving binds the loaded session and revision, rejects stale-ses
   assert.doesNotMatch(renderMemory(app), /id="memory-local-facts"/);
 });
 
+for (const tab of ["facts", "local-facts"]) {
+  test(tab + " keeps edits made during save, even after rebinding, and uses the acknowledged revision", async t => {
+    const app = fixture(tab, "原文"), local = tab === "local-facts";
+    if (!local) {
+      delete app.nodes["#memory-local-facts"];
+      for (const key of ["#memory-facts", "[data-facts-save]", "[data-facts-reload]", "[data-facts-dedupe]", "#facts-state"])
+        app.nodes[key] = {};
+      app.state.memoryFactsDraft = "原文";
+      app.state.memoryFactsRevision = "v1";
+    }
+    const draft = () => local ? app.state.localFactsDrafts.one.text : app.state.memoryFactsDraft;
+    const input = app.nodes["#memory-" + tab];
+    const save = app.nodes["[data-" + tab + "-save]"];
+    const click = () => save.onclick({ currentTarget: save });
+    const edit = (text: string) => { input.value = text; input.oninput(); };
+    const posts: any[] = [];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    t.mock.method(globalThis, "fetch", async (_path: any, init: any) => {
+      if (init.method === "POST") {
+        posts.push(JSON.parse(init.body));
+        if (posts.length === 1) await held;
+        if (posts.length === 2) return Response.json({ error: "保存冲突" }, { status: 409 });
+      }
+      return Response.json({ text: posts.at(-1)?.text, revision: "v2" });
+    });
+    bindMemory(app);
+    edit("第一行");
+    const saving = click();
+    try {
+      save.disabled = false;
+      bindMemory(app);
+      edit(local ? "第一行，补写" : "原文");
+      assert.equal(save.disabled, true);
+      await click();
+    } finally { release(); await saving; }
+    assert.equal(posts.length, 1);
+    const retained = local ? "第一行，补写" : "原文";
+    assert.equal(draft(), retained);
+    assert.match(renderMemory(app), /有未保存的修改/);
+    bindMemory(app);
+    assert.equal(save.disabled, false);
+    await click();
+    assert.equal(posts[1].revision, "v2");
+    assert.equal(posts[1].text, retained);
+    assert.equal(draft(), retained);
+    assert.match(app.errors.at(-1)!, /保存冲突/);
+    assert.equal(save.disabled, false);
+  });
+}
+
+test("fact history follows the displayed options and a failed refresh keeps the editable draft", async t => {
+  const app = fixture("local-facts", "旧正文");
+  app.state.memoryDetails.history = [{ text: "此前版本" }];
+  let select!: () => void;
+  app.nodes["[data-local-facts-history]"] = {
+    addEventListener(_event: string, fn: () => void) { select = fn; },
+  };
+  app.nodes["#local-facts-history"] = { value: "0" };
+  const input = app.nodes["#memory-local-facts"];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(globalThis, "fetch", async (_path: any, init: any) => {
+    if (init.method !== "POST") return Response.json({ error: "暂时不可用" }, { status: 503 });
+    await pending;
+    return Response.json({ text: "新正文", revision: "v2", history: [{ text: "旧正文" }, { text: "此前版本" }] });
+  });
+  bindMemory(app);
+  input.value = "新正文";
+  input.oninput();
+  const saving = app.nodes["[data-local-facts-save]"].onclick();
+  input.value += "补写";
+  input.oninput();
+  release();
+  await saving;
+  select();
+  assert.equal(input.value, "此前版本");
+  await loadMemory(app, { discardFacts: true });
+  assert.match(app.state.memoryError, /暂时不可用/);
+  bindMemory(app);
+  assert.equal(app.state.localFactsDrafts.one.text, "此前版本");
+  assert.equal(app.state.localFactsDrafts.one.revision, "v2");
+  assert.equal(app.nodes["[data-local-facts-save]"].disabled, false);
+});
+
 test("late memory responses cannot replace a different session's facts", async (t) => {
   const app = fixture();
   let release!: () => void;

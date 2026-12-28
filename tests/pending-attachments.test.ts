@@ -13,7 +13,7 @@ const image = { mimeType: "image/png", dataUrl: "data:image/png;base64,AA==" };
 const second = { mimeType: "image/png", dataUrl: "data:image/png;base64,BB==" };
 type HistoryRow = { id?: string; type: string; role: string; text: string; external_message_id?: string };
 
-function openPage(storage = new Map<string, string>(), options: { failWrites?: boolean; page?: (url: string) => unknown } = {}) {
+function openPage(storage = new Map<string, string>(), options: { failWrites?: boolean; rejectNewKeys?: boolean; page?: (url: string) => unknown } = {}) {
   const sent: Record<string, unknown>[] = [];
   const nodes = new Map<string, FakeElement>();
   class FakeElement {
@@ -44,6 +44,12 @@ function openPage(storage = new Map<string, string>(), options: { failWrites?: b
   const history: HistoryRow[] = [];
   const App = vm.runInNewContext(source + "\nConsoleApp", {
     pages: {},
+    // 由测试控制读取何时结束。下方的坏图没有可用的解码器。
+    FileReader: class {
+      result = "data:image/png;base64,AA==";
+      onload!: () => void;
+      readAsDataURL(file: { ready: Promise<void> }) { void file.ready.then(() => this.onload()); }
+    },
     document: {
       getElementById: (id: string) => nodes.get(id) ?? null,
       querySelectorAll: () => [],
@@ -56,9 +62,10 @@ function openPage(storage = new Map<string, string>(), options: { failWrites?: b
     sessionStorage: {
       getItem: (key: string) => storage.get(key),
       setItem: (key: string, value: string) => {
-        if (options.failWrites) throw new Error("quota exceeded");
+        if (options.failWrites || (options.rejectNewKeys && !storage.has(key))) throw new Error("quota exceeded");
         storage.set(key, value);
       },
+      removeItem: (key: string) => { storage.delete(key); },
     },
     TextEncoder,
     WebSocket: FakeWebSocket,
@@ -116,6 +123,80 @@ test("a disconnected image stays out of later text sends until explicitly restor
   assert.equal(nodes.has("pending-attachments"), false);
 });
 
+test("正在跑的那一轮图片不算待确认，回执来之前不弹恢复和丢弃", () => {
+  const { app, sent, nodes } = openPage();
+  app.state.pendingImages.push(image);
+  app.sendMessage();
+  // 已交给连接、这一轮还在跑：记下来备查，但不能立刻说「还没确认」
+  assert.equal(sent.length, 1);
+  assert.equal(rounds(app).length, 1);
+  assert.equal(nodes.has("pending-attachments"), false);
+  app.chatWS.onmessage({ data: JSON.stringify({ type: "done", clientMessageId: sent[0].clientMessageId }) });
+  assert.equal(rounds(app).length, 0);
+  assert.equal(nodes.has("pending-attachments"), false);
+});
+
+test("发送中的那一轮存储降级时，警告照留、恢复和丢弃仍不出现", () => {
+  const { app, sent, nodes } = openPage();
+  const large = { ...image, dataUrl: image.dataUrl + "A".repeat(4 * 1024 * 1024) };
+  app.state.pendingImages.push(large);
+  app.sendMessage();
+  // 这一轮还在跑：不弹「还没确认」，但「图没存进会话存储」的警告得在，刷新前得知道
+  const banner = nodes.get("pending-attachments");
+  assert.ok(banner);
+  assert.match(banner!.innerHTML, /这一轮的图只在当前页面有效，刷新后无法恢复/);
+  assert.doesNotMatch(banner!.innerHTML, /data-pending-action=/);
+  // 核对成功、这条从列表里清掉以后，警告跟着消失
+  app.chatWS.onmessage({ data: JSON.stringify({ type: "done", clientMessageId: sent[0].clientMessageId }) });
+  assert.equal(nodes.has("pending-attachments"), false);
+});
+
+test("会话存储整份写不进时，发送中那一轮也留「未能保存」的警告", () => {
+  const { app, nodes } = openPage(new Map(), { failWrites: true });
+  app.state.pendingImages.push(image);
+  app.sendMessage();
+  assert.equal(rounds(app).length, 1);
+  const banner = nodes.get("pending-attachments");
+  assert.ok(banner);
+  assert.match(banner!.innerHTML, /待确认附件未能保存，刷新前请处理/);
+  assert.doesNotMatch(banner!.innerHTML, /data-pending-action=/);
+});
+
+test("存储被占满、发送成功后待确认清空：改删键，警告跟着消失", () => {
+  // 别的占位数据把会话存储占满：写新键一律失败，删键还行——和作者复现时 sessionStorage 用完的情况一致。
+  const storage = new Map<string, string>([["placeholder", "x".repeat(1024)]]);
+  const { app, sent, nodes } = openPage(storage, { rejectNewKeys: true });
+  app.state.pendingImages.push(image);
+  app.sendMessage();
+  assert.equal(rounds(app).length, 1);
+  assert.match(nodes.get("pending-attachments")!.innerHTML, /待确认附件未能保存/);
+  // 回执确认这一轮成功：列表清空后该去删键，不能再写 "{}"（写不进去会把警告又立起来）。
+  app.chatWS.onmessage({ data: JSON.stringify({ type: "done", clientMessageId: sent[0].clientMessageId }) });
+  assert.equal(rounds(app).length, 0);
+  assert.equal(app.pendingAttachmentsSaveFailed, false);
+  assert.equal(storage.has("pending-attachments"), false);
+  assert.equal(nodes.has("pending-attachments"), false);
+});
+
+test("跑着的那轮滤掉以后，没有 clientId 的老条目仍按整份列表编号，点恢复找得到它", () => {
+  const { app, nodes } = openPage();
+  app.pendingSend = { text: "跑着", images: [image], index: 0, session: "A", clientId: "web_running" };
+  app.state.pendingAttachmentsBySession.A = [
+    { text: "跑着", images: [image], at: 2, clientId: "web_running" },
+    { text: "早先那轮", images: [second], at: 1, clientId: null },
+  ];
+  app.renderPendingAttachments();
+  const html = nodes.get("pending-attachments")!.innerHTML;
+  // 画面上只剩老的那条；它的键得是它在整份列表里的位置 idx1——先滤再编号会变成 idx0，点了找不到人
+  assert.match(html, /data-pending-round="idx1"/);
+  assert.doesNotMatch(html, /data-pending-round="idx0"/);
+  app.restorePendingRound("A", "idx1");
+  assert.equal(app.composerImages()[0], second);
+  assert.equal(rounds(app).length, 1);
+  assert.equal(rounds(app)[0].clientId, "web_running");
+});
+
+
 test("a full refresh recovers an unsaved image and confirms it only when its ID appears in history", async () => {
   const storage = new Map<string, string>();
   const first = openPage(storage);
@@ -156,6 +237,122 @@ const pageOf = (items: unknown[], start: number, total = 41) => ({
   items, start, end: start + items.length, total, hasMore: start > 0,
   positions: items.map((_, i) => start + i),
 });
+
+test("自动同步时保留原会话的未发图片，移除后才能跟随另一窗口", async () => {
+  const storage = new Map<string, string>();
+  const { app, sent } = openPage(storage, {
+    page: url => url === "/api/session/current" ? { id: "B" } : pageOf([], 0, 0),
+  });
+  const notices: string[] = [];
+  app.toast = (message: string) => notices.push(message);
+  app.sessionReady = true;
+  app.state.pendingImages.push(image);
+  await app.syncSession();
+  await app.reconcileSession();
+  assert.equal(app.state.session, "A");
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(app.sessionFollowPaused, true);
+  assert.match(notices.at(-1)!, /未发图片/);
+  app.sendMessage();
+  assert.equal(sent.length, 0);
+  assert.equal(storage.size, 0);
+  app.state.pendingImages.pop();
+  await app.reconcileSession();
+  assert.equal(app.state.session, "B");
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.composerImages().length, 0);
+  assert.equal(sent.length, 0);
+});
+
+function unreadableImage() {
+  let finish!: () => void;
+  const ready = new Promise<void>(resolve => { finish = resolve; });
+  return { file: { type: "image/png", size: 1, ready }, finish };
+}
+
+test("最后一张坏图解码结束才恢复跟随，文字留在原会话且不自动发送", async () => {
+  let checks = 0;
+  const { app, sent } = openPage(new Map(), {
+    page: url => url === "/api/session/current" ? (checks++, { id: "B" }) : pageOf([], 0, 0),
+  });
+  app.state.chatDraft = "仅属于甲";
+  const first = unreadableImage(), last = unreadableImage();
+  const one = app.addImages([first.file]);
+  const two = app.addImages([last.file]);
+  await app.syncSession({ id: "B" }, { adopt: true });
+  assert.equal(app.sessionFollowPaused, true);
+  first.finish();
+  await one;
+  assert.equal(checks, 0);
+  assert.equal(app.sessionFollowPaused, true);
+  last.finish();
+  await two;
+  assert.equal(checks, 1);
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.state.session, "B");
+  assert.equal(app.state.chatDraft, "");
+  assert.equal(app.chatDrafts.get("A"), "仅属于甲");
+  assert.equal(sent.length, 0);
+});
+
+test("坏图解码结束时仍有有效图片，继续暂停跟随并保留切版确认", async () => {
+  let checks = 0;
+  const { app, sent } = openPage(new Map(), { page: url => {
+    if (url === "/api/session/current") checks++;
+    return pageOf([], 0, 0);
+  } });
+  app.state.pendingImages.push(image);
+  const bad = unreadableImage();
+  const decoding = app.addImages([bad.file]);
+  await app.syncSession({ id: "B" }, { adopt: true });
+  bad.finish();
+  await decoding;
+  assert.equal(checks, 0);
+  assert.equal(app.state.session, "A");
+  assert.equal(app.sessionFollowPaused, true);
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(app.hasUnsentComposer(), true);
+  assert.equal(sent.length, 0);
+});
+
+test("手动换会话后才结束的旧图片读取不能解除新会话的暂停", async () => {
+  let checks = 0;
+  const { app } = openPage(new Map(), { page: url => {
+    if (url === "/api/session/current") checks++;
+    return pageOf([], 0, 0);
+  } });
+  const bad = unreadableImage();
+  const decoding = app.addImages([bad.file]);
+  await app.syncSession({ id: "B" }, { adopt: true });
+  assert.equal(app.sessionFollowPaused, true);
+  app.state.session = "C";
+  app.state.pendingImages = [];
+  bad.finish();
+  await decoding;
+  assert.equal(checks, 0);
+  assert.equal(app.state.session, "C");
+  assert.equal(app.sessionFollowPaused, true);
+});
+
+test("跟随请求在途时开始解码也暂停切换，原会话恢复后可以继续", async () => {
+  let current = "B";
+  const { app, sent } = openPage(new Map(), {
+    page: url => url === "/api/session/current" ? { id: current } : pageOf([], 0, 0),
+  });
+  const syncing = app.syncSession({ id: "B" }, { adopt: true });
+  app.state.decodingBySession.A = 1;
+  await syncing;
+  assert.equal(app.state.session, "A");
+  assert.equal(app.sessionFollowPaused, true);
+  app.state.pendingImages.push(image);
+  delete app.state.decodingBySession.A;
+  current = "A";
+  await app.reconcileSession();
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(sent.length, 0);
+});
+
 const latest = (start = 1) => pageOf(Array.from({ length: 40 }, (_, i) => ({
   ...delivered, id: "recent" + i, external_message_id: "web_recent" + i,
 })), start, start + 40);
@@ -179,7 +376,8 @@ test("paging to a delivered image clears its banner and stored round without res
   assert.equal(box.scrollTop, 80);
   assert.equal(rounds(app).length, 0);
   assert.equal(nodes.has("pending-attachments"), false);
-  assert.deepEqual(JSON.parse(storage.get("pending-attachments")!), {});
+  // 清空后直接删键（同 pendingTexts/nudges），不再写 "{}"：存储满时连空记录也写不进去
+  assert.equal(storage.has("pending-attachments"), false);
   const refreshed = openPage(storage, { page: () => latest() });
   await refreshed.app.syncSession({ id: "A" }, { adopt: true });
   assert.equal(refreshed.nodes.has("pending-attachments"), false);

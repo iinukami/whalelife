@@ -117,6 +117,22 @@ test("restore rejects corrupt group links even with matching backup manifest has
       member.receipt.fingerprint = digest(JSON.stringify([member.receipt.input_sender, member.receipt.input_text]));
     }],
     ["changed durable input", (_route, _leader, member) => { member.receipt.input_text = "altered input"; }],
+    ["unrecognized legacy fingerprint", (_route, leader) => { leader.receipt.fingerprint = "0".repeat(64); }],
+    ["mismatched image digest", (_route, _leader, member) => { member.receipt.input_image_digest = "0".repeat(64); }],
+    ["invalid image digest with matching fingerprint", (_route, leader) => {
+      const r = leader.receipt;
+      r.input_image_digest = "invalid";
+      r.fingerprint = digest(JSON.stringify([r.input_sender, r.input_text, r.input_image_digest]));
+    }],
+    ["empty text without an image", (_route, _leader, member) => {
+      const r = member.receipt;
+      r.input_text = "";
+      r.fingerprint = digest(JSON.stringify([r.input_sender, ""]));
+    }],
+    ["stale legacy image proof", (_route, _leader, member) => {
+      member.receipt.fingerprint = "a".repeat(64);
+      member.receipt.legacy_input_checksum = "b".repeat(64);
+    }],
   ];
   for (const [name, corrupt] of cases) await t.test(name, async () => {
     const index = structuredClone(original), route: any = Object.values(index.channel_routes)[0];

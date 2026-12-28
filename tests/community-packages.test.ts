@@ -38,8 +38,8 @@ async function fixture(t: TestContext) {
     return bytes ? new Response(new Uint8Array(bytes)) : new Response(null, {status:404});
   });
   function plugin(id: string, version = "1.0.0", options: {deps?: Record<string,string>; extra?: Record<string,string>;
-    children?: string[]; source?: string; manifest?: Record<string,unknown>} = {}) {
-    const repository = "https://github.com/testing/" + id.replaceAll("/", "-");
+    children?: string[]; source?: string; manifest?: Record<string,unknown>; repository?: string} = {}) {
+    const repository = options.repository ?? "https://github.com/testing/" + id.replaceAll("/", "-");
     const assetUrl = repository + "/releases/download/v" + version + "/plugin.wlpkg.gz";
     const manifest = {id:id.split("/").at(-1), name:id, version, description:"test", ...options.manifest};
     const files = Object.entries({"plugin.yaml":JSON.stringify(manifest), "index.ts":options.source ?? program, ...options.extra})
@@ -420,6 +420,111 @@ test("a same-ID manual installation with different code is neither adopted nor o
   assert.equal(await readFile(join(f.root,"plugins/notes/index.ts"),"utf8"),program + " // local");
 });
 
+test("审核过的社区换仓保留停用状态、用户配置和运行资料，后续按新仓正常更新", async t => {
+  const f = await fixture(t), id = "notes", dir = join(f.root,"plugins",id);
+  const fromRepository = "https://github.com/previous/notes", repository = "https://github.com/current/notes";
+  const old = f.plugin(id,"1.0.0",{repository:fromRepository,manifest:{repository:fromRepository},extra:{"options.json":'{"size":12}'}});
+  old.release.runtimePaths = ["shots"];
+  old.release.mutableJson = ["options.json"];
+  const install = f.manager([old.entry]);
+  await install.apply(await row(install,id));
+  await f.runtime.action(id,"stop");
+  await mkdir(join(dir,"shots"));
+  await writeFile(join(dir,"shots/sample.png"),"image");
+  await writeFile(join(dir,"options.json"),'{"size":20}');
+  const next = f.plugin(id,"1.1.0",{repository,manifest:{repository},extra:{"options.json":'{"size":14,"wrap":true}'}});
+  next.release.mutableJson = ["options.json"];
+  next.entry.repositoryMigrations = [{fromRepository,toRepository:repository,version:old.release.version,sha256:old.release.sha256}];
+  const manager = f.manager([next.entry]);
+  const plan = await manager.updatePlan(id,next.release.version);
+  assert.equal(plan.action,"update",plan.reason);
+  await manager.applyUpdate({id,version:next.release.version,planKey:plan.planKey});
+  assert.equal(f.runtime.records.get(id)?.status,"stopped");
+  assert.equal(f.runtime.pluginState.enabled(id),false);
+  assert.equal(await readFile(join(dir,"shots/sample.png"),"utf8"),"image");
+  assert.deepEqual(JSON.parse(await readFile(join(dir,"options.json"),"utf8")),{size:20,wrap:true});
+  const receipt = (await readPackageInstalls(f.root)).community.get(id)!;
+  assert.equal(receipt.repository,repository);
+  assert.equal(receipt.sha256,next.release.sha256);
+  assert.deepEqual(receipt.runtimePaths,["shots"]);
+  const later = f.plugin(id,"1.2.0",{repository,manifest:{repository},extra:{"options.json":'{"size":16,"wrap":true}'}});
+  later.release.mutableJson = ["options.json"];
+  assert.equal((await f.manager([later.entry]).updatePlan(id,later.release.version)).action,"update");
+  assert.deepEqual(f.downloads,[old.release.assetUrl,next.release.assetUrl]);
+});
+
+test("未批准、已撤回或与原包不符的换仓不能复用已确认计划", async t => {
+  const f = await fixture(t), id = "notes", version = "1.1.0", old = f.plugin(id);
+  const install = f.manager([old.entry]);
+  await install.apply(await row(install,id));
+  const next = f.plugin(id,version,{repository:"https://github.com/current/notes"});
+  const migration = {fromRepository:old.entry.repository,toRepository:next.entry.repository,version:old.release.version,sha256:old.release.sha256};
+  const approved = f.manager([{...next.entry,repositoryMigrations:[migration]}]);
+  const plan = await approved.updatePlan(id,version);
+  assert.equal(plan.action,"update",plan.reason);
+  const blocked = async (manager: CommunityPackages) => {
+    assert.equal((await manager.updatePlan(id,version)).planKey,"");
+    await assert.rejects(manager.applyUpdate({id,version,planKey:plan.planKey}),{status:409});
+  };
+  await blocked(f.manager([next.entry]));
+  for (const change of [{fromRepository:"https://github.com/other/notes"},{version:"0.9.0"},{sha256:"f".repeat(64)}])
+    await blocked(f.manager([{...next.entry,repositoryMigrations:[{...migration,...change}]}]));
+  const file = join(f.root,"plugins",id,"index.ts");
+  await writeFile(file,program + " // edited");
+  await blocked(approved);
+  await writeFile(file,program);
+  // The same bytes shipped in two former repositories. Approval for one origin
+  // must not be reused after the receipt changes, even when both moves are valid.
+  const other = {...migration,fromRepository:"https://github.com/other/notes"};
+  const both = f.manager([{...next.entry,repositoryMigrations:[migration,other]}]);
+  const confirmed = await both.updatePlan(id,version);
+  assert.equal(confirmed.action,"update",confirmed.reason);
+  const receipts = join(f.root,"config/community-installs.json");
+  const saved = JSON.parse(await readFile(receipts,"utf8"));
+  saved.installs[0].repository = other.fromRepository;
+  await writeFile(receipts,JSON.stringify(saved));
+  await blocked(approved);
+  const revised = await both.updatePlan(id,version);
+  assert.equal(revised.action,"update",revised.reason);
+  assert.notEqual(revised.planKey,confirmed.planKey);
+  await assert.rejects(both.applyUpdate({id,version,planKey:confirmed.planKey}),{status:409});
+  // Legacy receipts without a repository cannot prove a move, even when the
+  // original archive is still cached. A current-repository approval is distinct.
+  delete saved.installs[0].repository;
+  await writeFile(receipts,JSON.stringify(saved));
+  await blocked(approved);
+  await blocked(f.manager([next.entry]));
+  const reissued = {...old.release,assetUrl:old.release.assetUrl.replace(migration.fromRepository,migration.toRepository)};
+  const current = f.manager([{...next.entry,verifiedReleases:[next.release,reissued]}]);
+  assert.equal((await current.updatePlan(id,version)).action,"update");
+  await unlink(receipts);
+  await blocked(approved);
+  assert.equal(f.runtime.records.get(id)?.manifest.version,old.release.version);
+  assert.deepEqual(f.downloads,[old.release.assetUrl]);
+});
+
+for (const {failure, options, error} of [
+  {failure:"新包声明第三方仓库", options:{manifest:{repository:"https://github.com/unrelated/notes"}}, error:/仓库|来源|清单/},
+  {failure:"新版加载失败", options:{source:'export function apply(){throw Error("migration activation")}'}, error:/migration activation/},
+]) test(`换仓时${failure}，保留原插件、原仓回执和私有数据`, async t => {
+  const f = await fixture(t), id = "notes", old = f.plugin(id), repository = "https://github.com/current/notes";
+  const install = f.manager([old.entry]);
+  await install.apply(await row(install,id));
+  const saved = await readPackageInstalls(f.root), data = join(f.root,"plugins",id,"data");
+  await mkdir(data,{recursive:true});
+  await writeFile(join(data,"save.txt"),"old");
+  const next = f.plugin(id,"1.1.0",{repository,...options});
+  next.entry.repositoryMigrations = [{fromRepository:old.entry.repository,toRepository:repository,version:old.release.version,sha256:old.release.sha256}];
+  const manager = f.manager([next.entry]);
+  const plan = await manager.updatePlan(id,next.release.version);
+  assert.equal(plan.action,"update",plan.reason);
+  await assert.rejects(manager.applyUpdate({id,version:next.release.version,planKey:plan.planKey}),error);
+  assert.deepEqual(await readPackageInstalls(f.root),saved);
+  assert.equal(f.runtime.records.get(id)?.manifest.version,old.release.version);
+  assert.equal(f.runtime.records.get(id)?.status,"active");
+  assert.equal(await readFile(join(data,"save.txt"),"utf8"),"old");
+});
+
 test("manual community upgrades verify a missing old archive before replacing any installed file", async t => {
   for (const changed of [false,true]) {
     const f = await fixture(t), old = f.plugin("manual-note"), next = f.plugin("manual-note","1.1.0");
@@ -536,6 +641,40 @@ test("社区独立子插件的运行路径在依次卸载子包和父包、重�
   await install(child.entry.id);
   assert.deepEqual(await readFile(path),bytes);
   assert.deepEqual(f.downloads,[parent.release.assetUrl,child.release.assetUrl]);
+});
+
+test("按原包补审 WebView2 实目录才能升级，未登记邻项、同名文件和嵌套硬链接仍会阻止更新", async t => {
+  const f = await fixture(t), id = "desk", exe = "desktop/Widget.exe", dir = exe + ".WebView2";
+  const old = f.plugin(id,"1.0.0",{extra:{[exe]:"old"}}), next = f.plugin(id,"1.1.0",{extra:{[exe]:"new"}});
+  const install = f.manager([old.entry]);
+  await install.apply(await row(install,id));
+  const base = join(f.root,"plugins",id), profile = join(base,dir), data = join(profile,"Default","Cookies");
+  const webView2DataDirs = [dir];
+  const manager = (previous: ReviewedCommunityRelease) => f.manager([{...next.entry,
+    verifiedReleases:[{...next.release,webView2DataDirs},previous]}]);
+  const update = manager({...old.release,webView2DataDirs});
+  const preview = (engine = update) => engine.updatePlan(id,next.release.version);
+  await writeFile(profile,"same-name file");
+  assert.equal((await preview()).action,null);
+  await unlink(profile);
+  await mkdir(join(profile,"Default"),{recursive:true});
+  await writeFile(data,"local profile");
+  assert.equal((await preview(manager(old.release))).action,null);
+  assert.equal((await preview(manager({...old.release,webView2DataDirs,sha256:"a".repeat(64)}))).action,null);
+  await writeFile(profile + ".bak","other");
+  assert.equal((await preview()).action,null);
+  assert.equal(await readFile(profile + ".bak","utf8"),"other");
+  await unlink(profile + ".bak");
+  await link(data,data + ".link");
+  assert.equal((await preview()).action,null);
+  await unlink(data + ".link");
+  assert.deepEqual(f.downloads,[old.release.assetUrl]);
+  const plan = await preview();
+  assert.equal(plan.action,"update",plan.reason);
+  await update.applyUpdate({id,version:next.release.version,planKey:plan.planKey});
+  assert.equal(await readFile(join(base,exe),"utf8"),"new");
+  assert.equal(await readFile(data,"utf8"),"local profile");
+  assert.deepEqual((await readPackageInstalls(f.root)).community.get(id)?.runtimePaths,webView2DataDirs);
 });
 
 test("社区运行路径只按旧版同摘要补审，禁止新版倒认旧目录或放行相似名称", async t => {

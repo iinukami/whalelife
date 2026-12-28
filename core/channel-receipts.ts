@@ -14,6 +14,9 @@ import type { Logger } from "./logger.ts";
 const INLINE_BYTES = 512 * 1024;
 const HASH = /^[a-f0-9]{64}$/;
 const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+export function channelInputFingerprint(sender: string | undefined, text: string, imageDigest?: string) {
+  return hash(JSON.stringify(imageDigest === undefined ? [sender, text] : [sender, text, imageDigest]));
+}
 const object = (v: any) => !!v && typeof v === "object" && !Array.isArray(v);
 type Bucket = Record<string, Record<string, any>>;
 type Parts = (string | null)[];

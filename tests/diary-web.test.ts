@@ -405,7 +405,8 @@ test("restore rejects malformed diary references before replacing live files and
   assert.equal(f.requests.length, 0);
 });
 
-test("restoring a backup pauses pending diaries without refunding today's work or changing other sessions", async t => {
+test("restoring a backup pauses only pending diaries and preserves each session's higher daily charge", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T08:14:00Z") });
   const f = await fixture(t), engine = f.app.memoryEngine;
   const day = new Date().toISOString().slice(0, 10);
   const job = { scope: "session", persona: "synthetic", connection: "a".repeat(64), tail: f.rows.at(-1).id };
@@ -442,9 +443,36 @@ test("restoring a backup pauses pending diaries without refunding today's work o
   const inflight = await engine.state("inflight");
   assert.match(inflight.diary_failures.session.reason, /备份.*暂停/);
   assert.deepEqual(inflight.daily, { day, reserved: 2500 }, "keep a higher reservation already in the backup");
-  assert.deepEqual(await engine.state("unrelated"), unrelated);
+  assert.deepEqual(await engine.state("unrelated"), { ...unrelated, daily: { day, reserved: 500 } });
   f.app.sessions.diaries.start("one", undefined, true);
   await f.app.sessions.diaries.wait("one");
+  assert.equal(f.requests.length, 0);
+});
+
+test("ordinary backups keep only the matching UTC day's charge, including states without a daily field", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T23:59:59Z") });
+  const f = await fixture(t), engine = f.app.memoryEngine;
+  await engine.reserveConsolidation("yesterday", 8000);
+  await engine.reserveConsolidation("both-days", 9000);
+  const backup = await (await f.post("/api/memory/backup", {})).json();
+  await rewriteBackupState(f, backup.id, state => { delete state.daily; });
+  t.mock.timers.tick(2000);
+  await engine.reserveConsolidation("both-days", 700);
+  await engine.reserveConsolidation("one", 1200);
+  await engine.reserveConsolidation("after-backup", 3000);
+  await engine.saveLocalFacts("one", "备份之后的事实");
+  for (let i = 0; i < 2; i++) {
+    const restore = await f.post("/api/memory/restore", { id: backup.id });
+    assert.equal(restore.status, 200, await restore.clone().text());
+    const restored = await engine.state("one");
+    assert.deepEqual(restored.daily, { day: "2026-12-24", reserved: 1200 });
+    assert.equal(restored.facts.text, "");
+    assert.deepEqual(restored.diaries, [f.entry]);
+    assert.deepEqual((await engine.state("both-days")).daily, { day: "2026-12-24", reserved: 700 });
+    assert.equal((await f.app.sessions.contextStatus("yesterday")).diary.budget_used, 0);
+    assert.equal(await f.app.memory.sessionMeta("after-backup"), null);
+    await assert.rejects(readFile(join(f.app.memory.sessionDir("after-backup"), "knowledge/state.json")), { code: "ENOENT" });
+  }
   assert.equal(f.requests.length, 0);
 });
 

@@ -41,22 +41,27 @@ export function outgoingMessage(session: string, receipt: any): any | undefined 
 }
 
 /** Read-only compatibility for old receipts or interrupted message projection.
- * The first confirmed receipt fixes ordering; a materialized message wins and is
- * emitted only once. Repeated application keeps the same IDs, contents and order.
+ * Use the first sent receipt, except when confirmedText already established
+ * the message earlier. A later receipt cannot move an already visible reply.
  */
 export function conversationRows(rows: any[]): any[] {
   const messages = new Map(rows.filter(row => row.type === "message" && row.id).map(row => [row.id, row]));
-  const projected = new Map<string, any>(), seen = new Set<string>();
+  const projected = new Map<string, { message: any; confirmedOnly: boolean }>(), seen = new Set<string>();
   for (const row of rows) {
     const message = outgoingMessage(row.session, row);
-    if (message && !projected.has(message.id)) projected.set(message.id, messages.get(message.id) ?? message);
+    if (message && !projected.has(message.id))
+      projected.set(message.id, { message: messages.get(message.id) ?? message, confirmedOnly: !!row.confirmation_only });
   }
   const result: any[] = [];
   for (const row of rows) {
     const message = outgoingMessage(row.session, row);
-    if (message) {
-      if (!seen.has(message.id)) { seen.add(message.id); result.push(projected.get(message.id)); }
-    } else if (!(row.type === "message" && projected.has(row.id))) result.push(row);
+    const key = message?.id ?? (row.type === "message" ? row.id : undefined);
+    const entry = projected.get(key);
+    if (!entry) result.push(row);
+    else if ((message || (entry.confirmedOnly && row === entry.message)) && !seen.has(key)) {
+      seen.add(key);
+      result.push(entry.message);
+    }
   }
   return result;
 }

@@ -5,10 +5,10 @@
 import { readFileSync } from "node:fs";
 import { validPluginId } from "./plugin-state.ts";
 import { parseHostRange } from "./package-host-range.ts";
-import { mutableJsonPaths, runtimePaths } from "./package-mutable-json.ts";
+import { mutableJsonPaths, reviewedRuntimeFields } from "./package-mutable-json.ts";
 import { marketMetadata } from "./market-download.ts";
 import { networkFetch, type NetworkFetch } from "./network-proxy.ts";
-import type { ReviewedCommunityEntry, ReviewedCommunityRelease } from "./community-packages.ts";
+import type { RepositoryMigration, ReviewedCommunityEntry, ReviewedCommunityRelease } from "./community-packages.ts";
 
 const official = JSON.parse(readFileSync(new URL("../market/official-releases.json", import.meta.url), "utf8"));
 const reservedIds = new Set<string>();
@@ -49,7 +49,29 @@ function invalid(context: string, detail: string): never {
   throw new InvalidReview(context, detail);
 }
 
+// An old repository identifies an installed package only. It never supplies a download URL.
+function reviewedMigrations(value: unknown, id: string, repository: string): RepositoryMigration[] {
+  if (!Array.isArray(value) || value.length > 256)
+    return invalid(id, "repositoryMigrations 须逐一登记原仓库发行包");
+  const key = (url: string) => url.replace(/\/$/, "").toLowerCase();
+  const target = key(repository);
+  const seen = new Set<string>();
+  return value.map(row => {
+    if (!record(row) || Object.keys(row).length !== 4 ||
+        !validRepository(row.fromRepository) || !validRepository(row.toRepository) ||
+        key(row.fromRepository) === target || key(row.toRepository) !== target ||
+        !version(row.version) || typeof row.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.sha256))
+      return invalid(id, "repositoryMigrations 需要原仓库、当前仓库、旧包的确切版本和 SHA-256");
+    const source = [key(row.fromRepository), row.version, row.sha256].join(":");
+    if (seen.has(source)) return invalid(id, "repositoryMigrations 重复登记了同一原仓库发行包");
+    seen.add(source);
+    return {fromRepository:row.fromRepository, toRepository:repository, version:row.version, sha256:row.sha256};
+  });
+}
+
 function reviewedRelease(value: unknown, id: string, repository: string, required: string[]): ReviewedCommunityRelease {
+  if (record(value) && Object.hasOwn(value, "repositoryMigrations"))
+    return invalid(id, "repositoryMigrations 须登记在社区插件条目中");
   if (!record(value) || !version(value.version) || typeof value.hostRange !== "string" || !parseHostRange(value.hostRange) ||
       typeof value.platform !== "string" || !platforms.has(value.platform) ||
       typeof value.arch !== "string" || !arches.has(value.arch))
@@ -73,14 +95,14 @@ function reviewedRelease(value: unknown, id: string, repository: string, require
   let mutableJson: string[];
   try { mutableJson = mutableJsonPaths(value.mutableJson); }
   catch { return invalid(id, "mutableJson 必须逐一登记可合并的 JSON 配置相对路径"); }
-  let runtime: string[];
-  try { runtime = runtimePaths(value.runtimePaths, mutableJson); }
-  catch { return invalid(id, "runtimePaths 必须逐一登记独立的运行资料相对路径，不能与配置路径冲突"); }
+  let runtime;
+  try { runtime = reviewedRuntimeFields(value.runtimePaths, value.webView2DataDirs, mutableJson); }
+  catch { return invalid(id, "runtimePaths 和 webView2DataDirs 必须逐一登记独立的运行资料相对路径，不能与配置路径冲突"); }
   return { version: value.version, hostRange: value.hostRange, platform: value.platform, arch: value.arch,
     assetUrl: value.assetUrl, sha256: value.sha256, sizeBytes: value.sizeBytes,
     dependencies: Object.fromEntries(required.map(key => [key, deps[key] as string])), bundledPluginIds: children,
     ...(value.mutableJson !== undefined ? { mutableJson } : {}),
-    ...(value.runtimePaths !== undefined ? { runtimePaths:runtime } : {}),
+    ...runtime,
     ...(parentCompatibility === "minimum" ? { parentCompatibility } : {}) };
 }
 
@@ -88,7 +110,8 @@ function reviewedEntry(entry: Record<string, unknown>, id: string, primaryIds: R
   if (Object.hasOwn(entry, "parentCompatibility")) return invalid(id, "parentCompatibility 须登记在已审核发行包中");
   if (Object.hasOwn(entry, "mutableJson")) return invalid(id, "mutableJson 须登记在已审核发行包中");
   if (Object.hasOwn(entry, "runtimePaths")) return invalid(id, "runtimePaths 须登记在已审核发行包中");
-  if (entry.verifiedReleases === undefined && !includeManual) return;
+  if (Object.hasOwn(entry, "webView2DataDirs")) return invalid(id, "webView2DataDirs 须登记在已审核发行包中");
+  if (entry.verifiedReleases === undefined && !includeManual && entry.repositoryMigrations === undefined) return;
   const listedReleases = entry.verifiedReleases === undefined ? [] : entry.verifiedReleases;
   if (!validRepository(entry.repository) ||
       typeof entry.name !== "string" || !entry.name.trim() || typeof entry.installation !== "string" ||
@@ -108,7 +131,11 @@ function reviewedEntry(entry: Record<string, unknown>, id: string, primaryIds: R
       if (primaryIds.has(child)) return invalid(id, "包内子插件 ID 已被占用：" + child);
     releases.push(release);
   }
+  const migrations = entry.repositoryMigrations === undefined ? undefined :
+    reviewedMigrations(entry.repositoryMigrations, id, entry.repository);
+  if (migrations?.length && !releases.length) return invalid(id, "repositoryMigrations 需要已审核的新仓库发行包");
   if (releases.length || includeManual) return { id, repository: entry.repository, name: entry.name, description: entry.description,
+    ...(migrations ? {repositoryMigrations:migrations} : {}),
     ...(version(entry.version) ? {version:entry.version} : {}),
     installation: entry.installation, dependencies: entry.dependencies, verifiedReleases: releases };
 }

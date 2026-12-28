@@ -15,12 +15,13 @@ import { validPluginId } from "./plugin-state.ts";
 import type { Runtime } from "./runtime.ts";
 
 export type ReviewedCommunityRelease = Pick<PackageRelease,
-  "version" | "hostRange" | "platform" | "arch" | "dependencies" | "sha256" | "bundledPluginIds" | "mutableJson" | "runtimePaths"> & {
+  "version" | "hostRange" | "platform" | "arch" | "dependencies" | "sha256" | "bundledPluginIds" | "mutableJson" | "runtimePaths" | "webView2DataDirs"> & {
     assetUrl: string; sizeBytes: number; parentCompatibility?: "minimum";
   };
+export type RepositoryMigration = { fromRepository: string; toRepository: string; version: string; sha256: string };
 export type ReviewedCommunityEntry = {
   id: string; name: string; repository: string; installation: string; description: string; version?: string;
-  dependencies: string[]; verifiedReleases?: ReviewedCommunityRelease[];
+  dependencies: string[]; verifiedReleases?: ReviewedCommunityRelease[]; repositoryMigrations?: RepositoryMigration[];
 };
 const directory = (id: string) => "plugins/" + id.split("/").join("/sub/");
 const repositoryKey = (url: string) => url.replace(/\/$/, "").toLowerCase();
@@ -34,6 +35,7 @@ const officialAliases = new Map(official.map(e => [e.id, officialId(e)]));
 
 function reviewedPackage(record: ReviewedCommunityEntry): PackageEntry {
   return {id:record.id, name:record.name, repository:record.repository, parentId:null, community:true,
+    repositoryMigrations:record.repositoryMigrations,
     requiredPlugins:record.dependencies, verifiedReleases:record.verifiedReleases ?? []};
 }
 /** Only preserved data (including data belonging to a previously removed child) can occupy a fresh target. */
@@ -66,7 +68,7 @@ async function available(root: string, id: string, paths: readonly string[] = []
   await inspect(base, "", paths);
 }
 
-async function verify(root: string, entry: PackageEntry, release: PackageRelease) {
+async function verify(root: string, entry: PackageEntry, release: PackageRelease, migrating = false) {
   const { paths, manifests } = await verifiedPackageManifests(root,
     { directory: directory(entry.id), sha256: release.sha256, mutableJson: release.mutableJson, runtimePaths: release.runtimePaths });
   const declared = new Set([entry.id, ...(release.bundledPluginIds ?? [])]);
@@ -80,6 +82,9 @@ async function verify(root: string, entry: PackageEntry, release: PackageRelease
         (id === entry.id && m.version !== release.version) ||
         (m.sub !== undefined && (!Array.isArray(m.sub) || m.sub.some((v: unknown) => !validPluginId(v) || v.includes("/")))))
       throw Error("发行包插件清单与审核记录不一致：" + id);
+    if (migrating && id === entry.id && m.repository != null &&
+        (typeof m.repository !== "string" || repositoryKey(m.repository) !== repositoryKey(entry.repository)))
+      throw Error("新版清单声明的仓库与已审核的迁移目标不符，已保留原插件。");
     assertPluginCompatibility(m);
     seen.set(id, m);
   }

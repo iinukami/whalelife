@@ -45,6 +45,8 @@ The interface and most detailed documentation are currently in Chinese. The menu
 
    On Windows, you can also double-click `start.bat`. Open the [local console](http://127.0.0.1:9270). Keep the terminal open while WhaleLife runs; press `Ctrl+C` to stop it.
 
+   > The classic console uses native JavaScript and opens by default on your first visit. Running WhaleLife or editing the core or classic UI requires no pnpm or frontend build. Try the optional community-maintained [Vue console (Beta)](frontend/README.md) under **使用配置 → 控制台界面**. Switch back under **系统设置 → 控制台访问**. Your browser remembers your choice even after WhaleLife restarts. Both use the same local data. New features may arrive at different times.
+
 4. Open **模型服务** (model services) and add your connection and chat model. In **使用配置** (active configuration), select the model and persona. Open **对话** (chat) to begin.
 
 The default persona is **鲸鲸** (Jingjing). Use **人格配置** (persona settings) to edit it or create your own. Memory folders are created on first startup. Plugin requirements vary; check each plugin's documentation for supported systems and dependencies.
@@ -124,6 +126,7 @@ Plugins are maintained in separate repositories and installed separately. Platfo
 | [Memory](architecture/MEMORY.md) | Conversation history, optional diaries, context limits, and usage estimates. |
 | [Project status and architecture](architecture/STATUS.md) | Implemented capabilities and current limitations. |
 | [Plugin contract](architecture/PLUGINS.md) | Public interfaces and compatibility requirements. |
+| [Plugin UI guide](architecture/PLUGIN-UI-SPEC.md) | Two plugin page tracks: lightweight base kit for small plugins and responsive baseline for custom UIs. |
 | [Community plugin submissions](market/community-packages.md) | Packaging, review, and store inclusion. |
 
 These detailed guides are currently in Chinese. For plugin development, start with the [plugin development rules](plugins/AGENTS.md) and public contract. For core contributions, read the [repository rules](AGENTS.md) and discuss the scope in an [issue](https://github.com/iinukami/whalelife/issues) before starting a substantial change.

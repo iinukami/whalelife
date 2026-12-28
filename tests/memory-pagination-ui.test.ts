@@ -173,10 +173,59 @@ test("late pages and errors cannot overwrite a newer search or another viewed se
   assert.equal(app.state.knowledgeOffset, 0); assert.equal(app.state.session, "active");
 });
 
+test("foreign same-ID knowledge stays read-only, a share shows the escaped whole record and ignores a late read", async t => {
+  const app = fixture(), dialogs: any[][] = [];
+  const row = { id: "same", kind: "episode", text: "开头", status: "active", truncated: true };
+  app.state.memoryDetails = { ...page(0, 2), memberships: ["book"], spaces: [{ id: "book", name: "读书" }],
+    items: [
+      { ...row, session: "river", record_revision: "foreign", shared_space: "自然<观察>", match_excerpt: "…白鹭…" },
+      { ...row, session: "viewed", record_revision: "own", match_excerpt: "…吉他…" },
+    ] };
+  const button = (index: number) => ({ closest: () => ({ dataset: { knowledgeIndex: String(index) } }) }) as any;
+  const full = button(0), share = button(1);
+  const all = app.content.querySelectorAll;
+  app.content.querySelectorAll = (key: string) => key === "[data-knowledge-full]" ? [full] :
+    key === "[data-knowledge-share]" ? [share] : all(key);
+  app.dialog = (...args: any[]) => { dialogs.push(args); };
+  app.render();
+  const [, foreign, own] = app.html.split('<article class="memory-knowledge-item"');
+  assert.match(foreign, /白鹭/);
+  assert.match(foreign, /来自共享空间「自然&lt;观察&gt;」 · 只读/);
+  assert.match(foreign, /data-knowledge-full/);
+  assert.doesNotMatch(foreign, /data-knowledge-(action|share)/);
+  assert.match(own, /吉他/);
+  assert.match(own, /data-knowledge-share="same"/);
+  const pending = deferred<Response>(), requests: URL[] = [];
+  const text = "开头" + "🐋".repeat(1600) + "<吉他>";
+  t.mock.method(globalThis, "fetch", async (path: any, init: any) => {
+    assert.equal(init?.method || "GET", "GET");
+    requests.push(new URL(path, "http://test.invalid"));
+    return requests.length === 1 ? json({ text }) : pending.promise;
+  });
+  await share.onclick();
+  assert.equal(requests[0].pathname, "/api/memory/knowledge/record");
+  assert.deepEqual(Object.fromEntries(requests[0].searchParams), {
+    id: "viewed", source_session: "viewed", record_id: "same", record_revision: "own",
+  });
+  assert.match(dialogs[0][1], /整条记忆/);
+  assert.ok(dialogs[0][1].includes("开头" + "🐋".repeat(1600) + "&lt;吉他&gt;"));
+  const late = full.onclick();
+  assert.equal(requests[1].searchParams.get("source_session"), "river");
+  assert.equal(requests[1].searchParams.get("record_revision"), "foreign");
+  app.state.memorySession = "other";
+  app.state.memoryDetails = page(0);
+  pending.resolve(json({ text: "旧会话原文" }));
+  await late;
+  assert.equal(dialogs.length, 1);
+  assert.deepEqual(app.errors, []);
+});
+
 test("archiving on the last page reloads its server offset and adopts the server's corrected last page", async t => {
   const app = fixture(), calls: { url: URL; method: string; body?: any }[] = [];
   app.state.memoryDetails = page(50, 51); app.state.knowledgeOffset = 50;
-  app.actions.push({ disabled: false, dataset: { recordId: "last-item", knowledgeAction: "archive" } });
+  Object.assign(app.state.memoryDetails.items[0], { id: "last-item", session: "viewed", record_revision: "revision" });
+  app.actions.push({ disabled: false, dataset: { recordId: "last-item", knowledgeAction: "archive" },
+    closest: () => ({ dataset: { knowledgeIndex: "0" } }) });
   app.render();
   t.mock.method(globalThis, "fetch", async (path: any, init: any) => {
     const call = { url: new URL(String(path), "http://test.invalid"), method: init?.method || "GET",
@@ -186,7 +235,8 @@ test("archiving on the last page reloads its server offset and adopts the server
   });
   await app.actions[0].onclick();
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0].body, { id: "viewed", record_id: "last-item", action: "archive" });
+  assert.deepEqual(calls[0].body, { id: "viewed", record_id: "last-item", action: "archive",
+    source_session: "viewed", record_revision: "revision" });
   assert.equal(calls[1].method, "GET"); assert.equal(calls[1].url.searchParams.get("offset"), "50");
   assert.equal(calls[1].url.searchParams.get("limit"), "25");
   assert.equal(app.state.knowledgeOffset, 25); assert.equal(app.state.memoryDetails.offset, 25);

@@ -10,6 +10,7 @@ import { boot } from "../core/index.ts";
 import { diarySourceRevision, type DiaryEntry } from "../core/memory-diary.ts";
 import { collectTimes } from "../core/time.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
+import { queuedStarter } from "./queued-starter.ts";
 
 const outside = {
   history: "EXTERNAL_HISTORY_SENTINEL", shared: "EXTERNAL_SHARED_SENTINEL",
@@ -373,9 +374,10 @@ test("queued full and isolated tasks never share a dedup result, while duplicate
   });
   const running = f.api().transient({ text: "QUEUE_HOLDER", context: scope() });
   await entered.promise;
-  await f.api().start("full", { text: "FULL_QUEUED_SENTINEL", key: "shared-key" });
-  await f.api().start("isolated", { text: "ISOLATED_QUEUED_SENTINEL", key: "shared-key", context: scope() });
-  await f.api().start("duplicate", { text: "DISCARDED_DUPLICATE", key: "shared-key", context: scope() });
+  const startQueued = queuedStarter(t, f.app.sessions.queue, f.id);
+  await startQueued(f.api(), "full", { text: "FULL_QUEUED_SENTINEL", key: "shared-key" });
+  await startQueued(f.api(), "isolated", { text: "ISOLATED_QUEUED_SENTINEL", key: "shared-key", context: scope() });
+  await startQueued(f.api(), "duplicate", { text: "DISCARDED_DUPLICATE", key: "shared-key", context: scope() });
   release.resolve(); await running;
   assert.deepEqual(await f.api().result("full"), { ok: true, text: "FULL_RESULT" });
   assert.deepEqual(await f.api().result("isolated"), { ok: true, text: "ISOLATED_RESULT" });
@@ -398,10 +400,11 @@ test("isolated queue dedup distinguishes allowed tool sets and treats the same s
   });
   const running = f.api().transient({ text: "QUEUE_HOLDER", context: scope() });
   await entered.promise;
-  await f.api().start("wide", { text: "WIDE_TASK", key: "same-key", context: scope(["task_echo", "task_nested"]) });
-  await f.api().start("wide-duplicate", { text: "DISCARDED_WIDE", key: "same-key", context: scope(["task_nested", "task_echo"]) });
-  await f.api().start("narrow", { text: "NARROW_TASK", key: "same-key", context: scope(["task_echo"]) });
-  await f.api().start("narrow-duplicate", { text: "DISCARDED_NARROW", key: "same-key", context: scope(["task_echo"]) });
+  const startQueued = queuedStarter(t, f.app.sessions.queue, f.id);
+  await startQueued(f.api(), "wide", { text: "WIDE_TASK", key: "same-key", context: scope(["task_echo", "task_nested"]) });
+  await startQueued(f.api(), "wide-duplicate", { text: "DISCARDED_WIDE", key: "same-key", context: scope(["task_nested", "task_echo"]) });
+  await startQueued(f.api(), "narrow", { text: "NARROW_TASK", key: "same-key", context: scope(["task_echo"]) });
+  await startQueued(f.api(), "narrow-duplicate", { text: "DISCARDED_NARROW", key: "same-key", context: scope(["task_echo"]) });
   release.resolve(); await running;
   assert.deepEqual(await f.api().result("wide"), { ok: true, text: "WIDE_RESULT" });
   assert.deepEqual(await f.api().result("wide-duplicate"), { ok: true, text: "WIDE_RESULT" });

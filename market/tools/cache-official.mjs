@@ -11,6 +11,16 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { execFileSync } from "node:child_process";
+import { reviewedRuntimePaths } from "../../core/package-mutable-json.ts";
+
+export function checkedRuntimePaths(release, files) {
+  const paths = reviewedRuntimePaths(release.runtimePaths, release.webView2DataDirs, release.mutableJson);
+  for (const dir of release.webView2DataDirs ?? []) {
+    if (!files.some(f => f.path === dir.slice(0, -".WebView2".length)))
+      throw Error("发行包缺少 WebView2 资料目录对应的程序：" + dir);
+  }
+  return paths;
+}
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const defaultCache = join(root, ".artifacts/official-packages");
@@ -54,10 +64,11 @@ async function inventory(directory, plugin, release) {
     : Object.entries(build.files).map(([path, sha256]) => ({ path, sha256 }));
   files.push({ path: "BUILD.json", sha256: sha().update(raw).digest("hex") });
   files.sort(byPath);
+  const runtime = checkedRuntimePaths(release, files);
   const seen = new Set();
   for (const file of files) {
     const name = file.path;
-    checkRuntimeFile(name, release.runtimePaths);
+    checkRuntimeFile(name, runtime);
     const parts = name.split("/");
     if (/[\\:\x00-\x1f]/u.test(name) || parts.some(p => !p || p === "." || p === "..") ||
         /^(?:data|config|logs|\.git|\.artifacts)(?:\/|$)/i.test(name) ||

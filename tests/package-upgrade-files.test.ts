@@ -310,6 +310,25 @@ async function interruptFixture(prepared?: Awaited<ReturnType<typeof fixture>>) 
   return {...fixtureState, stage:join(cache, "updating-plugins.demo")};
 }
 
+test("WebView2 资料须对应两版清单中的同名程序，回滚还原原始资料", async () => {
+  const exe = "desktop/Window.exe", dir = exe + ".WebView2", runtimePaths = [dir];
+  const current = {[exe]:"current"}, incoming = {[exe]:"next"};
+  for (const [before,after] of [[{},incoming], [current,{}], [current,{...incoming,[dir+"/file"]:"package"}]]) {
+    const {root,old,next} = await fixture(after,before);
+    await assert.rejects(replaceOfficialFiles(root,{...old.spec,runtimePaths},{...next.spec,runtimePaths}),
+      /缺少 WebView2|运行数据路径与发行包程序文件冲突/);
+  }
+  const {root,base,old,next} = await fixture(incoming,current);
+  const path = dir + "/EBWebView/Default/Preferences";
+  await put(base,path,"original");
+  const tx = await replaceOfficialFiles(root,{...old.spec,runtimePaths},{...next.spec,runtimePaths});
+  assert.equal(await readFile(join(base,path),"utf8"),"original");
+  await put(base,path,"trial");
+  await tx.rollback();
+  assert.equal(await readFile(join(base,path),"utf8"),"original");
+  assert.equal(await readFile(join(base,exe),"utf8"),"current");
+});
+
 test("运行路径不允许链接、独立子插件或指向其他位置的硬链接", async () => {
   const {root,base,old,next} = await fixture();
   const target = join(root,"outside");

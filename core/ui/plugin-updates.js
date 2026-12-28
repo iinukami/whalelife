@@ -10,7 +10,8 @@ function isInstalled(state, update) {
   if (update.source === "community" && state?.pluginUpdatesKey && state.pluginUpdatesKey !== installedKey(state)) return false;
   return state?.status?.plugins?.some(plugin =>
     !plugin.builtin && plugin.id === update.runtimeId && plugin.version === update.installedVersion &&
-    (update.source !== "community" || plugin.repository == null || repositoryKey(plugin.repository) === repositoryKey(update.repository)));
+    (update.source !== "community" || plugin.repository == null ||
+      repositoryKey(plugin.repository) === repositoryKey(update.migratedFrom ?? update.repository)));
 }
 
 export function storeUpdate(state, entry, source) {

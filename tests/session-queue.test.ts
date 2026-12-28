@@ -8,6 +8,7 @@ import { boot } from "../core/index.ts";
 import { SessionQueue } from "../core/session-queue.ts";
 import { MemoryAdmin } from "../core/memory-admin.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
+import { queuedStarter } from "./queued-starter.ts";
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -185,11 +186,12 @@ test("Web, two channel messages and plugin share one lane; arrival, history, sou
 test("queued plugin snapshots target/persona/permissions, scopes deduplication and evaluates validity at execution", { timeout: 15000 }, async t => {
   const f = await fixture(t), a = f.api(), b = f.api("queue-two"), gate = f.hold();
   const first = f.app.channels.web(f.id, "正在交流", () => {}); await gate.started;
-  await a.start("normal", { text: "普通机会", key: "same", guard: true });
-  await a.start("duplicate", { text: "重复应忽略", key: "same", guard: true });
-  await b.start("independent", { text: "另一个插件的机会", key: "same" });
-  await a.start("urgent", { text: "优先机会", priority: 10, permission: "off" });
-  await a.start("invalid", { text: "无效机会", key: "invalid", guard: true });
+  const startQueued = queuedStarter(t, f.app.sessions.queue, f.id);
+  await startQueued(a, "normal", { text: "普通机会", key: "same", guard: true });
+  await startQueued(a, "duplicate", { text: "重复应忽略", key: "same", guard: true });
+  await startQueued(b, "independent", { text: "另一个插件的机会", key: "same" });
+  await startQueued(a, "urgent", { text: "优先机会", priority: 10, permission: "off" });
+  await startQueued(a, "invalid", { text: "无效机会", key: "invalid", guard: true });
   assert.equal(await a.guards(), 0);
   const other = await f.app.sessions.current({ create: true });
   f.app.config.channels.web.persona = "b"; f.app.config.personas.a.permission = "off";
