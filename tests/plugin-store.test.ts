@@ -105,6 +105,22 @@ test("cards and details show catalog versions before local plans load and keep a
   assert.doesNotMatch(mismatch, /v0\.1\.0|v7\.7\.7/);
 });
 
+test("only an installed official plugin's details show the platform notice, not removal blockers", () => {
+  const plan = { ...first, installed: true, installedVersion: "1.0.0", platformUnavailable: true, reason: "macOS ARM64 <未验证>" };
+  const state = { bundledStore: bundled, officialPlugins: [plan] };
+  assert.doesNotMatch(renderStore({state}), /macOS ARM64/);
+  const detail = { ...state, storeDetail: first.id };
+  const html = renderStore({state: detail});
+  assert.match(html, /macOS ARM64 &lt;未验证&gt;/);
+  assert.doesNotMatch(html, /<未验证>|data-official-action=/);
+  const update = { ...first, source: "official", runtimeId: first.id, installedVersion: "1.0.0", latestVersion: "1.1.0" };
+  const current = renderStore({state:{...detail, pluginUpdates:[update], status:{plugins:[{...first, version:"1.0.0"}]}}});
+  assert.match(current, /更新到 v1\.1\.0/);
+  assert.doesNotMatch(current, /macOS ARM64/);
+  const blocked = { ...plan, platformUnavailable: false, reason: "请先卸载依赖它的插件" };
+  assert.doesNotMatch(renderStore({state:{...detail, officialPlugins:[blocked]}}), /请先卸载/);
+});
+
 test("a legacy public community catalog supplies the newest reviewed distribution before a local install plan loads", () => {
   const release = (version: string) => ({version, assetUrl: popular.repository + "/releases/download/v" + version + "/sample.wlpkg.gz",
     sizeBytes: 123, sha256: "a".repeat(64)});

@@ -347,7 +347,7 @@ test("knowledge view escapes sources and separates measured cumulative usage fro
   assert.doesNotMatch(renderMemory(app), /name="unlimited_memory_tokens" checked/);
 });
 
-test("daily memory budget can be set to zero independently from retrieval settings", async (t) => {
+test("saving retrieval and a zero daily budget never sends a membership snapshot", async (t) => {
   const app = fixture("knowledge");
   delete app.nodes["#memory-local-facts"];
   const submit = { disabled: false };
@@ -383,7 +383,6 @@ test("daily memory budget can be set to zero independently from retrieval settin
         daily_memory_tokens: 0,
         unlimited_memory_tokens: false,
       },
-      memberships: ["team"],
     },
   ]);
   assert.deepEqual(app.errors, []);
@@ -442,7 +441,7 @@ test("the unlimited control preserves the disabled numeric value and only posts 
   assert.deepEqual(app.errors, []);
 });
 
-test("joining a space does not submit a first budget choice or replay an old unlimited setting", async t => {
+test("joining or leaving sends only the selected space without replaying settings or other memberships", async t => {
   const app: any = fixture("spaces");
   const toggle: any = { dataset: { spaceJoined: "false", spaceToggle: "team" } };
   app.content.querySelectorAll = (selector: string) => selector === "[data-space-toggle]" ? [toggle] : [];
@@ -453,10 +452,13 @@ test("joining a space does not submit a first budget choice or replay an old unl
     return new Response(JSON.stringify({}));
   });
   for (const budget of [{ daily_memory_tokens: 20000 }, { daily_memory_tokens: 0, unlimited_memory_tokens: true }]) {
-    app.state.memoryDetails = { settings: { ...retrieval, ...budget }, memberships: [] };
-    bindMemory(app);
-    await toggle.onclick();
-    assert.deepEqual(posts.at(-1), { id: "one", settings: retrieval, memberships: ["team"] });
+    for (const joined of [true, false]) {
+      toggle.dataset.spaceJoined = String(!joined);
+      app.state.memoryDetails = { settings: { ...retrieval, ...budget }, memberships: joined ? ["other"] : ["other", "team"] };
+      bindMemory(app);
+      await toggle.onclick();
+      assert.deepEqual(posts.at(-1), { id: "one", membership: { space_id: "team", joined } });
+    }
   }
   assert.deepEqual(app.errors, []);
 });

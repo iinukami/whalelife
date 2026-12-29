@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { boot } from "../core/index.ts";
 import { maxConcurrentWakes, PluginWakeQueue, effectiveIdleMs, idleThresholdFields, hibernationFromRuntime, hibernationToRuntime,
-  normalizeHibernation, normalizeIdleOverrides, pluginHibernationDeclaration,
+  normalizeHibernation, normalizeIdleOverrides, pluginHibernationDeclaration, pluginHibernationEvents,
   type HibernationSettings } from "../core/plugin-hibernation.ts";
 import type { Runtime } from "../core/runtime.ts";
 import type { Tools } from "../core/tools.ts";
@@ -777,4 +777,153 @@ test("子进程算 busy 不算 resident：子进程还在就不睡，退出后�
   await idle();
   assert.equal(snapshot("spawner").state, "sleeping");
   assert.equal(snapshot("spawner").eligible, true);
+});
+test("hibernationEvents 声明解析：事件名数组，去重，格式不对或超长拒", () => {
+  assert.deepEqual(pluginHibernationEvents(undefined), []);
+  assert.deepEqual(pluginHibernationEvents([]), []);
+  assert.deepEqual(pluginHibernationEvents(["channel/message", "channel/message", "channel/reply"]), ["channel/message", "channel/reply"]);
+  for (const bad of ["channel/message", [1], [""], ["a b"], Array(17).fill("channel/message"), ["x".repeat(101)]])
+    assert.throws(() => pluginHibernationEvents(bad as any), /hibernationEvents/);
+});
+
+test("hibernationEvents 声明 channel/message：睡着后事件来到先唤醒再处理；未声明或宿主未放行的事件仍 pin", async t => {
+  const { runtime, snapshot, idle, trace } = await fixture(t, [
+    { id: "woken", manifest: { hibernationEvents: ["channel/message"] }, setup:
+      `ctx.on("channel/message", event => note("msg:" + event.type));` },
+    { id: "unlisted", manifest: { hibernationEvents: ["tool/called"] }, setup:
+      `ctx.on("tool/called", event => note("called:" + event.name));` },
+  ]);
+  assert.equal(snapshot("woken").eligible, true);
+  assert.equal(snapshot("unlisted").eligible, false);
+  assert.match(String(snapshot("unlisted").reason), /持续接收事件/);
+  await idle();
+  assert.equal(snapshot("woken").state, "sleeping");
+  runtime.events.emit("channel/message", { type: "message" });
+  await runtime.events.drain();
+  assert.equal(snapshot("woken").state, "running");
+  assert.deepEqual(await trace("woken"), ["start", "start", "msg:message"]);
+  // 再闲下来还能睡，再收到事件还能醒
+  await idle();
+  assert.equal(snapshot("woken").state, "sleeping");
+  runtime.events.emit("channel/message", { type: "reply" });
+  await runtime.events.drain();
+  assert.deepEqual(await trace("woken"), ["start", "start", "msg:message", "start", "msg:reply"]);
+});
+
+test("并发事件只唤醒一次、每条各送一次；只声明一部分事件时照旧 pin", async t => {
+  const { runtime, snapshot, idle, trace } = await fixture(t, [
+    { id: "both", manifest: { hibernationEvents: ["channel/message", "channel/reply"] }, setup:
+      `ctx.on("channel/message", event => note("msg:" + event.n)); ctx.on("channel/reply", event => note("reply:" + event.n));` },
+    { id: "partial", manifest: { hibernationEvents: ["channel/message"] }, setup:
+      `ctx.on("channel/message", event => note("msg:" + event.n)); ctx.on("channel/reply", event => note("reply:" + event.n));` },
+  ]);
+  assert.equal(snapshot("both").eligible, true);
+  assert.equal(snapshot("partial").eligible, false);
+  assert.match(String(snapshot("partial").reason), /持续接收事件/);
+  await idle();
+  assert.equal(snapshot("both").state, "sleeping");
+  runtime.events.emit("channel/message", { n: 1 });
+  runtime.events.emit("channel/reply", { n: 2 });
+  await runtime.events.drain();
+  assert.equal(snapshot("both").state, "running");
+  assert.deepEqual((await trace("both")).filter(line => line === "start"), ["start", "start"]);
+  assert.deepEqual(await trace("both"), ["start", "start", "msg:1", "reply:2"]);
+});
+
+
+test("hibernationEvents 监听清理：休眠中停用、重载、唤醒失败后旧订阅都不残留", async t => {
+  const { runtime, snapshot, idle, trace, data } = await fixture(t, [
+    { id: "ev", manifest: { hibernationEvents: ["channel/message"] }, setup:
+      `ctx.on("channel/message", event => note("msg:" + event.n));
+      if (existsSync(file("fail"))) throw Error("wake boom");` },
+  ]);
+  const errors: any[] = [];
+  t.mock.method(runtime.logger, "error", (...args: any[]) => { errors.push(args[0]); });
+  const emit = async (n: number) => { runtime.events.emit("channel/message", { n }); await runtime.events.drain(); };
+
+  // 休眠中停用：监听撤掉；事件不再转发，也不产生「插件事件处理失败」
+  await idle();
+  assert.equal(snapshot("ev").state, "sleeping");
+  await runtime.action("ev", "stop");
+  await emit(1);
+  assert.deepEqual(await trace("ev"), ["start"]);
+  assert.deepEqual(errors, []);
+
+  // 连续三次「休眠 → 重载」：每次只留一份订阅（发一次只处理一次）；最后停用后归零
+  await runtime.action("ev", "start");
+  assert.equal(snapshot("ev").eligible, true);
+  for (let i = 0; i < 3; i++) {
+    await idle();
+    assert.equal(snapshot("ev").state, "sleeping");
+    await runtime.action("ev", "reload");
+    assert.equal(snapshot("ev").eligible, true);
+  }
+  await emit(5);
+  assert.equal((await trace("ev")).filter(line => line === "msg:5").length, 1);
+  await runtime.action("ev", "stop");
+  await emit(6);
+  assert.equal((await trace("ev")).filter(line => line === "msg:6").length, 0);
+  assert.deepEqual(errors, []);
+
+  // 唤醒失败后：旧监听清掉；再发事件不会多出失败日志
+  await runtime.action("ev", "start");
+  assert.equal(snapshot("ev").eligible, true);
+  await idle();
+  assert.equal(snapshot("ev").state, "sleeping");
+  await writeFile(data("ev", "fail"), "");
+  await emit(7);
+  assert.ok(errors.length >= 1, "唤醒失败要留下日志");
+  const afterFail = errors.length;
+  await emit(8);
+  assert.equal(errors.length, afterFail);
+  assert.equal((await trace("ev")).filter(line => line === "msg:8").length, 0);
+});
+
+test("休眠时插件在 abort 里调 off() 不会撤掉唤醒入口：睡着后事件照样叫醒、逐条送达", async t => {
+  const { runtime, snapshot, idle, trace } = await fixture(t, [
+    { id: "off", manifest: { hibernationEvents: ["channel/message"] }, setup:
+      `const off = ctx.on("channel/message", event => note("msg:" + event.n));
+      ctx.signal.addEventListener("abort", () => off(), { once: true });` },
+  ]);
+  const listeners = () => (runtime.events as any).listeners.get("channel/message")?.size ?? 0;
+  const emit = async (n: number) => { runtime.events.emit("channel/message", { n }); await runtime.events.drain(); };
+  assert.equal(snapshot("off").eligible, true);
+  assert.equal(listeners(), 1);
+  await idle();
+  assert.equal(snapshot("off").state, "sleeping");
+  assert.equal(listeners(), 1);
+  for (const n of [1, 2, 3]) {
+    await emit(n);
+    assert.equal(snapshot("off").state, "running");
+  }
+  assert.deepEqual((await trace("off")).filter(line => line.startsWith("msg:")), ["msg:1", "msg:2", "msg:3"]);
+  await runtime.action("off", "stop");
+  assert.equal(listeners(), 0);
+});
+
+test("反复唤醒不累积宿主清理回调：订阅每轮只换 handler，停用后归零", async t => {
+  const { runtime, snapshot, idle, trace } = await fixture(t, [
+    { id: "cycle", manifest: { hibernationEvents: ["channel/message", "channel/reply"] }, setup:
+      `ctx.on("channel/message", event => note("msg:" + event.n));
+      ctx.on("channel/reply", event => note("reply:" + event.n));` },
+  ]);
+  const scope = () => (runtime.records.get("cycle") as any).cordis.scope;
+  const disposables = () => scope().disposables.length;
+  const listeners = () => ["channel/message", "channel/reply"].map(name => (runtime.events as any).listeners.get(name)?.size ?? 0);
+  const base = disposables();
+  for (let i = 1; i <= 6; i++) {
+    await idle();
+    assert.equal(snapshot("cycle").state, "sleeping");
+    runtime.events.emit("channel/message", { n: i });
+    runtime.events.emit("channel/reply", { n: i });
+    await runtime.events.drain();
+    assert.equal(snapshot("cycle").state, "running");
+    assert.equal(disposables(), base);
+    assert.deepEqual(listeners(), [1, 1]);
+  }
+  const events = (await trace("cycle")).filter(line => line.startsWith("msg:") || line.startsWith("reply:"));
+  assert.deepEqual(events, [1, 2, 3, 4, 5, 6].flatMap(n => ["msg:" + n, "reply:" + n]));
+  await runtime.action("cycle", "stop");
+  assert.equal(disposables(), 0);
+  assert.deepEqual(listeners(), [0, 0]);
 });

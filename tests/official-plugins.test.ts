@@ -70,6 +70,30 @@ test("platform hints list only distinct installable targets and distinguish host
   assert.equal((await plan([...other, local])).action, "install");
 });
 
+test("installed official plugins distinguish missing platform records from unknown local files", async t => {
+  const f = await fixture(t);
+  const entry = f.packages[0].entry, local = entry.verifiedReleases[0];
+  const other = { ...local, arch: process.arch === "arm64" ? "x64" : "arm64" };
+  const manager = (verifiedReleases: PackageRelease[]) => new OfficialPlugins(f.runtime, [{ ...entry, verifiedReleases }]);
+  await f.apply("surf");
+  const missing = manager([other]);
+  // A matching local receipt still proves ownership even with an incomplete registry.
+  assert.equal((await missing.list()).plugins[0].recognized, true);
+  await unlink(join(f.root, "config/community-installs.json"));
+  const plan = (await missing.list()).plugins[0];
+  assert.equal(plan.platformUnavailable, true);
+  assert.match(plan.reason, /当前运行环境.*已验证发行包.*一键更新/);
+  assert.doesNotMatch(plan.reason, /文件归属/);
+  assert.equal(plan.installedVersion, local.version);
+  assert.equal(plan.recognized, false);
+  assert.equal(plan.action, null);
+  assert.equal(plan.planKey, "");
+  const unknown = (await manager([{ ...local, version: "2.0.0" }]).list()).plugins[0];
+  assert.match(unknown.reason, /文件归属/);
+  assert.equal(unknown.platformUnavailable, undefined);
+  assert.equal((await manager([local]).list()).plugins[0].recognized, true);
+});
+
 test("official removal backs up the confirmed local programs and preserves custom data directories across reinstall", async t => {
   const f = await fixture(t);
   const entry = {...f.packages[0].entry, preserve:["media/library"]};

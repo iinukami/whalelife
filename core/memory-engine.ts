@@ -693,7 +693,20 @@ export class MemoryEngine {
       Object.assign(s.settings, changes);
     });
   }
-  async settings(id: string, settings: any, memberships: any) {
+  async setMembership(id: string, spaceId: unknown, joined: unknown) {
+    if (typeof spaceId !== "string" || !spaceId || typeof joined !== "boolean")
+      throw Error("共享空间操作无效");
+    await this.update(id, async (s) => {
+      if (!(await this.spaceData()).spaces.some((space: any) => space.id === spaceId))
+        throw Error("共享空间不存在");
+      // Apply the requested state to this space only, using the latest queued state.
+      if (joined) {
+        if (!s.memberships.includes(spaceId)) s.memberships.push(spaceId);
+      } else s.memberships = s.memberships.filter(item => item !== spaceId);
+    });
+    return this.inspect(id);
+  }
+  async settings(id: string, settings: any, memberships?: string[], membershipMode: "replace" | "verify" = "replace") {
     if (
       !settings ||
       typeof settings.enabled !== "boolean" ||
@@ -703,15 +716,25 @@ export class MemoryEngine {
       !Number.isInteger(settings.recall_tokens) ||
       settings.recall_tokens < 0 ||
       settings.recall_tokens > 4000 ||
-      !Array.isArray(memberships) ||
-      memberships.some((x) => typeof x !== "string")
+      (memberships !== undefined &&
+        (!Array.isArray(memberships) || memberships.some((x) => typeof x !== "string")))
     )
       throw Error("记忆设置无效");
     const changes = memoryBudgetChanges(settings);
-    const available = (await this.spaceData()).spaces.map((x: any) => x.id);
-    if (memberships.some((x) => !available.includes(x)))
-      throw Error("共享空间不存在");
-    await this.update(id, (s) => {
+    await this.update(id, async (s) => {
+      if (memberships !== undefined) {
+        const requested = new Set(memberships);
+        if (membershipMode === "verify") {
+          // An old console sends the same payload for an ordinary save and a membership edit.
+          // Check the snapshot inside the write queue, but never apply it as a grant or revoke.
+          if (requested.size !== new Set(s.memberships).size || s.memberships.some(item => !requested.has(item)))
+            throw Object.assign(Error("共享空间成员与当前状态不一致，本次未保存。请刷新整个控制台后重试。社区测试版请切回经典版操作。"), { status: 409 });
+        } else {
+          const available = new Set((await this.spaceData()).spaces.map((x: any) => x.id));
+          if (memberships.some((x) => !available.has(x))) throw Error("共享空间不存在");
+          s.memberships = [...requested];
+        }
+      }
       s.settings = {
         ...s.settings,
         enabled: settings.enabled,
@@ -719,7 +742,6 @@ export class MemoryEngine {
         recall_tokens: settings.recall_tokens,
         ...changes,
       };
-      s.memberships = [...new Set<string>(memberships)];
     });
     return this.inspect(id);
   }

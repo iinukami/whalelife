@@ -130,6 +130,8 @@ function detail(state, catalog) {
       <dl class="store-facts"><div><dt>作者</dt><dd>${e(entry.author)}</dd></div>
         <div><dt>插件依赖</dt><dd>${e(dependencies || "无")}</dd></div></dl>
       ${updateDetails(update)}
+      ${officialEntry && plan?.installed && plan.platformUnavailable && !update
+        ? `<p class="official-help" role="status">${e(plan.reason)}</p>` : ""}
       <div class="store-actions${installed ? " store-action" : ""}">${action}${installed ? checkPluginsButton(state) : ""}</div>
       ${installed ? checkPluginsStatus(state) : ""}
       <nav class="store-links" aria-label="${e(entry.name)}相关链接">${links}</nav></div>`;

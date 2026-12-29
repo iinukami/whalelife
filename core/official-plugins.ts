@@ -41,7 +41,7 @@ type Step = { action: "install" | "enable" | "reuse" | "uninstall" | "update"; i
 type Item = { entry: Entry; pathId: string; eligible: Release[]; target?: Release; existing?: Release; installedVersion?: string; installed: boolean; reason: string; enabled: boolean; active: boolean; inventoryUnavailable?: boolean;
   verifiedInstalledHash?: string; bundledPluginIds?: string[]; independentPluginIds?: string[]; receiptBundledPluginIds?: string[];
   mutableDigest?: string; modifiedJson?: string[]; installedArchive?: string;
-  migration?: RepositoryMigration; sourceConflict?: boolean;
+  migration?: RepositoryMigration; sourceConflict?: boolean; platformUnavailable?: boolean;
   removalRuntime?: string[]; removalConflict?: string; childData?: string[];
   removal?: Awaited<ReturnType<typeof inspectPluginRemoval>>; extraPluginIds?: string[] };
 const read = (file: string) => JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8"));
@@ -251,12 +251,21 @@ export class PluginPackages {
       }
     }
     if (!candidates.length) {
-      if (record) item.reason = "当前安装版本未匹配已验证的发行包，无法确认程序文件归属。";
+      // A missing platform entry says nothing about the integrity of a manual installation.
+      const missingPlatform = record && !removing && !entry.community && !releases.length &&
+        entry.verifiedReleases.some(r => !r.recognitionOnly);
+      if (record && !missingPlatform) item.reason = "当前安装版本未匹配已验证的发行包，无法确认程序文件归属。";
       else if (releases.some(r => !r.recognitionOnly)) item.reason = "此插件没有适用于当前 WhaleLife 版本的发行包。";
       else {
         const names = new Map([["linux", "Linux"], ["win32", "Windows"], ["darwin", "macOS"], ["any", "任意系统"]]);
         const describe = (platform: string, arch: string) =>
           (names.get(platform) ?? platform) + (arch === "any" ? "（不限架构）" : " " + arch);
+        if (missingPlatform) {
+          item.platformUnavailable = true;
+          item.reason = "当前运行环境为 " + describe(process.platform, process.arch === "arm64" ? "ARM64" : process.arch) +
+            "，暂无适用于此平台的已验证发行包，暂不支持一键更新。";
+          return item;
+        }
         const supported = new Set(entry.verifiedReleases.filter(r => !r.recognitionOnly && compatibleHostFloor(r.hostRange, hostVersion) &&
           (entry.community || (r.platform !== "any" && r.arch !== "any"))).map(r => describe(r.platform, r.arch)));
         item.reason = "WhaleLife 运行在 " + describe(process.platform, process.arch) + " 上，暂无适用的发行包。" +
@@ -556,6 +565,7 @@ export class PluginPackages {
       enabled: item.installed && item.enabled,
       status: this.runtime.records.get(item.pathId)?.status ?? null,
       action, label, steps, components, reason, upgradeUrl, planKey,
+      ...(item.platformUnavailable && {platformUnavailable:true}),
       ...(item.removal && {removalBackup:{directory:pluginRemovalBackups, fileCount:item.removal.fileCount,
         extraPlugins:(item.extraPluginIds ?? []).map(id => ({id,name:String(this.runtime.records.get(id)?.manifest.name ?? item.removal!.childNames[id] ?? id)}))}}),
       bundledPlugins:(item.bundledPluginIds ?? item.existing?.bundledPluginIds ?? [])

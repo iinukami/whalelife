@@ -1373,9 +1373,10 @@ class ConsoleApp {
         this.dialogBusy = false;
         this.closeDialog();
       } catch (error) {
-        // Report background failures even after "继续浏览" removed the progress form;
-        // a still-open newer dialog is never overwritten or closed by this older submit.
-        if (backgroundError && !$("dialog").open) return backgroundError(error);
+        // Report background failures whenever the progress form was dismissed or the
+        // dialog is closed. backgroundError picks a toast (not a dialog) when another
+        // dialog is open, so a newer dialog and its draft stay untouched.
+        if (backgroundError && (!form.isConnected || !$("dialog").open)) return backgroundError(error);
         if (!form.isConnected) return;
         if (backgroundError) {
           button.hidden = false;

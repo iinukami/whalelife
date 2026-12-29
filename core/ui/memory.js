@@ -562,9 +562,6 @@ export function bindMemory(app) {
             recall_tokens: Number(data.get("recall_tokens")),
             ...budget,
           },
-          memberships:
-            s.memoryDetails.memberships ||
-            joinedSpaces(s.memoryDetails).map((space) => space.id),
         });
         await loadMemory(app);
         app.toast("记忆设置已保存");
@@ -592,25 +589,13 @@ export function bindMemory(app) {
       button.disabled = true;
       try {
         assertSession();
-        const memberships = new Set(
-          s.memoryDetails.memberships ||
-            joinedSpaces(s.memoryDetails).map((space) => space.id),
-        );
-        if (button.dataset.spaceJoined === "true")
-          memberships.delete(button.dataset.spaceToggle);
-        else memberships.add(button.dataset.spaceToggle);
-        const { enabled, half_life_days, recall_tokens } = s.memoryDetails.settings;
+        const joined = button.dataset.spaceJoined !== "true";
         await api("/api/memory/settings", {
           id: loadedSession,
-          settings: { enabled, half_life_days, recall_tokens },
-          memberships: [...memberships],
+          membership: { space_id: button.dataset.spaceToggle, joined },
         });
         await loadMemory(app);
-        app.toast(
-          button.dataset.spaceJoined === "true"
-            ? "所选会话已退出空间"
-            : "所选会话已加入空间",
-        );
+        app.toast(joined ? "所选会话已加入空间" : "所选会话已退出空间");
       } catch (error) {
         app.toast(error.message, true);
         button.disabled = false;

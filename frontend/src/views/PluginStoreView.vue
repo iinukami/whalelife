@@ -65,6 +65,7 @@ type Plan = {
   steps?: PlanStep[]
   components?: PlanComponent[]
   reason?: string
+  platformUnavailable?: boolean
   upgradeUrl?: string
   planKey?: string
   bundledPlugins?: NamedPlugin[]
@@ -102,6 +103,7 @@ type Row = {
   status: string
   installedVersion: string
   listedVersion: string
+  installVersion: string
   action: string | null
   label: string
   steps: PlanStep[]
@@ -381,16 +383,19 @@ function makeRow(source: Source, entry: CatalogEntry | null, plan: Plan | null, 
   const runtimeId = text(plan?.runtimeId) || id
   const installedVersion = text(plan?.installedVersion) || installedHint
   const installed = plan?.installed === true || Boolean(installedHint) || plan?.action === 'installed'
-  const listedVersion = text(entry?.version) || (installed ? '' : text(plan?.version))
+  const repository = text(entry?.repository) || text(plan?.repository)
+  const update = updateFor(source, id, runtimeId, repository, installedVersion)
+  // 目录版本可能只适用于其他平台。本机可装版本只取自能执行的安装计划。
+  const installVersion = !installed && plan?.action === 'install' && text(plan.planKey) ? text(plan.version) : ''
   return {
     // 同 ID 可能同时存在目录条目（甲仓库）与本地计划（乙仓库）：key 带上仓库指纹，避免两张卡共用同一个 key。
-    key: source + ':' + runtimeId + ':' + repositoryFingerprint(text(entry?.repository) || text(plan?.repository)),
+    key: source + ':' + runtimeId + ':' + repositoryFingerprint(repository),
     id,
     runtimeId,
     source,
     name: text(entry?.name) || text(plan?.name) || id,
     description: text(entry?.description) || text(plan?.description),
-    repository: text(entry?.repository) || text(plan?.repository),
+    repository,
     installation: text(entry?.installation) || text(plan?.installation),
     dependencies: asArray(entry?.dependencies).filter((item) => typeof item === 'string'),
     installed,
@@ -398,16 +403,17 @@ function makeRow(source: Source, entry: CatalogEntry | null, plan: Plan | null, 
     recognized: plan?.recognized === true,
     status: text(plan?.status),
     installedVersion,
-    listedVersion,
+    listedVersion: text(entry?.version),
+    installVersion,
     action: typeof plan?.action === 'string' ? plan.action : null,
     label: text(plan?.buttonLabel) || text(plan?.label),
     steps: asSteps(plan?.steps),
     components: asComponents(plan?.components),
-    reason: text(plan?.reason),
+    reason: update && plan?.platformUnavailable === true ? '' : text(plan?.reason),
     planKey: text(plan?.planKey),
     hasPlan: plan !== null,
     iconUrl: source === 'community' ? safeCommunityIconUrl(entry?.icon) : '',
-    update: updateFor(source, id, runtimeId, text(entry?.repository) || text(plan?.repository), installedVersion),
+    update,
     officialBuild: source === 'official' || isOfficialBuild(runtimeId),
   }
 }
@@ -544,7 +550,8 @@ function verb(action: string) {
 function versionText(row: Row) {
   const parts: string[] = []
   if (row.installedVersion) parts.push('已装 v' + row.installedVersion)
-  if (row.listedVersion && row.listedVersion !== row.installedVersion) parts.push('可用 v' + row.listedVersion)
+  if (row.listedVersion && row.listedVersion !== row.installedVersion) parts.push('收录版本 v' + row.listedVersion)
+  if (row.installVersion && row.installVersion !== row.listedVersion) parts.push('本机可装 v' + row.installVersion)
   if (!parts.length) parts.push('版本未提供')
   return parts.join(' · ')
 }

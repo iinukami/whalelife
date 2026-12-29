@@ -797,7 +797,14 @@ export async function startWeb(config: any, services: any, runtime: any) {
         memoryUrl.pathname === "/api/memory/settings"
       ) {
         const input = await body(req);
-        const saved = await services.memoryEngine.settings(input.id, input.settings, input.memberships);
+        if (input.membership !== undefined) {
+          if (input.settings !== undefined || input.memberships !== undefined)
+            throw Error("请分开修改检索设置和共享空间成员");
+          return send(200, await services.memoryEngine.setMembership(
+            input.id, input.membership?.space_id, input.membership?.joined,
+          ));
+        }
+        const saved = await services.memoryEngine.settings(input.id, input.settings, input.memberships, "verify");
         if (input.settings?.daily_memory_tokens !== undefined || input.settings?.unlimited_memory_tokens !== undefined)
           sessions.diaries?.start(input.id, undefined, true);
         return send(200, saved);
