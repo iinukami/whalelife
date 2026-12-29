@@ -1,0 +1,44 @@
+# Copyright (c) 2026 iinukami and contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+name: Apple Silicon 插件商店安装与升级验收
+on:
+  push:
+    branches: [codex/mac192-store-check-1229]
+permissions:
+  contents: read
+jobs:
+  store:
+    runs-on: macos-15
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ['0.1.40', '0.1.41']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          architecture: arm64
+      - name: 原生架构、正式包、全新安装、商店和手动旧版升级、冷重启
+        env:
+          WL_TRIAL_HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          sw_vers
+          test "$(uname -m)" = arm64
+          test "$(sysctl -n hw.optional.arm64)" = 1
+          node --test --test-reporter=tap tests/mac192/native.test.mjs
+          test -z "$(ls -A .artifacts/tests)"
+      - name: 保存版本和逐项核对结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac192-${{ matrix.host }}-${{ github.sha }}
+          path: .artifacts/mac192/*.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
