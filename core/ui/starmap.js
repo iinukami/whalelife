@@ -448,7 +448,7 @@ function renderPanel(ctrl) {
           const invalid = !!row.missing;
           return `<div class="starmap-list-row">
           <div><span class="starmap-badge ${invalid ? "warn" : row.onMap ? "ok" : ""}">${invalid ? "引用失效" : row.onMap ? "图上可见" : "仅列表"}</span> <strong>${e(row.sessionName || row.session)}</strong> <small class="muted">${e(row.record)}</small></div>
-          <div class="starmap-list-text">${e(row.text ? String(row.text).slice(0, 180) : invalid ? "来源会话或原记忆已删除，正文不可读；该引用无法通过撤回校验，请在 memory/shared/spaces.json 中移除此引用，或恢复来源会话后再撤回" : row.unauthorized ? "无权限查看正文" : "来源已不可用")}</div>
+          <div class="starmap-list-text">${e(row.text ? String(row.text).slice(0, 180) : invalid ? "来源会话或原记忆已删除，正文不可读；此条失效引用不影响其他共享记忆，也无需手动修改数据文件。若需清理，请先备份记忆目录并联系维护者协助处理" : row.unauthorized ? "无权限查看正文" : "来源已不可用")}</div>
           <div class="starmap-actions">
             <button type="button" class="btn small danger" data-st-action="unshare-ref" data-st-id="${e(row.session)}|${e(row.record)}" ${invalid ? "disabled" : ""}>确认撤回共享</button>
             <button type="button" class="btn small" data-st-action="revise-ref" data-st-id="${e(row.session)}|${e(row.record)}" ${invalid ? "disabled" : ""}>修订原记忆正文</button>
@@ -587,6 +587,7 @@ function showReviseDialog(ctrl, session, record, draft = "") {
   dialogGeneration++;
   const entry = ctrl.overview?.entries?.find((x) => x.session === session && x.record === record);
   const original = entry?.text || "";
+  const limit = entry?.kind === "cognition" ? 80 : 500;
   const keepDraft = draft && draft !== original
     ? `<label>上次未保存草稿（可复制后手动合并）<textarea rows="3" readonly style="width:100%">${e(draft)}</textarea></label>`
     : "";
@@ -594,7 +595,7 @@ function showReviseDialog(ctrl, session, record, draft = "") {
     <p class="muted">此处修改的是主干长期记忆正文，不是星点标签。若该记录被日记引用，日记将按来源版本规则失效待重建。</p>
     ${keepDraft}
     <label>原正文<textarea rows="3" readonly style="width:100%">${e(original || "（无法读取原文，请刷新）")}</textarea></label>
-    <label>新正文（1–500字）<textarea name="text" rows="4" maxlength="500" required style="width:100%">${e(original)}</textarea></label>`,
+    <label>新正文（1–${limit}字）<textarea name="text" rows="4" maxlength="${limit}" required style="width:100%">${e(original)}</textarea></label>`,
   async (data) => {
     // Release the first dialog's busy lock so the confirmation preview can replace it.
     ctrl.app.dialogBusy = false;

@@ -34,3 +34,5 @@
 .starmap-list-text { margin: 8px 0; padding: 8px; border-radius: 8px; background: var(--bg, #f7f8fc); font-size: 13px; white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow-y: auto; }
 .starmap-preview ul { margin: 6px 0; }
 .starmap-preview p { margin: 6px 0; }
+.starmap-conflict { border: 1px solid color-mix(in srgb, #e6a028 45%, var(--line, #e9ebf1)); background: color-mix(in srgb, #e6a028 8%, var(--surface, #fff)); border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+.starmap-conflict pre { margin: 6px 0; }

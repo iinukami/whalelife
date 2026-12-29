@@ -1373,8 +1373,10 @@ class ConsoleApp {
         this.dialogBusy = false;
         this.closeDialog();
       } catch (error) {
-        if (!form.isConnected) return;
+        // Report background failures even after "继续浏览" removed the progress form;
+        // a still-open newer dialog is never overwritten or closed by this older submit.
         if (backgroundError && !$("dialog").open) return backgroundError(error);
+        if (!form.isConnected) return;
         if (backgroundError) {
           button.hidden = false;
           $("dialog-cancel").textContent = "取消";

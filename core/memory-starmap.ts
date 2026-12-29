@@ -336,7 +336,7 @@ export class MemoryStarmap {
         session: ref.session,
         sessionName: sessionNames[ref.session] || ref.session,
         record: ref.record,
-        ...(item ? { text: item.text, status: item.status } : { status: "missing", missing: true }),
+        ...(item ? { text: item.text, status: item.status, ...(item.kind ? { kind: item.kind } : {}) } : { status: "missing", missing: true }),
         onMap: shown.has(key),
         ...(shown.has(key) ? { mapId: shown.get(key)!.mapId, nodeId: shown.get(key)!.nodeId, position: shown.get(key)!.position } : {}),
       };
@@ -895,6 +895,11 @@ export class MemoryStarmap {
     });
     if (action !== "join" && action !== "leave" && records.some((r) => r.status === "missing"))
       throw Error("部分记录已不存在，请刷新后重新选择");
+    if (action === "revise") {
+      const current = found.get(this.nodeKey(String(target.session), String(target.record))) as any;
+      if (current?.kind === "cognition" && Array.from(String(target.text)).length > 80)
+        throw Error("认知记录正文最多80个字符");
+    }
     // A revision draft is written against the body the user saw when they opened the
     // editor. Include that baseline in the ticket so a change made *before* preview
     // cannot silently overwrite another window's later edit.
@@ -1028,11 +1033,13 @@ export class MemoryStarmap {
         }
         return { applied: applied.length, membershipsAffected: applied.length, appliedSessions: applied, failedSessions: [], atomic: true };
       } catch (e: any) {
-        for (const sid of applied) {
-          const snap = snapshots.get(sid) ?? null;
-          if (snap === null) await unlink(this.stateFile(sid)).catch(() => {});
-          else await atomic(this.stateFile(sid), snap);
-        }
+        await this.memory.serial(async () => {
+          for (const sid of applied) {
+            const snap = snapshots.get(sid) ?? null;
+            if (snap === null) await unlink(this.stateFile(sid)).catch(() => {});
+            else await atomic(this.stateFile(sid), snap);
+          }
+        });
         throw Object.assign(Error(`成员变更未全部生效，已回滚：${e.message}`), { status: 409, retryable: true });
       }
     }
