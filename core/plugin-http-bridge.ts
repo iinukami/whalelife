@@ -5,8 +5,10 @@
 import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Socket } from "node:net";
+import type { EventEmitter } from "node:events";
 import type { PluginHandler } from "./plugin-api.ts";
 import { WebClientDisconnectedError } from "./web-errors.ts";
+import { pluginInvocation } from "./plugin-invocation.ts";
 
 export type PluginHttpEndpoint = { port: number; token: string };
 export interface PluginHttpServer {
@@ -17,9 +19,19 @@ export interface PluginHttpServer {
 }
 const TOKEN = "x-whalelife-plugin-token";
 const ROUTE = "x-whalelife-plugin-route";
-const INTERNAL = new Set([TOKEN, ROUTE]);
+const INVOCATION = "x-whalelife-plugin-invocation";
+const INTERNAL = new Set([TOKEN, ROUTE, INVOCATION]);
 const HOP_HEADERS = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "transfer-encoding", "upgrade"]);
 const SHUTDOWN_GRACE_MS = 1000;
+// Node emits body and drain events from the socket's async context, outside
+// the route handler. Preserve the actual req/res objects and listener identity.
+function bindInvocation(stream: EventEmitter, id: string) {
+  const emit = stream.emit;
+  stream.emit = function (event, ...args) {
+    return pluginInvocation.run(id, () => emit.call(this, event, ...args));
+  };
+}
+
 function routeName(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f]/.test(value);
 }
@@ -67,6 +79,8 @@ export function forwardPluginHttp(
     let incoming: IncomingMessage | undefined;
     const headers = publicHeaders(req.rawHeaders, req.headers.connection);
     headers.push(TOKEN, endpoint.token, ROUTE, encodeURIComponent(routeId));
+    const invocation = pluginInvocation.getStore();
+    if (invocation) headers.push(INVOCATION, invocation);
     const outgoing = request({ hostname: "127.0.0.1", port: endpoint.port,
       path: req.url || "/", method: req.method, headers, setHost: false, agent: false });
     const cleanup = () => {
@@ -162,6 +176,8 @@ export async function createPluginHttpServer(
     if (typeof routeId === "string") {
       try { routeId = decodeURIComponent(routeId); } catch { routeId = undefined; }
     }
+    const header = req.headers[INVOCATION];
+    const invocation = typeof header === "string" ? header : undefined;
     stripInternalHeaders(req);
     if (stopped || pluginSignal.aborted) { finishCancelled(res); req.resume(); return; }
     const route = routeName(routeId) ? routes.get(routeId) : undefined;
@@ -195,7 +211,11 @@ export async function createPluginHttpServer(
     signal.addEventListener("abort", abort, { once: true });
     const work = Promise.resolve().then(() => {
       signal.throwIfAborted();
-      return route.handler(req, res, { signal });
+      if (invocation) {
+        bindInvocation(req, invocation);
+        bindInvocation(res, invocation);
+      }
+      return pluginInvocation.run(invocation, () => route.handler(req, res, { signal }));
     }).catch((error) => {
       if (signal.aborted) return;
       if (!res.destroyed && !res.writableEnded) {

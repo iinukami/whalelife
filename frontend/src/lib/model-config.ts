@@ -5,7 +5,7 @@
 
 // 与主干 core/model-config.ts 的公开契约保持一致：这里只做类型与草稿转换，不做校验。
 export const MODEL_TYPES = ["chat", "embedding", "rerank", "image", "stt", "tts", "custom"] as const
-export const MODEL_ROLES = ["chat", "embedding", "rerank", "image", "stt", "tts"] as const
+export const MODEL_ROLES = ["chat", "vision", "embedding", "rerank", "image", "stt", "tts"] as const
 
 export type ModelType = (typeof MODEL_TYPES)[number]
 
@@ -25,6 +25,7 @@ export function typeLabel(type: string) {
 
 export const roleLabels: Record<string, string> = {
   chat: "对话模型",
+  vision: "识图模型",
   embedding: "向量模型",
   rerank: "重排模型",
   image: "图像模型",

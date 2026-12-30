@@ -1316,6 +1316,8 @@ class ConsoleApp {
   async saveConfig(next, { bindingsOnly = false } = {}) {
     const before = this.state.config;
     const result = await api("/api/model-config", next);
+    const visionUnsupported = bindingsOnly && (before.bindings?.vision || next.bindings?.vision)
+      && !Object.hasOwn(result.bindings ?? {}, "vision");
     if (this.state.config === before) {
       this.state.config = result;
       // 使用配置也走此入口。即使状态暂时不可用，聊天也要用已确认的人格。
@@ -1336,10 +1338,11 @@ class ConsoleApp {
       if (bindingsOnly && before.revision === next.revision)
         syncBindingEditors(this, before, result.revision);
       await this.refreshStatus();
-      this.toast("配置已保存，将用于下一次请求");
+      if (!visionUnsupported) this.toast("配置已保存，将用于下一次请求");
     } catch {
-      this.toast("配置已保存，刷新状态失败，请稍后刷新核对，无需重复保存。", true);
+      if (!visionUnsupported) this.toast("配置已保存，刷新状态失败，请稍后刷新核对，无需重复保存。", true);
     }
+    if (visionUnsupported) this.toast("当前宿主不支持识图绑定，识图选择未保存。请刷新页面后核对其他配置。", true);
     const { page } = this.state;
     if (page === "overview") {
       // 保留概览下方正在编辑的网络、访问设置。

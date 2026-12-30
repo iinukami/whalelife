@@ -1409,3 +1409,17 @@ test("the deletion dialog escapes the saved persona name", async t => {
   assert.doesNotMatch(page.markup, /<img/);
   assert.equal(page.calls.length, 0);
 });
+
+test("bindings page offers a vision slot that can reuse an enabled dialogue model", () => {
+  const app = uiFixture();
+  delete app.state.config.bindings.vision;
+  assert.doesNotMatch(renderBindings(app), /name="binding_vision"/);
+  app.state.config.bindings.vision = null;
+  assert.match(renderBindings(app), /name="binding_vision"/);
+  app.state.config.bindings.vision = "chat-two";
+  const html = renderBindings(app);
+  assert.match(html, /name="binding_vision"/);
+  const slot = html.slice(html.indexOf('name="binding_vision"'));
+  assert.match(slot, /<option value="chat-two" selected>/);
+  assert.match(slot, /<option value="chat-one"/);
+});

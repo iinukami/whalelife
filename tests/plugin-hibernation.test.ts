@@ -9,8 +9,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { boot } from "../core/index.ts";
-import { maxConcurrentWakes, PluginWakeQueue, effectiveIdleMs, idleThresholdFields, hibernationFromRuntime, hibernationToRuntime,
-  normalizeHibernation, normalizeIdleOverrides, pluginHibernationDeclaration, pluginHibernationEvents,
+import { maxConcurrentWakes, PluginHibernation, PluginWakeQueue, effectiveIdleMs, idleThresholdFields, hibernationFromRuntime, hibernationToRuntime,
+  normalizeHibernation, normalizeIdleOverrides, pluginHibernationDeclaration, pluginHibernationUses, pluginHibernationEvents,
   type HibernationSettings } from "../core/plugin-hibernation.ts";
 import type { Runtime } from "../core/runtime.ts";
 import type { Tools } from "../core/tools.ts";
@@ -725,13 +725,13 @@ test("秒级阈值从 config.json 读回：plugin_runtime.idleSeconds 平级、�
   assert.equal(snapshot("warm").state, "sleeping");
 });
 
-test("只读查询放行：models.list / personas.list / sessions.list 不常驻，其余服务方法一调就 pin", async t => {
+test("只读查询放行：models.list / models.visionBinding / personas.list / sessions.list 不常驻，其余服务方法一调就 pin", async t => {
   const { snapshot, idle, tools } = await fixture(t, [
     { id: "reader", setup: `
       const models = ctx.get("models");
       const personas = ctx.get("personas");
       const sessions = ctx.get("sessions");
-      models.list(); personas.list(); await sessions.list();
+      models.list(); models.visionBinding(); personas.list(); await sessions.list();
       note("listed");
       ` + tool("reader_ping", `return "ok";`) },
     { id: "connector", setup: `
@@ -778,6 +778,217 @@ test("子进程算 busy 不算 resident：子进程还在就不睡，退出后�
   assert.equal(snapshot("spawner").state, "sleeping");
   assert.equal(snapshot("spawner").eligible, true);
 });
+
+test("hibernationUses 声明解析：只收「服务.方法」，去重，格式不对或超长拒", () => {
+  assert.deepEqual(pluginHibernationUses(undefined), {});
+  assert.deepEqual(pluginHibernationUses([]), {});
+  assert.deepEqual(pluginHibernationUses(["llm.chat", "llm.chat", "models.list"]), { llm: ["chat"], models: ["list"] });
+  for (const bad of ["llm.chat", [1], ["llm"], ["llm.*"], ["llm.chat()"], Array(17).fill("llm.chat")])
+    assert.throws(() => pluginHibernationUses(bad as any), /hibernationUses/);
+});
+
+test("hibernationUses 声明 llm.chat：工具执行时调模型不常驻，结束后照常睡；未声明与宿主未放行的仍 pin", async t => {
+  const { snapshot, idle, tools, trace } = await fixture(t, [
+    { id: "declared", manifest: { hibernationUses: ["llm.chat"] }, setup: `ctx.get("llm"); ` +
+      tool("declared_ping", `try { await ctx.get("llm").chat({ model: "nope", messages: [] }); } catch { note("chat-error"); } return "ok";`) },
+    { id: "plain", setup: `ctx.get("llm"); ` + tool("plain_ping", `return "ok";`) },
+    { id: "unlisted", manifest: { hibernationUses: ["sessions.context"] }, setup: `
+      const sessions = ctx.get("sessions");
+      try { sessions.context("nope", "a"); } catch {}
+      ` + tool("unlisted_ping", `return "ok";`) },
+  ]);
+  await idle();
+  assert.equal(snapshot("declared").eligible, true);
+  assert.equal(snapshot("declared").state, "sleeping");
+  assert.ok((await tools.call("declared_ping", {}, full)).ok);
+  assert.ok((await trace("declared")).includes("chat-error"));
+  assert.equal(snapshot("declared").eligible, true);
+  assert.equal(snapshot("declared").state, "running");
+  // 未声明 llm：一取就 pin；声明了但宿主没放行（sessions.context）：调用即 pin
+  assert.equal(snapshot("plain").eligible, false);
+  assert.equal(snapshot("unlisted").eligible, false);
+  await idle();
+  assert.equal(snapshot("declared").state, "sleeping");
+  assert.equal(snapshot("declared").eligible, true);
+});
+
+test("旧清单插件休眠后首次取模型服务可正常调用并转常驻，后续调用仍可用", async t => {
+  const { app, idle, tools, snapshot, trace } = await fixture(t, [{
+    id: "legacychat", setup: tool("legacy_chat", `
+      const llm = args.key === "one" ? ctx.get("llm") : ctx.llm;
+      return (await llm.chat({ model: args.key, messages: [] })).text;
+    `),
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => {
+    calls.push(model);
+    return { text: "done-" + model };
+  });
+  await idle();
+  assert.equal(snapshot("legacychat").state, "sleeping");
+  for (const key of ["one", "two"]) {
+    const reply = await tools.call("legacy_chat", { key }, full);
+    assert.ok(reply.ok);
+    assert.equal(reply.result, "done-" + key);
+    await idle();
+    assert.equal(snapshot("legacychat").eligible, false);
+    assert.equal(snapshot("legacychat").state, "running");
+  }
+  assert.deepEqual(calls, ["one", "two"]);
+  assert.equal((await trace("legacychat")).filter(line => line === "start").length, 2);
+});
+
+test("旧清单唤醒并转常驻后，延迟初始化和已返回工具仍不能借用新请求", async t => {
+  const { app, idle, tools, snapshot, trace } = await fixture(t, [{
+    id: "legacydelay", setup: `
+      const invoke = model => ctx.llm.chat({ model, messages: [] });
+      let initReady, oldReady, old;
+      const pending = (name, register) => new Promise(register).then(async () => {
+        try { await invoke(name); } catch { note("denied-" + name); }
+      });
+      const init = pending("init", resolve => initReady = resolve);
+    ` + tool("legacy_delay", `
+      if (args.key === "one") old = pending("old", resolve => oldReady = resolve);
+      else {
+        initReady(); oldReady();
+        await Promise.all([init, old]);
+      }
+      await invoke(args.key);
+      return "ok";
+    `),
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => { calls.push(model); return { text: "ok" }; });
+  await idle();
+  assert.equal(snapshot("legacydelay").state, "sleeping");
+  for (const key of ["one", "two"]) assert.ok((await tools.call("legacy_delay", { key }, full)).ok);
+  assert.deepEqual(calls, ["one", "two"]);
+  const denied = (await trace("legacydelay")).filter(line => line.startsWith("denied-"));
+  assert.deepEqual(denied.sort(), ["denied-init", "denied-old"]);
+});
+
+test("hibernationUses 声明了 llm.chat 但初始化（apply）时就调模型：保持常驻", async t => {
+  const { snapshot } = await fixture(t, [
+    { id: "inite", manifest: { hibernationUses: ["llm.chat"] }, setup: `
+      try { await ctx.get("llm").chat({ model: "nope", messages: [] }); } catch {}
+      ` + tool("inite_ping") },
+  ]);
+  assert.equal(snapshot("inite").eligible, false);
+  assert.match(String(snapshot("inite").reason), /初始化/);
+});
+
+test("唤醒后的初始化和已结束工具不能借用另一个处理器发起模型请求", async t => {
+  const { app, tools, idle, snapshot, trace } = await fixture(t, [{
+    id: "overlap", manifest: { hibernationUses: ["llm.chat"] }, setup: `
+      const llm = ctx.get("llm");
+      const invoke = model => llm.chat({ model, messages: [] });
+      // Register the continuations in their original contexts. Release them
+      // inside the second handler without relying on timer ordering.
+      let releaseInit, releaseOld, old;
+      const defer = (key, register) => new Promise(register).then(async () => {
+        try { await invoke(key); } catch { note("denied-" + key); }
+      });
+      const init = defer("init", resolve => releaseInit = resolve);
+    ` + tool("overlap_call", `
+      if (args.key === "first") {
+        old = defer("old", resolve => releaseOld = resolve);
+      } else {
+        releaseInit(); releaseOld();
+        await Promise.all([init, old]);
+        if (args.key === "model") await invoke("handler");
+      }
+      return "ok";
+    `),
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => { calls.push(model); return { text: "ok" }; });
+  for (const key of ["local", "model"]) {
+    await idle();
+    assert.equal(snapshot("overlap").state, "sleeping");
+    assert.ok((await tools.call("overlap_call", { key: "first" }, full)).ok);
+    assert.ok((await tools.call("overlap_call", { key }, full)).ok);
+    assert.equal(snapshot("overlap").state, "running");
+    assert.deepEqual(calls, key === "local" ? [] : ["handler"]);
+  }
+  const denied = (await trace("overlap")).filter(line => line.startsWith("denied-"));
+  assert.deepEqual(denied.sort(), ["denied-init", "denied-init", "denied-old", "denied-old"]);
+});
+
+test("事件、页面和接口唤醒后只有当前入口可以调用模型", async t => {
+  const { app, runtime, idle, snapshot, trace } = await fixture(t, [{
+    id: "modelentry", manifest: {
+      hibernationEvents: ["channel/message", "channel/reply"], hibernationUses: ["llm.chat"],
+    }, setup: `
+      let release;
+      const chat = model => ctx.llm.chat({ model, messages: [] });
+      const pending = new Promise(resolve => release = resolve).then(async () => {
+        try { await chat("init"); } catch { note("denied"); }
+      });
+      async function handle(name) {
+        release();
+        await pending;
+        await chat(name);
+      }
+      for (const name of ["channel/message", "channel/reply"]) ctx.on(name, () => handle(name));
+      ctx.web.page("/plugins/modelentry/page", async (req, res) => {
+        if (req.rawHeaders.some(item => item.toLowerCase() === "x-whalelife-plugin-invocation")) return res.end("leaked");
+        await handle("page");
+        res.end("ok");
+      });
+      ctx.web.api("/plugins/modelentry/api", (req, res) => {
+        req.on("end", () => handle("api").then(() => res.end("ok"), e => res.end(e.message)));
+        req.resume();
+      });
+    `,
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => { calls.push(model); return { text: "ok" }; });
+  const url = "http://127.0.0.1:" + app.web.server.address().port;
+  const login = await fetch(url + "/api/login", { method: "POST", body: "{}" });
+  const cookie = login.headers.get("set-cookie")!.split(";")[0];
+  const entries = ["channel/message", "channel/reply", "page", "api"];
+  for (const entry of entries) {
+    await idle();
+    // The previous HTTP response can reach fetch before the worker socket closes.
+    for (let i = 0; i < 50 && snapshot("modelentry").state === "running"; i++) {
+      await delay(20);
+      await idle();
+    }
+    assert.equal(snapshot("modelentry").state, "sleeping", entry);
+    if (entry === "page" || entry === "api") {
+      const response = await fetch(url + "/plugins/modelentry/" + entry, {
+        ...(entry === "api" ? { method: "POST", body: "test" } : {}),
+        headers: { Cookie: cookie, "x-whalelife-plugin-invocation": "client" }, signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(await response.text(), "ok");
+    } else {
+      runtime.events.emit(entry, {});
+      await runtime.events.drain();
+    }
+    assert.equal(snapshot("modelentry").state, "running");
+  }
+  assert.deepEqual(calls, entries);
+  assert.equal((await trace("modelentry")).filter(line => line === "denied").length, entries.length);
+});
+
+test("beginUse/endUse：声明放行的调用在飞时不算空闲，结束后重新计时", async () => {
+  let retired = 0;
+  const execution = { idleCheck: async () => "ready" };
+  const host = { valid: () => true, execution: () => execution as any,
+    start: async () => {}, retire: async () => { retired++; }, fault: () => {} };
+  const hud = new PluginHibernation(host as any);
+  hud.page("p", () => "ok", null, () => () => {});
+  hud.started();
+  hud.beginUse();
+  await hud.collect(Date.now() + 61_000, () => true, 60_000);
+  assert.equal(hud.state, "running");
+  assert.equal(retired, 0);
+  hud.endUse();
+  await hud.collect(Date.now() + 61_000, () => true, 60_000);
+  assert.equal(hud.state, "sleeping");
+  assert.equal(retired, 1);
+});
+
 test("hibernationEvents 声明解析：事件名数组，去重，格式不对或超长拒", () => {
   assert.deepEqual(pluginHibernationEvents(undefined), []);
   assert.deepEqual(pluginHibernationEvents([]), []);

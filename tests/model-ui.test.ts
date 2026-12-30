@@ -1059,6 +1059,24 @@ test("另一窗口已经修改配置时，迟到的绑定回执不能给旧模�
   });
 });
 
+test("旧宿主回执缺少识图字段时提示刷新，不把识图选择误报为保存成功", async () => {
+  for (const vision of ["shared-chat", null]) {
+    const app = appFor();
+    app.state.config.bindings.vision = "previous";
+    const next = structuredClone(app.state.config);
+    next.bindings.vision = vision;
+    const saved = structuredClone(next);
+    delete saved.bindings.vision;
+    saved.revision = "older-host";
+    const notices = await settingsController(app, async () => saved);
+    app.refreshStatus = async () => {};
+    await app.saveConfig(next, { bindingsOnly: true });
+    assert.equal(app.state.config.revision, "older-host");
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /识图选择未保存.*刷新/);
+  }
+});
+
 test("绑定回执到达时概览只更新摘要，保留下方正在编辑的设置", async () => {
   const app = appFor(fixture(), "chat");
   const status = { persona: "one", memory: { files: 0, bytes: 0 }, plugins: [] };

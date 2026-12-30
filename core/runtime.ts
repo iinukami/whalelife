@@ -16,7 +16,7 @@ import { PackageProgress } from "./package-progress.ts";
 import { PluginEvents } from "./plugin-events.ts";
 import { PluginProcess, pluginRuntimeOptions, type PluginRuntimeOptions } from "./plugin-process.ts";
 import { DeferredSyncReply } from "./plugin-rpc.ts";
-import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMs, idleThresholdFields, pluginHibernationDeclaration, pluginHibernationEvents, type HibernationSettings } from "./plugin-hibernation.ts";
+import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMs, idleThresholdFields, pluginHibernationDeclaration, pluginHibernationUses, pluginHibernationEvents, type HibernationSettings } from "./plugin-hibernation.ts";
 import { assertPluginCompatibility, PLUGIN_API_VERSION } from "./plugin-compatibility.ts";
 import { OptionalServices } from "./optional-services.ts";
 import { PersonaTransferRegistry } from "./persona-transfer.ts";
@@ -28,10 +28,34 @@ import type { MarketplaceAPI, ModelPreset, ModelPresetsAPI } from "./plugin-api.
  * 不在表里的方法一被调用就把插件 pin 成常驻（「使用其他服务或依赖」）。
  */
 const HIBERNATION_QUERY_METHODS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  models: ["list"],
+  models: ["list", "visionBinding"],
   personas: ["list"],
   sessions: ["list"],
 });
+
+/**
+ * 插件在清单顶层声明（hibernationUses: ["llm.chat"]）后可以放行的「服务.方法」：
+ * 只列验证过的。声明只影响休眠资格，不增加调用权限；不在本表里的声明一律忽略（照旧 pin）。
+ */
+const HIBERNATION_DECLARABLE_METHODS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  llm: ["chat"],
+});
+
+/** 本插件的放行方法表：内置只读查询 + 清单里声明过且宿主允许的方法。 */
+function hibernationQueriesFor(declared: Record<string, string[]>): Record<string, string[]> {
+  const result: Record<string, string[]> = {};
+  for (const [service, methods] of Object.entries(HIBERNATION_QUERY_METHODS)) result[service] = [...methods];
+  for (const [service, methods] of Object.entries(declared)) {
+    const allowed = HIBERNATION_DECLARABLE_METHODS[service];
+    if (!allowed) continue;
+    for (const method of methods) {
+      if (!allowed.includes(method)) continue;
+      result[service] ??= [];
+      if (!result[service].includes(method)) result[service].push(method);
+    }
+  }
+  return result;
+}
 
 /** 声明后睡着仍能收到、并以此唤醒插件的事件（宿主白名单：先只放渠道消息/回复两条）。 */
 const HIBERNATION_WAKE_EVENTS: readonly string[] = Object.freeze(["channel/message", "channel/reply"]);
@@ -297,6 +321,7 @@ export class Runtime {
     if (manifest.console?.groupChildren !== undefined && typeof manifest.console.groupChildren !== "boolean")
       throw Error("console.groupChildren 必须是布尔值");
     pluginHibernationDeclaration(manifest.hibernation);
+    pluginHibernationUses(manifest.hibernationUses);
     pluginHibernationEvents(manifest.hibernationEvents);
     if (manifest.depends !== undefined && (!Array.isArray(manifest.depends) || manifest.depends.some((name: any) => typeof name !== "string")))
       throw Error("插件依赖必须是服务名称数组");
@@ -489,13 +514,14 @@ export class Runtime {
       let pluginChannels: any;
       const facades = new Map<string, any>();
       const pin = (reason: string) => record.hibernator?.pin(reason);
+      const hibernationQueries = hibernationQueriesFor(pluginHibernationUses(manifest.hibernationUses));
       const hibernationEvents = hibernationEventsFor(pluginHibernationEvents(manifest.hibernationEvents));
       const get = (name: string, strict = true) => {
         alive();
-        // 只有明确列出的只读查询（服务 → 方法）不让插件常驻；其余服务依赖一律 pin 成常驻。
+        // 只有明确列出的只读查询和声明放行的方法不让插件常驻。
         // 同一个服务既能查列表、也能注册长期回调（上下文提供器、人格转换器、渠道账号、游戏大厅），
         // 睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开、不按方法名推断。
-        if (!["web", "tools", "logger"].includes(name) && !HIBERNATION_QUERY_METHODS[name]) pin("使用其他服务或依赖");
+        if (!["web", "tools", "logger"].includes(name) && !hibernationQueries[name]) pin("使用其他服务或依赖");
         const value = lookup(name);
         if (value === undefined && strict) {
           record.missingDependencies.add(name);
@@ -562,11 +588,19 @@ export class Runtime {
           };
           if (name === "llm") facade = { chat: (options: any) => {
             alive();
+            const hud = record.hibernator;
+            // 请求处理里的调用放行；请求之外的（初始化 / 异步回调）：首次启动保持常驻，唤醒后在请求发出前拦下。
+            hud?.declareUse();
+            hud?.beginUse();
             const run = () => value.chat({ ...options, signal: AbortSignal.any([controller.signal, ...(options.signal ? [options.signal] : [])]) });
-            return value.diagnostics?.enabled ? value.diagnostics.run({ plugin_id: id, purpose: "plugin_chat" }, run) : run();
+            try {
+              const pending = value.diagnostics?.enabled ? value.diagnostics.run({ plugin_id: id, purpose: "plugin_chat" }, run) : run();
+              return Promise.resolve(pending).finally(() => hud?.endUse());
+            } catch (error) { hud?.endUse(); throw error; }
           } };
           if (name === "models" || name === "personas") facade = { list: (...args: any[]) => { alive(); return value.list(...args); },
-            ...(name === "models" ? { connection: (selected: string) => { alive(); return value.connection(selected); } } : {
+            ...(name === "models" ? { connection: (selected: string) => { alive(); return value.connection(selected); },
+              visionBinding: () => { alive(); return value.visionBinding(); } } : {
               registerTransfer: (adapter: any) => {
                 alive();
                 const dispose = this.personaTransfers.register(id, manifest.name, controller.signal, adapter,
@@ -575,7 +609,7 @@ export class Runtime {
               },
             }) };
           if (name === "sessions") facade = value.plugin(id, controller.signal, callTimeoutMs);
-          const queries = HIBERNATION_QUERY_METHODS[name];
+          const queries = hibernationQueries[name];
           if (queries) {
             const guarded: any = {};
             for (const key of Object.keys(facade)) {

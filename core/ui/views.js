@@ -27,7 +27,7 @@ import { bindPluginHibernation, pluginHibernationButton } from "./plugin-hiberna
 import { personaAvatarMarkup } from "./rich.js";
 
 const typeIcon = (type) =>
-  type === "embedding" ? "vector" : type === "chat" ? "chat" : "sliders";
+  type === "embedding" ? "vector" : type === "chat" ? "chat" : type === "vision" ? "eye" : "sliders";
 const activeChat = (app) => {
   const persona = app.state.config.personas.find(
     (p) => p.id === app.state.status.persona,
@@ -201,13 +201,15 @@ export function renderBindings(app) {
   const sessionSettings = `<section class="panel panel-body" style="margin-bottom:22px"><h2>当前会话</h2><p id="binding-current-session">正在使用：<strong>${e(sessionName(app.state))}</strong> <small>${e(app.state.session)}</small></p><div class="row context-session-select"><label for="active-session">切换到</label><select id="active-session" ${app.state.chatBusy ? "disabled" : ""}>${bindingSessionOptions(app)}</select><button id="apply-session" class="btn primary small" type="button" disabled>切换会话</button><button id="new-session" class="btn small" type="button" ${app.state.chatBusy ? "disabled" : ""}>${icon("plus")}新建并使用</button></div><p class="hint">选好后点击“切换会话”才生效。网页和跟随当前会话的插件共用此选择，正在处理的请求仍留在原会话。浏览记忆档案不会切换这里。</p><p id="session-switch-error" class="form-error" role="alert"></p></section>`;
   const activePersona = c.activePersona || app.state.status?.persona || "";
   const personaSettings = `<label class="form-field"><span>当前聊天人格</span><select id="active-persona" name="activePersona" required ${app.state.chatBusy || !c.personas.length ? "disabled" : ""}>${!activePersona ? '<option value="">请选择人格</option>' : ""}${c.personas.map((p) => `<option value="${e(p.id)}" ${p.id === activePersona ? "selected" : ""}>${e(p.name)}</option>`).join("")}</select></label><p id="active-persona-routing" class="hint" style="margin-top:16px">${e(personaRoutingText(c, activePersona))}</p><p class="hint" style="margin-top:12px">与模型选择一起保存后生效。切换人格保持当前会话和聊天记录；请等待当前回复结束后切换。</p><a href="#personas" class="btn tonal" style="margin-top:18px">编辑人格 ${icon("arrow")}</a>`;
+  // 识图借用对话模型：同一个对话配置可以同时用于对话与识图。
+  const roleType = (type) => (type === "vision" ? "chat" : type);
   const options = (type, selected, inherit = false) =>
     `<option value="">${inherit ? "使用工作空间的对话模型" : "未配置"}</option>` +
     c.models
       .filter(
         (m) =>
-          m.type === type &&
-          (type !== "chat" || coreChatModel(c, m)) &&
+          m.type === roleType(type) &&
+          (roleType(type) !== "chat" || coreChatModel(c, m)) &&
           m.enabled &&
           !m.configuration_error &&
           c.providers.find((p) => p.id === m.provider)?.enabled,
@@ -218,12 +220,13 @@ export function renderBindings(app) {
       )
       .join("");
   const field = (type, description) =>
+    type === "vision" && !Object.hasOwn(c.bindings, type) ? "" :
     `<div class="binding-row"><div class="row">${icon(typeIcon(type))}<h3>${typeNames[type]}模型</h3></div><select name="binding_${type}" aria-label="${typeNames[type]}模型">${options(type, c.bindings[type])}</select><p>${description}</p></div>`;
   const channelSetting = `<section class="panel panel-body" style="margin-top:22px"><h2>渠道消息</h2>
     <label class="checkbox-label"><input type="checkbox" id="channel-reasoning" aria-describedby="channel-reasoning-hint" ${c.channelReasoningVisible === true ? "checked" : ""}>向聊天渠道显示思考过程</label>
     <p class="hint" id="channel-reasoning-hint">开启后，支持此功能的渠道可以把模型返回的思考过程发给聊天对象。此开关立即保存，网页对话始终可以展开查看。</p>
     <p class="form-error" id="channel-reasoning-error" role="alert"></p></section>`;
-  return `<div class="page-heading"><div><div class="eyebrow">MODEL ROUTING</div><h1>使用配置</h1><p>明确选择每种能力使用的模型。未配置的用途保持关闭。</p></div><div class="heading-actions"><button type="submit" form="bindings-form" class="btn primary" id="save-bindings">${icon("check")}保存配置</button></div></div><div class="info-banner">${icon("info")}选择已启用的模型，保存后从下一次请求开始生效。</div>${sessionSettings}<form id="bindings-form"><div class="bindings-grid"><section class="panel"><div class="panel-header"><h2>工作空间模型</h2><a href="#models" class="btn small link">管理模型 ${icon("arrow")}</a></div><div class="panel-body">${field("chat", "用于鲸鲸的日常对话和会话摘要。")}${field("embedding", "供插件使用的向量模型。当前支持配置与接口测试；检索由插件实现。")}${field("rerank", "供重排序插件使用的模型选择，可留空。")}<details style="margin-top:20px"><summary class="muted">更多模型用途</summary><div style="margin-top:20px">${field("image", "图像生成服务的模型选择。")}${field("stt", "语音识别服务的模型选择。")}${field("tts", "语音合成服务的模型选择。")}<p class="hint" style="margin-top:16px">这里保存模型选择，图像、语音与重排序的具体调用由对应插件实现。</p></div></details></div></section>
+  return `<div class="page-heading"><div><div class="eyebrow">MODEL ROUTING</div><h1>使用配置</h1><p>明确选择每种能力使用的模型。未配置的用途保持关闭。</p></div><div class="heading-actions"><button type="submit" form="bindings-form" class="btn primary" id="save-bindings">${icon("check")}保存配置</button></div></div><div class="info-banner">${icon("info")}选择已启用的模型，保存后从下一次请求开始生效。</div>${sessionSettings}<form id="bindings-form"><div class="bindings-grid"><section class="panel"><div class="panel-header"><h2>工作空间模型</h2><a href="#models" class="btn small link">管理模型 ${icon("arrow")}</a></div><div class="panel-body">${field("chat", "用于鲸鲸的日常对话和会话摘要。")}${field("vision", "供识图插件（看图、图片理解）使用的模型；可复用已启用的对话模型。")}${field("embedding", "供插件使用的向量模型。当前支持配置与接口测试；检索由插件实现。")}${field("rerank", "供重排序插件使用的模型选择，可留空。")}<details style="margin-top:20px"><summary class="muted">更多模型用途</summary><div style="margin-top:20px">${field("image", "图像生成服务的模型选择。")}${field("stt", "语音识别服务的模型选择。")}${field("tts", "语音合成服务的模型选择。")}<p class="hint" style="margin-top:16px">这里保存模型选择，图像、语音与重排序的具体调用由对应插件实现。</p></div></details></div></section>
     <div class="bindings-side">
       <section class="panel"><div class="panel-header"><h2>人格配置</h2></div><div class="panel-body">${personaSettings}${timeSettings}</div></section>
       <section class="panel">
@@ -375,8 +378,10 @@ export function bindBindings(app) {
     markEdited();
     const next = app.configDraft();
     if (selectedPersona) next.activePersona = selectedPersona;
-    for (const key of ["chat", "embedding", "rerank", "image", "stt", "tts"])
+    for (const key of ["chat", "vision", "embedding", "rerank", "image", "stt", "tts"]) {
+      if (key === "vision" && !Object.hasOwn(app.state.config.bindings, key)) continue;
       next.bindings[key] = data.get("binding_" + key) || null;
+    }
     try {
       await app.saveConfig(next, { bindingsOnly: true });
     } catch (error) {

@@ -5,6 +5,7 @@
 import { receiveMessageOnPort, type MessagePort } from "node:worker_threads";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { currentToolCall, inToolCall } from "./tool-caller.ts";
+import { pluginInvocation } from "./plugin-invocation.ts";
 
 type Packet = Record<string, any>;
 type Encoding = "external" | "reply" | "mirror" | "refresh" | "passive";
@@ -190,6 +191,8 @@ export class PluginRPC {
     if (message.type === "request") {
       const caller = currentToolCall();
       if (caller) message.toolCall = caller;
+      const invocation = pluginInvocation.getStore();
+      if (invocation) message.invocation = invocation;
     }
     this.transport.send(message);
   }
@@ -486,7 +489,8 @@ export class PluginRPC {
     // A nested sync wait can dispatch an unrelated request. Always enter the
     // packet's own context, including when it has no calling tool.
     const caller = typeof message.toolCall === "string" ? message.toolCall : undefined;
-    inToolCall(caller, () => this.handleRequest(message));
+    const invocation = typeof message.invocation === "string" ? message.invocation : undefined;
+    pluginInvocation.run(invocation, () => inToolCall(caller, () => this.handleRequest(message)));
   }
   private handleRequest(message: Packet) {
     try {

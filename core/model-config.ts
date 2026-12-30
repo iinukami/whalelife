@@ -17,7 +17,7 @@ import { normalizeProxyURL, proxyAddressError, redactProxyURL } from "./network-
 import { defaultDownloadMode, normalizeDownloadSettings, type DownloadSettings } from "./download-sources.ts";
 import { defaultCallTimeoutMs, validCallTimeout, validCallTimeoutId } from "./plugin-process.ts";
 import { normalizeHibernation, hibernationFromRuntime, hibernationToRuntime, type HibernationSettings } from "./plugin-hibernation.ts";
-import type { ModelConnection } from "./model-connection.ts";
+import type { ModelChoice, ModelConnection } from "./model-connection.ts";
 import type { ModelPreset } from "./plugin-api.ts";
 import { modelContextMetadata } from "./model-context.ts";
 import { isOfficialClaude } from "./claude-compat.ts";
@@ -37,6 +37,7 @@ export const MODEL_TYPES = [
 export type ModelType = (typeof MODEL_TYPES)[number];
 export const MODEL_ROLES = [
   "chat",
+  "vision",
   "embedding",
   "rerank",
   "image",
@@ -44,6 +45,16 @@ export const MODEL_ROLES = [
   "tts",
 ] as const;
 type ModelRole = (typeof MODEL_ROLES)[number];
+/** 用途到模型类型：识图借用对话模型——同一条对话配置可以同时用于对话与识图。 */
+export const MODEL_ROLE_TYPES: Record<ModelRole, ModelType> = {
+  chat: "chat",
+  vision: "chat",
+  embedding: "embedding",
+  rerank: "rerank",
+  image: "image",
+  stt: "stt",
+  tts: "tts",
+};
 export interface ProviderConfig {
   id: string;
   name: string;
@@ -432,6 +443,8 @@ function normalize(config: any, root: string) {
     ? []
     : structuredClone(config.models).map((m: ModelDefinition) => ({
         ...m,
+        // 识图不再是一个独立的模型类型：旧配置里写成 vision 的模型读回为对话模型。
+        ...((m.type as string) === "vision" ? { type: "chat" as ModelType } : {}),
         dimensions: m.dimensions ?? null,
         context_window: m.context_window ?? null,
       }));
@@ -468,6 +481,11 @@ function normalize(config: any, root: string) {
     timeout_seconds: p.timeout_seconds ?? 120,
     proxy_url: p.proxy_url ?? "",
   }));
+  // Legacy callers treat anything except false as enabled. Keep the distinction
+  // between an omitted flag and malformed input for opt-in image routing only.
+  const invalidProviderFlags = new Set(legacy
+    .filter((p: any) => Object.hasOwn(p, "enabled") && typeof p.enabled !== "boolean")
+    .map((p: any) => p.id));
   const bindings: Record<ModelRole, string | null> = Object.fromEntries(
     MODEL_ROLES.map((role) => [role, config.model_bindings?.[role] ?? null]),
   ) as any;
@@ -496,6 +514,7 @@ function normalize(config: any, root: string) {
   }
   return {
     providers,
+    invalidProviderFlags,
     models,
     bindings,
     personas,
@@ -645,7 +664,7 @@ export class ModelConfig {
     if (this.config.channels?.web)
       this.config.channels.web.persona = this.source.activePersona;
   }
-  snapshot() {
+  private refreshFromDisk() {
     const raw = readFileSync(this.file, "utf8");
     if (hash(raw) !== this.revision) {
       this.source = normalize(parseConfig(raw), this.root);
@@ -653,6 +672,9 @@ export class ModelConfig {
       this.apply();
       this.logger.info("模型配置已从磁盘刷新");
     }
+  }
+  snapshot() {
+    this.refreshFromDisk();
     return {
       revision: this.revision,
       openBrowserOnStart: this.source.openBrowserOnStart,
@@ -696,10 +718,7 @@ export class ModelConfig {
       })),
     };
   }
-  /** Backend-only credential access. Browser snapshots deliberately omit this. */
-  connection(selected: string): ModelConnection {
-    id(selected, "模型配置 ID");
-    this.snapshot();
+  private validatedConnection(selected: string) {
     const rawModel = this.source.models.find((m: ModelDefinition) => m.id === selected);
     if (!rawModel) throw new ModelConfigError("模型配置不存在");
     const model = readModel(rawModel);
@@ -710,6 +729,38 @@ export class ModelConfig {
     if (!provider.enabled) throw new ModelConfigError("模型提供商已停用");
     const error = modelConfigurationError(model, provider);
     if (error) throw new ModelConfigError(error);
+    return { model, provider };
+  }
+  visionBinding(): ModelChoice | null {
+    try {
+      // A broken, unrelated model must not invalidate the selected binding.
+      this.refreshFromDisk();
+      const selected = this.source.bindings.vision;
+      if (!selected) return null;
+      id(selected, "模型配置 ID");
+      // An explicit connection keeps its historical first-match behavior.
+      // Following a binding must never choose between competing destinations.
+      if (this.source.models.filter((m: ModelDefinition) => m.id === selected).length !== 1)
+        return null;
+      const { model, provider } = this.validatedConnection(selected);
+      if (this.source.invalidProviderFlags.has(provider.id) ||
+          this.source.providers.filter((p: ProviderConfig) => p.id === provider.id).length !== 1)
+        return null;
+      if (model.type !== "chat" || provider.protocol !== "openai-compatible") return null;
+      return {
+        id: model.id, name: model.name, model: model.model, type: model.type,
+        provider: provider.id, context_window: model.context_window ?? null, callable: true,
+      };
+    } catch {
+      // Do not use a cached binding or fall back to chat when config cannot be verified.
+      return null;
+    }
+  }
+  /** Backend-only credential access. Browser snapshots deliberately omit this. */
+  connection(selected: string): ModelConnection {
+    id(selected, "模型配置 ID");
+    this.snapshot();
+    const { model, provider } = this.validatedConnection(selected);
     return structuredClone({
       id: model.id, name: model.name, model: model.model, type: model.type,
       provider_id: provider.id, provider_name: provider.name, protocol: provider.protocol,
@@ -1324,7 +1375,13 @@ export class ModelConfig {
     const bindings = Object.fromEntries(
       MODEL_ROLES.map((role) => [
         role,
-        validateBinding(input.bindings[role], role),
+        // 请求里没带的用途保留原值：旧页面不认识新用途时不会把它清掉；显式 null 才解除。
+        validateBinding(
+          Object.hasOwn(input.bindings, role)
+            ? input.bindings[role]
+            : (previous.bindings as Record<string, string | null>)[role] ?? null,
+          MODEL_ROLE_TYPES[role],
+        ),
       ]),
     );
     const personas = disk.personas ?? {};

@@ -828,3 +828,47 @@ test("provider timeout covers both a slow probe and an unfinished chat stream", 
     await new Promise<void>((r) => server.close(() => r()));
   }
 });
+
+
+test("识图用途复用对话模型：可同一条配置兼绑，旧页面没带该用途时保留原值，显式 null 才解除", async () => {
+  const f = await fixture();
+  let edit = f.input();
+  edit.bindings.vision = "selected-chat";
+  let saved = await f.manager.save(edit);
+  assert.equal(saved.bindings.chat, "selected-chat");
+  assert.equal(saved.bindings.vision, "selected-chat");
+  // 旧页面（不认识 vision 用途）提交时 bindings 里没有这个键：保留原值，改别的照常保存
+  const legacy = f.input();
+  delete (legacy.bindings as any).vision;
+  legacy.bindings.chat = "first-chat";
+  saved = await f.manager.save(legacy);
+  assert.equal(saved.bindings.vision, "selected-chat");
+  assert.equal(saved.bindings.chat, "first-chat");
+  // 显式 null 才解除
+  edit = f.input();
+  edit.bindings.vision = null;
+  saved = await f.manager.save(edit);
+  assert.equal(saved.bindings.vision, null);
+  // 识图绑到非对话模型被拒绝
+  edit = f.input();
+  edit.bindings.chat = "selected-chat";
+  edit.bindings.vision = "first-chat";
+  edit.models.find((m: any) => m.id === "first-chat").type = "embedding";
+  await assert.rejects(() => f.manager.save(edit), /用途匹配/);
+});
+
+test("旧配置里 type 为 vision 的模型读回为对话模型，识图绑定保留", async () => {
+  const root = await temporaryDirectory("whale-models-");
+  await mkdir(join(root, "config"));
+  const config: any = {
+    providers: [{ id: "cloud", base_url: "https://unused.example/v1", api_key: "k", enabled: true }],
+    models: [{ id: "v", name: "旧识图条目", provider: "cloud", model: "vendor-v", type: "vision", enabled: true, parameters: {} }],
+    model_bindings: { chat: "v", vision: "v" },
+    personas: { whale: { name: "鲸", model: null } },
+  };
+  await writeFile(join(root, "config/config.json"), JSON.stringify(config, null, 2));
+  const manager = new ModelConfig(root, config, new Logger(join(root, "logs")));
+  const s = manager.snapshot();
+  assert.equal(s.models[0].type, "chat");
+  assert.deepEqual([s.bindings.chat, s.bindings.vision], ["v", "v"]);
+});

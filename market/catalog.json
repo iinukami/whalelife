@@ -3257,9 +3257,28 @@
       "dependencies": [],
       "collected": "2026-12-24",
       "stars": 0,
-      "version": "0.1.5",
-      "installation": "https://github.com/BF-amazing-elder/whalelife-console/blob/00420842a2c5d0dcf4a3f73601ac9390d1c9ed95/README.md",
+      "version": "0.1.6",
+      "installation": "https://github.com/BF-amazing-elder/whalelife-console/blob/9f83232681b2c741d416dbfc9642d6f7cd35aad0/README.md",
       "verifiedReleases": [
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.41",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/BF-amazing-elder/whalelife-console/releases/download/v0.1.6/whalelife-console-0.1.6.wlpkg.gz",
+          "sizeBytes": 1298354,
+          "sha256": "e9e1eadee76bc0a5653d6717ad38f3a264eebebdeb5d788f851d4e8540d39da8",
+          "dependencies": {},
+          "runtimePaths": [
+            "desktop/ui-settings.json",
+            "desktop/halcyon-run.log",
+            "desktop/hironagi-err.log",
+            "desktop/shell-relaunch.flag"
+          ],
+          "webView2DataDirs": [
+            "desktop/Halcyon.exe.WebView2"
+          ]
+        },
         {
           "version": "0.1.5",
           "hostRange": "0.1.39",
@@ -3392,13 +3411,23 @@
       "icon": "assets/community-icons/b97f294cfa09cd5e244470de93695529a493056ae8d0570f8f6b7dbbc9d05341.png",
       "author": "SSSSmallSlimeSmile",
       "name": "自诊",
-      "description": "巡检本机插件与服务状态。默认只记录，可选自动重载异常插件，外部服务需手动启动。",
+      "description": "巡检本机插件和服务状态。默认只记录，可设置自动重载名单，仅自动重载名单内的异常插件。",
       "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare",
       "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare/issues",
       "dependencies": [],
       "collected": "2026-12-28",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.2.7",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare/releases/download/v0.2.7/selfcare-0.2.7.wlpkg.gz",
+          "sizeBytes": 63655,
+          "sha256": "0e75222e518cb81d6d98b8d0b80214850b73eb5cefa8ac34a234fe44ba6897f6",
+          "dependencies": {}
+        },
         {
           "version": "0.2.6",
           "hostRange": "0.1.40",
@@ -3410,8 +3439,8 @@
           "dependencies": {}
         }
       ],
-      "version": "0.2.6",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare/blob/639a0b898ece18187d9797fd2b302317c9a23d7c/README.md"
+      "version": "0.2.7",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare/blob/c228408e06698cd1bd09d53660ed8ee3e842820f/README.md"
     },
     {
       "id": "selfcare/loop",
@@ -3428,6 +3457,19 @@
       "stars": 0,
       "verifiedReleases": [
         {
+          "version": "0.1.7",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop/releases/download/v0.1.7/selfcare-loop-0.1.7.wlpkg.gz",
+          "sizeBytes": 43602,
+          "sha256": "5482e7feee6ee65e75d6dfe37994781d0f59df55b0e4ade83d8e333211534e20",
+          "dependencies": {
+            "selfcare": "0.2.7"
+          },
+          "parentCompatibility": "minimum"
+        },
+        {
           "version": "0.1.6",
           "hostRange": "0.1.40",
           "platform": "win32",
@@ -3441,8 +3483,8 @@
           "parentCompatibility": "minimum"
         }
       ],
-      "version": "0.1.6",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop/blob/d790c43564825989d4cd91ef6d595b290c43355e/README.md"
+      "version": "0.1.7",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop/blob/5654ec41037b1ee5dc412ecfc5d7fbff44bff3d2/README.md"
     },
     {
       "id": "selfcare/wake",
@@ -3459,6 +3501,19 @@
       "stars": 0,
       "verifiedReleases": [
         {
+          "version": "0.2.8",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake/releases/download/v0.2.8/selfcare-wake-0.2.8.wlpkg.gz",
+          "sizeBytes": 56241,
+          "sha256": "31bb97c75715f3da525b82c31a9e1b5d7f7fa6642ca221d13922e0807eabb829",
+          "dependencies": {
+            "selfcare": "0.2.7"
+          },
+          "parentCompatibility": "minimum"
+        },
+        {
           "version": "0.2.7",
           "hostRange": "0.1.40",
           "platform": "win32",
@@ -3472,8 +3527,8 @@
           "parentCompatibility": "minimum"
         }
       ],
-      "version": "0.2.7",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake/blob/0cc6d08d58b2f9b589e2a4a481fb8e2b14dc3441/README.md"
+      "version": "0.2.8",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake/blob/38decaa9cc5476feb889d247b5f2397a6f96f411/README.md"
     },
     {
       "id": "buddy-credits",
@@ -3503,17 +3558,47 @@
     {
       "id": "whale-call",
       "icon": "assets/community-icons/5698e53869dd70c73af013a1dda14700f2179af3a34abf2797c9c01d5b25450e.png",
-      "version": "0.19.2",
+      "version": "0.20.0",
       "name": "鲸语 · WhaleCall",
       "author": "xueheyezi",
       "description": "通过浏览器或手机 PWA 和人格实时语音通话，可绑定音色、衔接聊天记忆。默认关闭，需自备豆包实时语音 API 密钥，使用可能产生费用。",
       "repository": "https://github.com/xueheyezi/whalelife-plugin-whale-call",
-      "installation": "https://github.com/xueheyezi/whalelife-plugin-whale-call/blob/b0306685d168e8da80949a61a24c83b0d3f6bbae/README.md",
+      "installation": "https://github.com/xueheyezi/whalelife-plugin-whale-call/blob/6f074c35d7e39ecea5f4e937ea171089a65b8653/README.md",
       "feedback": "https://github.com/xueheyezi/whalelife-plugin-whale-call/issues",
       "dependencies": [],
       "collected": "2026-12-29",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.20.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-whale-call/releases/download/v0.20.0/whale-call-0.20.0.wlpkg.gz",
+          "sizeBytes": 1710460,
+          "sha256": "1ba3e93c4afd902a422525bf7db12ca825bbd386bebff2c5bcaac29d916b6ddd",
+          "dependencies": {}
+        },
+        {
+          "version": "0.20.0",
+          "hostRange": "0.1.40",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-whale-call/releases/download/v0.20.0/whale-call-0.20.0.wlpkg.gz",
+          "sizeBytes": 1710460,
+          "sha256": "1ba3e93c4afd902a422525bf7db12ca825bbd386bebff2c5bcaac29d916b6ddd",
+          "dependencies": {}
+        },
+        {
+          "version": "0.20.0",
+          "hostRange": "0.1.40",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-whale-call/releases/download/v0.20.0/whale-call-0.20.0.wlpkg.gz",
+          "sizeBytes": 1710460,
+          "sha256": "1ba3e93c4afd902a422525bf7db12ca825bbd386bebff2c5bcaac29d916b6ddd",
+          "dependencies": {}
+        },
         {
           "version": "0.19.2",
           "hostRange": "0.1.40",
@@ -3545,6 +3630,331 @@
           "dependencies": {}
         }
       ]
+    },
+    {
+      "id": "people-book",
+      "name": "身边人",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "记录称呼、关系、喜好、生日和约定，支持搜索、近期提醒与 JSON 导入导出。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-people-book",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-people-book/blob/d2a6f137ae18b690bdc890d62b5f537ceb5bfafb/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-people-book/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-people-book/releases/download/v0.1.0/people-book-0.1.0.wlpkg.gz",
+          "sizeBytes": 38796,
+          "sha256": "6bc1111dd414370cbd7058599e33ac6bd3fb8fd5c4a6a6f8cd25998871413757",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "memory-migrator",
+      "name": "迁忆",
+      "version": "0.1.1",
+      "author": "gfdcgjiy",
+      "description": "导入角色卡、LivingMemory、JSON、JSONL 和 Markdown 等格式的人格或记忆。可检索本地档案、按批次撤回，也可选择将记忆加入对话。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-memory-migrator",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-memory-migrator/blob/2f2cc30163601645ef367cd2cea8e1641c9a430f/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-memory-migrator/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.1",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-memory-migrator/releases/download/v0.1.1/memory-migrator-0.1.1.wlpkg.gz",
+          "sizeBytes": 61560,
+          "sha256": "333d3e63b2c9135000c1fe30e0ef4e2678d9ef7711373aab57ead291e42584dd",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "pocket",
+      "name": "口袋",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "收藏链接和文字，可抓取网页正文快照。支持标签、搜索和待看列表，收藏保存在本机。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-pocket",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-pocket/blob/df8073d326351a9785d2c30f2143ebf3268c8373/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-pocket/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-pocket/releases/download/v0.1.0/pocket-0.1.0.wlpkg.gz",
+          "sizeBytes": 44855,
+          "sha256": "53088b237901d88fa0efb4531cb29f27f42ce98a7bf3c62074c45b490c44dbfd",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "flashcards",
+      "name": "卡盒",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "用卡片整理错题，按间隔安排复习。支持聊天抽问、复习统计和本地 JSON 导入导出。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-flashcards",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-flashcards/blob/b03656f51d98142885c427b6e562b09ca94d539a/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-flashcards/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-flashcards/releases/download/v0.1.0/flashcards-0.1.0.wlpkg.gz",
+          "sizeBytes": 39999,
+          "sha256": "00cb21d6a00eace6531067b38ff59378df3bc18a96dcfd30fac647ba73c26abf",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "todo-board",
+      "name": "待办板",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "在聊天中记录待办、负责人、截止日期和重复任务。支持看板筛选、复盘与 JSON 导入导出。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-todo-board",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-todo-board/blob/58b0f9215aadd39d8cc3a027c990209f09f7c1d0/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-todo-board/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-todo-board/releases/download/v0.1.0/todo-board-0.1.0.wlpkg.gz",
+          "sizeBytes": 34145,
+          "sha256": "7e35c8923136bb3a7f7e7dfb16ff9f299f6f3d9e93c75e986bc0466a574c88d0",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "expense-ledger",
+      "name": "小账房",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "用聊天记录收支、统计月度账目、设置分类预算和管理 AA 分账。只在本地记账，无需银行或支付账号。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-expense-ledger",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-expense-ledger/blob/2aa653e3a49f69315b1e0d2febf7d55d934ca08a/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-expense-ledger/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-expense-ledger/releases/download/v0.1.0/expense-ledger-0.1.0.wlpkg.gz",
+          "sizeBytes": 39166,
+          "sha256": "32bc285c0012d7cb0da1b490fa77e8cb5c98192168a9132b30d6546d7076b57b",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "storage-room",
+      "name": "杂物间",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "记录物品位置、保修期限和借用人，按标签或文字查找。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-storage-room",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-storage-room/blob/885bfe43b993e4e864a999ced172bb768aea4139/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-storage-room/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-storage-room/releases/download/v0.1.0/storage-room-0.1.0.wlpkg.gz",
+          "sizeBytes": 24547,
+          "sha256": "8cfe493cafdaa3a30e12ed01f29f0cf3dcdf89aa2fc12636c4d6e52b32def439",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "calendar-bridge",
+      "name": "日历桥",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "导入 .ics 课表、考试和日程，按日期或关键词查询，支持导出 .ics。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-calendar-bridge",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-calendar-bridge/blob/078957d1dac2bc4784c1ab0576380e7cbf9e7c0a/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-calendar-bridge/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-calendar-bridge/releases/download/v0.1.0/calendar-bridge-0.1.0.wlpkg.gz",
+          "sizeBytes": 24798,
+          "sha256": "82cf8268b4930c060000b657456e46bbb4841069feeefb840282a0a87a3e60bc",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "watchtower",
+      "name": "瞭望台",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "监视公开 RSS、Atom、GitHub Release 和网页文字变化，将新条目集中到本机收件箱。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-watchtower",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-watchtower/blob/532034c05abe13bdd584131f64ddaa9f4229e3a7/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-watchtower/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-watchtower/releases/download/v0.1.0/watchtower-0.1.0.wlpkg.gz",
+          "sizeBytes": 31625,
+          "sha256": "0912f160dc3f59e46120ab1cb023d79e7cf0fbc701ad5dcd0520b83b8d0d21cb",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "escort",
+      "name": "护航",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "查看 CPU、内存和 NVIDIA 显卡及显存占用，按自定阈值提示当前是否适合运行重任务。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-escort",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-escort/blob/a3c9e9226bb583ad9c0aae7fbfef63535fbe617b/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-escort/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-escort/releases/download/v0.1.0/escort-0.1.0.wlpkg.gz",
+          "sizeBytes": 23601,
+          "sha256": "3545c983dbcb861f0825f1b33648240b3e7480c244eaa43a55a0b3895ed32ae1",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "desk",
+      "name": "书桌",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "在本机索引 TXT、Markdown、DOCX、EPUB 和简单 PDF。全文检索结果附带文件和段落或页码引用。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-desk",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-desk/blob/80a856d9c8f6de5b5a3ab3d80bb41a8666250579/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-desk/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-desk/releases/download/v0.1.0/desk-0.1.0.wlpkg.gz",
+          "sizeBytes": 27568,
+          "sha256": "4355bc9ba5d4dd1f7c7d4793f58ea0da485aee5fe6fcd1a8b6ad187fbd88211c",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "dock",
+      "name": "鱼塘码头",
+      "version": "0.1.0",
+      "author": "gfdcgjiy",
+      "description": "通过本机共享目录，在同一台电脑的多个 WhaleLife 实例间按地址发送文字、链接、任务和文件。",
+      "repository": "https://github.com/gfdcgjiy/whalelife-plugin-dock",
+      "installation": "https://github.com/gfdcgjiy/whalelife-plugin-dock/blob/bda753d79c77669985f56620b34d81f215258a12/README.md",
+      "feedback": "https://github.com/gfdcgjiy/whalelife-plugin-dock/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/gfdcgjiy/whalelife-plugin-dock/releases/download/v0.1.0/dock-0.1.0.wlpkg.gz",
+          "sizeBytes": 25978,
+          "sha256": "4328a1b53cabbc8e09278d269f2d41d96504fa74d1f0aa6d5fda4d9116dd28b7",
+          "dependencies": {}
+        }
+      ]
+    },
+    {
+      "id": "hands",
+      "author": "SSSSmallSlimeSmile",
+      "name": "手",
+      "description": "高权限工具，可列目录、读写文件、执行 PowerShell 命令和 Node.js 脚本。目录限制只约束文件路径和工作目录，命令以当前用户权限运行。",
+      "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands",
+      "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands/issues",
+      "dependencies": [],
+      "collected": "2026-12-30",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.2.14",
+          "hostRange": "0.1.42",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands/releases/download/v0.2.14/hands-0.2.14.wlpkg.gz",
+          "sizeBytes": 46362,
+          "sha256": "ff8548ca1d830a01b4994b7ad5309b11b9d765df34145a2577d7155aa22b66e1",
+          "dependencies": {}
+        }
+      ],
+      "version": "0.2.14",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands/blob/dc039509eb1782be951ab8ce1aba1921dd2b3f17/README.md"
     }
   ]
 }

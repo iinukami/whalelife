@@ -3,6 +3,8 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
+import { pluginInvocation } from "./plugin-invocation.ts";
 import { validPluginId } from "./plugin-state.ts";
 import type { PluginProcess } from "./plugin-process.ts";
 
@@ -49,6 +51,26 @@ export function pluginHibernationDeclaration(value: unknown): HibernationDeclara
   if (idleMinutes !== undefined) declaration.idleMinutes = idleMinutes as number;
   if (idleSeconds !== undefined) declaration.idleSeconds = idleSeconds as number;
   return declaration;
+}
+
+/**
+ * 插件清单顶层的 hibernationUses：声明会调用的「服务.方法」（如 "llm.chat"）。
+ * 只影响休眠资格（是否把插件固定为常驻），不增加调用权限；放不放行由宿主的方法表定。
+ * 放顶层、不放进 hibernation 里：旧宿主会忽略不认识的顶层字段，不会因此加载失败。
+ */
+export function pluginHibernationUses(value: unknown): Record<string, string[]> {
+  if (value === undefined) return {};
+  if (!Array.isArray(value) || value.length > 16 || value.some(entry => typeof entry !== "string"))
+    throw Error("hibernationUses 必须是「服务.方法」字符串数组（最多 16 项）");
+  const result: Record<string, string[]> = {};
+  for (const entry of value as string[]) {
+    const match = /^([A-Za-z][A-Za-z0-9_-]*)\.([A-Za-z][A-Za-z0-9_]*)$/.exec(entry.trim());
+    if (!match) throw Error(`hibernationUses 项 ${JSON.stringify(entry)} 须为「服务.方法」`);
+    const [, service, method] = match;
+    result[service] ??= [];
+    if (!result[service].includes(method)) result[service].push(method);
+  }
+  return result;
 }
 
 /**
@@ -291,6 +313,9 @@ export class PluginHibernation {
   private transition?: Promise<void>;
   private rebound = 0;
   private calls = 0;
+  private readonly handlers = new Set<string>();
+  private wakeCount = 0;
+  private uses = 0;
   private activity = 0;
   private lastUsed = Date.now();
 
@@ -304,6 +329,22 @@ export class PluginHibernation {
   startupAction() {
     if (this.stage !== "running") this.pin("初始化包含写入或外部动作");
   }
+  /**
+   * 模型调用（llm.chat）的入口判定，适用于新旧清单。
+   * 只放行本插件仍在处理的入口派生的调用。初始化任务与其他请求并发时不能借用它们的身份。
+   * 请求之外（初始化、它起的异步任务、定时器）：
+   *   首次启动（还没睡过）→ pin「初始化包含写入或外部动作」，整只插件保持常驻（不再醒来重调）；
+   *   唤醒之后 → 在请求发出前拦下（每次醒来重跑初始化都会多花一笔钱）。
+   */
+  declareUse() {
+    const id = pluginInvocation.getStore();
+    if (id && this.handlers.has(id)) return;
+    if (this.wakeCount === 0) { this.pin("初始化包含写入或外部动作"); return; }
+    throw Error("唤醒时插件在请求之外调用了模型（初始化？），已拦下、未发出请求");
+  }
+  /** 模型调用在途时不睡，结束后重新计时。 */
+  beginUse() { ++this.uses; ++this.activity; }
+  endUse() { if (this.uses > 0) --this.uses; this.lastUsed = Date.now(); }
   pin(reason: string) {
     if (this.stage === "sleeping-pending" || this.stage === "sleeping") throw Error("插件正在休眠");
     const first = this.pinned === undefined;
@@ -382,7 +423,14 @@ export class PluginHibernation {
         if (!this.host.valid()) throw pluginStopped();
         const handler = this.entries[index].handler;
         if (!handler) throw Error("插件入口已失效");
-        return await handler(...args);
+        // Old plugins may first acquire llm inside this handler. Their manifest
+        // determines residency, not whether the handler has a live identity.
+        // Allocate only after wake. The import/apply chain must never inherit
+        // the waiting caller, and work left behind after return must expire.
+        const id = randomUUID();
+        this.handlers.add(id);
+        try { return await pluginInvocation.run(id, handler, ...args); }
+        finally { this.handlers.delete(id); }
       } finally {
         this.lastUsed = Date.now();
         --this.calls;
@@ -437,7 +485,7 @@ export class PluginHibernation {
 
   async collect(now: number, allowed: () => boolean, idleMs: number) {
     const execution = this.host.execution();
-    if (!execution || this.stage !== "running" || this.checking || this.reason || this.calls ||
+    if (!execution || this.stage !== "running" || this.checking || this.reason || this.calls || this.uses ||
         now - this.lastUsed < idleMs || !allowed() || !this.host.valid()) return;
     const activity = this.activity;
     this.checking = true;
@@ -470,9 +518,11 @@ export class PluginHibernation {
   private async wake() {
     try {
       this.rebound = 0;
+      ++this.wakeCount;
       await this.host.start();
       if (!this.host.valid()) throw pluginStopped();
-      if (this.pinned || this.rebound !== this.entries.length) throw Error("唤醒时插件入口不一致，请重新加载插件");
+      if (this.pinned || this.rebound !== this.entries.length)
+        throw Error("唤醒时插件入口不一致，请重新加载插件" + (this.pinned ? "（" + this.pinned + "）" : ""));
       this.started();
     } catch (error) {
       if (this.host.valid()) this.host.fault(error instanceof Error ? error : Error(String(error)));
