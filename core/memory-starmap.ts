@@ -1033,6 +1033,11 @@ export class MemoryStarmap {
       // Merge only the target space into the latest state inside the shared write queue.
       // A full state/settings writeback would clobber concurrent /api/memory/settings
       // saves (recall settings or other spaces) and a snapshot rollback would undo them.
+      // Ensure session metadata exists before entering the queue, as engine.update does.
+      for (const sid of target.sessionIds) {
+        if (!(await this.memory.sessionMeta(sid)))
+          await this.memory.saveSessionMeta(sid, {});
+      }
       return this.memory.serial(async () => {
         await this.guard();
         const spaces = await this.engine.spaceData();
