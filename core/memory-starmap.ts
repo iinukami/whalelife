@@ -842,6 +842,20 @@ export class MemoryStarmap {
   private stateFile(session: string) {
     return join(this.memory.root, "sessions", session, "knowledge", "state.json");
   }
+  /** Apply one space membership delta to the latest state; caller must hold memory.serial. */
+  private async setSpaceMembership(session: string, spaceId: string, joined: boolean): Promise<boolean> {
+    const s = await this.engine.state(session);
+    const before: string[] = s.memberships || [];
+    const next = new Set(before);
+    if (joined) next.add(spaceId);
+    else next.delete(spaceId);
+    if (next.size === before.length && before.every((item) => next.has(item))) return false;
+    s.memberships = [...next];
+    const file = this.stateFile(session);
+    await mkdir(dirname(file), { recursive: true });
+    await atomic(file, JSON.stringify(s, null, 2));
+    return true;
+  }
 
   private take(input: any, tab: string) {
     const ticket = this.pending.get(tab);
@@ -1016,32 +1030,36 @@ export class MemoryStarmap {
       return { applied: 1, sharedRefsAffected: 1, appliedRefs: [ref], failedRefs: [] };
     }
     if (action === "join" || action === "leave") {
-      const snapshots = new Map<string, string | null>();
-      for (const sid of target.sessionIds) {
-        snapshots.set(sid, await readFile(this.stateFile(sid), "utf8").catch((e: any) =>
-          e?.code === "ENOENT" ? null : Promise.reject(e)));
-      }
-      const applied: string[] = [];
-      try {
-        for (const sid of target.sessionIds) {
-          const s = await this.engine.state(sid);
-          const memberships = new Set(s.memberships || []);
-          if (action === "join") memberships.add(target.spaceId);
-          else memberships.delete(target.spaceId);
-          await this.engine.settings(sid, { enabled: s.settings.enabled, half_life_days: s.settings.half_life_days, recall_tokens: s.settings.recall_tokens }, [...memberships]);
-          applied.push(sid);
-        }
-        return { applied: applied.length, membershipsAffected: applied.length, appliedSessions: applied, failedSessions: [], atomic: true };
-      } catch (e: any) {
-        await this.memory.serial(async () => {
-          for (const sid of applied) {
-            const snap = snapshots.get(sid) ?? null;
-            if (snap === null) await unlink(this.stateFile(sid)).catch(() => {});
-            else await atomic(this.stateFile(sid), snap);
+      // Merge only the target space into the latest state inside the shared write queue.
+      // A full state/settings writeback would clobber concurrent /api/memory/settings
+      // saves (recall settings or other spaces) and a snapshot rollback would undo them.
+      return this.memory.serial(async () => {
+        await this.guard();
+        const spaces = await this.engine.spaceData();
+        if (!spaces.spaces.some((space: any) => space.id === target.spaceId))
+          throw Error("共享空间不存在");
+        const changed: string[] = [];
+        try {
+          for (const sid of target.sessionIds) {
+            if (await this.setSpaceMembership(sid, target.spaceId, action === "join"))
+              changed.push(sid);
           }
-        });
-        throw Object.assign(Error(`成员变更未全部生效，已回滚：${e.message}`), { status: 409, retryable: true });
-      }
+          return {
+            applied: target.sessionIds.length,
+            membershipsAffected: target.sessionIds.length,
+            appliedSessions: [...target.sessionIds],
+            failedSessions: [],
+            atomic: true,
+          };
+        } catch (e: any) {
+          // Undo only this batch's target-space change; concurrent edits stay intact.
+          for (const sid of changed) {
+            try { await this.setSpaceMembership(sid, target.spaceId, action !== "join"); }
+            catch { /* Continue rolling back the remaining sessions in this batch. */ }
+          }
+          throw Object.assign(Error(`成员变更未全部生效，已回滚：${e?.message || e}`), { status: 409, retryable: true });
+        }
+      });
     }
     if (action === "revise") {
       await this.engine.revise(target.session, target.record, target.text);
