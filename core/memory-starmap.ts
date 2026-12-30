@@ -1038,6 +1038,7 @@ export class MemoryStarmap {
         if (!(await this.memory.sessionMeta(sid)))
           await this.memory.saveSessionMeta(sid, {});
       }
+      const sessionNames = await this.memory.listSessionMeta().catch(() => ({}));
       return this.memory.serial(async () => {
         await this.guard();
         const spaces = await this.engine.spaceData();
@@ -1058,9 +1059,35 @@ export class MemoryStarmap {
           };
         } catch (e: any) {
           // Undo only this batch's target-space change; concurrent edits stay intact.
+          const failedRollback: string[] = [];
           for (const sid of changed) {
             try { await this.setSpaceMembership(sid, target.spaceId, action !== "join"); }
-            catch { /* Continue rolling back the remaining sessions in this batch. */ }
+            catch { failedRollback.push(sid); }
+          }
+          // Only report a completed rollback after the on-disk state is confirmed.
+          const desired = action !== "join";
+          const unconfirmed: string[] = [];
+          for (const sid of changed) {
+            try {
+              const s = await this.engine.state(sid);
+              if (((s.memberships || []).includes(target.spaceId)) !== desired)
+                unconfirmed.push(sid);
+            } catch { unconfirmed.push(sid); }
+          }
+          const uncertain = [...new Set([...failedRollback, ...unconfirmed])];
+          if (uncertain.length) {
+            const label = (sid: string) => {
+              const name = (sessionNames as any)[sid]?.name;
+              return name ? `${sid}（${name}）` : sid;
+            };
+            const list = uncertain.map(label).join("、");
+            const remedy = action === "join"
+              ? "请先在星图中重新预览确认让这些会话退出该空间，确认权限撤销后再重试本次加入"
+              : "请先在星图中重新预览确认让这些会话重新加入该空间，确认成员状态恢复后再重试本次退出";
+            throw Object.assign(
+              Error(`成员变更未全部生效，回滚未完成，状态待核对：${e?.message || e}。请核对${list}在该共享空间的成员状态；${remedy}`),
+              { status: 409, retryable: true, failedRollback, unconfirmedSessions: uncertain },
+            );
           }
           throw Object.assign(Error(`成员变更未全部生效，已回滚：${e?.message || e}`), { status: 409, retryable: true });
         }
