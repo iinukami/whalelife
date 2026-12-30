@@ -177,6 +177,102 @@ async function bindComposer(page: Awaited<ReturnType<typeof chatPage>>) {
   };
 }
 
+test("同一聊天页刷新保留原输入框与提交事件，只有手动提交才发一次", async () => {
+  const views = await import(new URL("../core/ui/views.js", import.meta.url).href);
+  const { app, input, emit } = await chatPage();
+  Object.assign(app.state, {
+    chatBusy: false, status: { persona: "a", personaName: "甲" },
+    config: { personas: [{ id: "a" }, { id: "b" }], models: [{ id: "m" }, { id: "n" }], bindings: { chat: "m" } },
+  });
+  const target = (html: string) => {
+    const match = html.match(/data-chat-target="([^"]+)"/);
+    assert.ok(match);
+    return match[1];
+  };
+  const form: any = {
+    dataset: { chatTarget: target(views.renderChat(app)) },
+    querySelector: (selector: string) => selector === "#chat-input" ? input : null,
+    requestSubmit() { this.onsubmit({ preventDefault() {} }); },
+  };
+  const updates: string[] = [];
+  const template = {
+    innerHTML: "",
+    content: { querySelector: (sel: string) => sel === "#chat-form"
+      ? { dataset: { chatTarget: target(template.innerHTML) } } : { placeholder: "新提示" } },
+  };
+  app.content = {
+    ownerDocument: { createElement: () => template },
+    querySelector: (sel: string) => sel === "#chat-form" ? form : sel === "#chat-input" ? input :
+      { replaceWith() { updates.push(sel); } },
+  };
+  const previous = (globalThis as any).document;
+  try {
+    (globalThis as any).document = app.content;
+    app.refreshSessionContext = () => {};
+    views.bindChat(app);
+    const submit = form.onsubmit;
+    const refresh = () => views.refreshChat(app, views.renderChat(app));
+    input.value = "未完成的输入";
+    // 尚未收到 input 事件，不能用状态中的旧草稿回填。
+    assert.equal(refresh(), true);
+    assert.equal(input.value, "未完成的输入");
+    input.oninput();
+    assert.equal(refresh(), true);
+    assert.ok(updates.includes(".chat-header"));
+    assert.equal(form.onsubmit, submit);
+    assert.equal(app.chatWS.sent.length, 0);
+    input.onkeydown({ key: "Enter", isComposing: true });
+    assert.equal(app.chatWS.sent.length, 0);
+    form.requestSubmit();
+    assert.equal(refresh(), true);
+    assert.equal(input.value, "");
+    form.requestSubmit();
+    assert.equal(app.chatWS.sent.length, 1);
+    assert.equal(app.chatWS.sent[0].text, "未完成的输入");
+    assert.equal(app.chatWS.sent[0].session, "s");
+
+    // 明确拒收后的回填仍在焦点中，长按回车不能把它再发出去。
+    emit({ type: "error", entered: false, error: "拒收", clientMessageId: app.chatWS.sent[0].clientMessageId });
+    assert.equal(input.value, "未完成的输入");
+    input.onkeydown({ key: "Enter", repeat: true, preventDefault() {} });
+    assert.equal(app.chatWS.sent.length, 1);
+
+    // 旧窗口操作不能转到另一个发送目标。
+    app.state.session = "other";
+    assert.equal(refresh(), false);
+    form.requestSubmit();
+    app.state.session = "s";
+    app.state.status.persona = "b";
+    assert.equal(refresh(), false);
+    app.state.status.persona = "a";
+    app.state.config.bindings.chat = "n";
+    assert.equal(refresh(), false);
+    assert.equal(app.chatWS.sent.length, 1);
+  } finally {
+    (globalThis as any).document = previous;
+  }
+});
+
+test("回复先于切页历史完成时不撤掉新消息，只补一次刷新，不重发", async () => {
+  const { app, send, emit, input } = await chatPage();
+  app.state.chatBusy = false;
+  app.syncing = true;
+  const refreshing = app.syncSession({ id: "s" }, { adopt: true });
+  const sent = send("速答");
+  app.state.messages.push({ role: "assistant", text: "收到" });
+  emit({ type: "done", clientMessageId: sent.clientMessageId, session: "s" });
+  input.value = "下一条";
+  app.editChatDraft(input.value);
+  await refreshing;
+  assert.deepEqual(app.state.messages.map((m: any) => m.text), ["速答", "收到"]);
+  assert.equal(app.syncCount, 0);
+  app.finishViewSync();
+  app.finishViewSync();
+  assert.equal(app.syncCount, 1);
+  assert.equal(input.value, "下一条");
+  assert.equal(app.chatWS.sent.length, 1);
+});
+
 test("其他窗口切换后拒收的原文只在原会话回填，刷新后可手动取回且不覆盖新输入", async () => {
   const storage = new Map<string, string>();
   const page = await chatPage(storage);

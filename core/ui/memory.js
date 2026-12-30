@@ -4,6 +4,7 @@
  */
 import { api, escapeHTML as e, viewedSession, sessionName } from "./api.js";
 import { icon } from "./icons.js";
+import { invalidateRestoredPersonas } from "./personas.js";
 import { renderContextPanel, bindContextSettings, DEFAULT_DIARY_LIMIT } from "./context.js";
 import { mountStarmap } from "./starmap.js";
 const bytes = (n) =>
@@ -781,6 +782,7 @@ export function bindMemory(app) {
             const value = await api("/api/memory/restore", {
               id: b.dataset.restore,
             });
+            invalidateRestoredPersonas(s);
             s.memoryFactsDraft = undefined;
             delete s.memoryFactsSaving;
             s.localFactsDrafts = Object.create(null);

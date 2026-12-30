@@ -1202,6 +1202,144 @@
       ],
       "verifiedReleases": [
         {
+          "version": "0.5.3",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {
+            "qq": "0.22.0"
+          },
+          "sourceCommit": "4d4927eeb22804de2d6891bbd5e626fb4b81d592",
+          "delivery": "github-release",
+          "verification": "market/official-builds.md",
+          "bundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "conditionalBundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "sha256": "598ccc985e9f6cd28f035ac01f79fc95b20df1d2e409e65a0b2241157b9867d8",
+          "fileCount": 136,
+          "sizeBytes": 8890385,
+          "inventorySha256": "8f2a133f9164acab4c917ef4b9615b2a865e90e828de197dca9de74af6c18120",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-qzone/releases/download/v0.5.3/qzone-0.5.3-win32-x64.wlpkg.gz"
+        },
+        {
+          "version": "0.5.3",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {
+            "qq": "0.22.0"
+          },
+          "sourceCommit": "4d4927eeb22804de2d6891bbd5e626fb4b81d592",
+          "delivery": "inventory",
+          "verification": "market/official-builds.md",
+          "bundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "conditionalBundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "recognitionOnly": true,
+          "sha256": "8f2a133f9164acab4c917ef4b9615b2a865e90e828de197dca9de74af6c18120",
+          "fileCount": 136,
+          "sizeBytes": 18311,
+          "inventoryPath": "market/inventories/8f2a133f9164acab4c917ef4b9615b2a865e90e828de197dca9de74af6c18120.json"
+        },
+        {
+          "version": "0.5.3",
+          "hostRange": "0.1.3",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {
+            "qq": "0.22.0"
+          },
+          "sourceCommit": "4d4927eeb22804de2d6891bbd5e626fb4b81d592",
+          "delivery": "github-release",
+          "verification": "market/official-builds.md",
+          "bundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "conditionalBundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "sha256": "3cf114e47486d9125c8edf08c5b02ee495cd30a928050e0085063e8c85231c1c",
+          "fileCount": 150,
+          "sizeBytes": 17126019,
+          "inventorySha256": "24836eb33d827e6711bf61e3f55520d3ef604d823ddbc8856e3918e5715d0313",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-qzone/releases/download/v0.5.3/qzone-0.5.3-linux-x64.wlpkg.gz"
+        },
+        {
+          "version": "0.5.3",
+          "hostRange": "0.1.3",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {
+            "qq": "0.22.0"
+          },
+          "sourceCommit": "4d4927eeb22804de2d6891bbd5e626fb4b81d592",
+          "delivery": "inventory",
+          "verification": "market/official-builds.md",
+          "bundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "conditionalBundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "recognitionOnly": true,
+          "sha256": "24836eb33d827e6711bf61e3f55520d3ef604d823ddbc8856e3918e5715d0313",
+          "fileCount": 150,
+          "sizeBytes": 20545,
+          "inventoryPath": "market/inventories/24836eb33d827e6711bf61e3f55520d3ef604d823ddbc8856e3918e5715d0313.json"
+        },
+        {
+          "version": "0.5.3",
+          "hostRange": "0.1.3",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {
+            "qq": "0.22.0"
+          },
+          "sourceCommit": "4d4927eeb22804de2d6891bbd5e626fb4b81d592",
+          "delivery": "github-release",
+          "verification": "market/official-builds.md",
+          "bundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "conditionalBundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "sha256": "2c5b29c68c1d70c995ffe2a9f886af29a7881b4dfb41ba39c5f1994020f56581",
+          "fileCount": 150,
+          "sizeBytes": 17632034,
+          "inventorySha256": "e4136e1edfc9ef791f410a1475705e411e19f6c4237feb2d0b17d38a435e9c30",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-qzone/releases/download/v0.5.3/qzone-0.5.3-linux-arm64.wlpkg.gz"
+        },
+        {
+          "version": "0.5.3",
+          "hostRange": "0.1.3",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {
+            "qq": "0.22.0"
+          },
+          "sourceCommit": "4d4927eeb22804de2d6891bbd5e626fb4b81d592",
+          "delivery": "inventory",
+          "verification": "market/official-builds.md",
+          "bundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "conditionalBundledPluginIds": [
+            "qq/qzone/gallery"
+          ],
+          "recognitionOnly": true,
+          "sha256": "e4136e1edfc9ef791f410a1475705e411e19f6c4237feb2d0b17d38a435e9c30",
+          "fileCount": 150,
+          "sizeBytes": 20593,
+          "inventoryPath": "market/inventories/e4136e1edfc9ef791f410a1475705e411e19f6c4237feb2d0b17d38a435e9c30.json"
+        },
+        {
           "version": "0.5.2",
           "hostRange": "0.1.0",
           "platform": "win32",
@@ -1444,6 +1582,126 @@
       "parentId": null,
       "requiredPlugins": [],
       "verifiedReleases": [
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "github-release",
+          "verification": "market/official-builds.md",
+          "sha256": "5f0b2bef9705e3d7adbfe9b331575d87746245d441cb4e98c9780f4f5dbcfa8e",
+          "fileCount": 382,
+          "sizeBytes": 9374333,
+          "inventorySha256": "0839a6babfb2147a17bbf826e4530ac3868e7dbfe5fb0170600d30429047d4ad",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-gallery/releases/download/v0.1.6/gallery-0.1.6-win32-x64.wlpkg.gz"
+        },
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "inventory",
+          "verification": "market/official-builds.md",
+          "recognitionOnly": true,
+          "sha256": "0839a6babfb2147a17bbf826e4530ac3868e7dbfe5fb0170600d30429047d4ad",
+          "fileCount": 382,
+          "sizeBytes": 53476,
+          "inventoryPath": "market/inventories/0839a6babfb2147a17bbf826e4530ac3868e7dbfe5fb0170600d30429047d4ad.json"
+        },
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "darwin",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "github-release",
+          "verification": "market/official-builds.md",
+          "sha256": "06f8c7ecda359512e66a7f33f09411e8ef07477598c2772dbdbf799364dc5049",
+          "fileCount": 385,
+          "sizeBytes": 9245201,
+          "inventorySha256": "5d31c3fccc7e26aec448c2f46535050b84fb09676869c9d4565ccdd8cee33269",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-gallery/releases/download/v0.1.6/gallery-0.1.6-darwin-arm64.wlpkg.gz"
+        },
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "darwin",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "inventory",
+          "verification": "market/official-builds.md",
+          "recognitionOnly": true,
+          "sha256": "5d31c3fccc7e26aec448c2f46535050b84fb09676869c9d4565ccdd8cee33269",
+          "fileCount": 385,
+          "sizeBytes": 54007,
+          "inventoryPath": "market/inventories/5d31c3fccc7e26aec448c2f46535050b84fb09676869c9d4565ccdd8cee33269.json"
+        },
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "github-release",
+          "verification": "market/official-builds.md",
+          "sha256": "b15f501d4c476bfd0073e524b0257dc8deed775063e63f2559080762d50719bb",
+          "fileCount": 396,
+          "sizeBytes": 17610228,
+          "inventorySha256": "dbe7a60952cd23cc3d5fb0474c659a339ef7218b99bbf3d7d98a493a1eeb6a66",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-gallery/releases/download/v0.1.6/gallery-0.1.6-linux-x64.wlpkg.gz"
+        },
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "inventory",
+          "verification": "market/official-builds.md",
+          "recognitionOnly": true,
+          "sha256": "dbe7a60952cd23cc3d5fb0474c659a339ef7218b99bbf3d7d98a493a1eeb6a66",
+          "fileCount": 396,
+          "sizeBytes": 55710,
+          "inventoryPath": "market/inventories/dbe7a60952cd23cc3d5fb0474c659a339ef7218b99bbf3d7d98a493a1eeb6a66.json"
+        },
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "github-release",
+          "verification": "market/official-builds.md",
+          "sha256": "eb1242f007d490925cff2e683b634a7329844be3ce8c4d157c1da67082be0368",
+          "fileCount": 396,
+          "sizeBytes": 18116764,
+          "inventorySha256": "570f5a376f574f6b324c0ec7825ada28b0a6b49ba8818c0932f0dfcf4d4fe51f",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-gallery/releases/download/v0.1.6/gallery-0.1.6-linux-arm64.wlpkg.gz"
+        },
+        {
+          "version": "0.1.6",
+          "hostRange": "0.1.0",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "0a9ff206880e2979f582b7a2a75cc10bb6424d67",
+          "delivery": "inventory",
+          "verification": "market/official-builds.md",
+          "recognitionOnly": true,
+          "sha256": "570f5a376f574f6b324c0ec7825ada28b0a6b49ba8818c0932f0dfcf4d4fe51f",
+          "fileCount": 396,
+          "sizeBytes": 55758,
+          "inventoryPath": "market/inventories/570f5a376f574f6b324c0ec7825ada28b0a6b49ba8818c0932f0dfcf4d4fe51f.json"
+        },
         {
           "version": "0.1.5",
           "platform": "win32",
@@ -1988,6 +2246,129 @@
       "parentId": null,
       "requiredPlugins": [],
       "verifiedReleases": [
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "github-release",
+          "composition": {
+            "name": "FFmpeg",
+            "version": "9.0.2",
+            "packagePart": {
+              "repository": "https://github.com/iinukami/whalelife-plugin-vision",
+              "assetUrl": "https://github.com/iinukami/whalelife-plugin-vision/releases/download/v0.7.0/vision-0.7.0-win32-x64-plugin-only.wlpkg.gz",
+              "sha256": "f7093db0884db0ac0b882ebdc9f9d4c5ba7a848147ae2193448ddbdcc6af9313",
+              "sizeBytes": 9584136
+            },
+            "zipPart": {
+              "repository": "https://github.com/GyanD/codexffmpeg",
+              "assetUrl": "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip",
+              "sha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
+              "sizeBytes": 114768076,
+              "files": [
+                {
+                  "path": "runtime/ffmpeg/win32-x64/ffmpeg.exe",
+                  "member": "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe"
+                },
+                {
+                  "path": "runtime/ffmpeg/win32-x64/ffprobe.exe",
+                  "member": "ffmpeg-9.0.2-essentials_build/bin/ffprobe.exe"
+                },
+                {
+                  "path": "runtime/ffmpeg/win32-x64/LICENSE",
+                  "member": "ffmpeg-9.0.2-essentials_build/LICENSE"
+                },
+                {
+                  "path": "runtime/ffmpeg/win32-x64/README.txt",
+                  "member": "ffmpeg-9.0.2-essentials_build/README.txt"
+                }
+              ]
+            }
+          },
+          "sha256": "82dd3182d4bff231e4587811a9c26f649bcc80372f33f21992afc00784560640",
+          "fileCount": 394,
+          "sizeBytes": 88830854,
+          "inventorySha256": "3a259a6c890798f69ce102171ca096ef4090a18c56c0a19b4582e1f7fd98905e"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "inventory",
+          "sha256": "3a259a6c890798f69ce102171ca096ef4090a18c56c0a19b4582e1f7fd98905e",
+          "fileCount": 394,
+          "sizeBytes": 54633,
+          "recognitionOnly": true,
+          "inventoryPath": "market/inventories/3a259a6c890798f69ce102171ca096ef4090a18c56c0a19b4582e1f7fd98905e.json"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "github-release",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-vision/releases/download/v0.7.0/vision-0.7.0-linux-x64.wlpkg.gz",
+          "sha256": "1ba9f3659257a1442807f5af766b24d97faab68eaf0f7bac64e21d8e2d3b07e2",
+          "fileCount": 276,
+          "sizeBytes": 747662,
+          "inventorySha256": "31e95596acb79569199f21c5a36997b9b465b307ad2d6d530d7479222850c375"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "inventory",
+          "sha256": "31e95596acb79569199f21c5a36997b9b465b307ad2d6d530d7479222850c375",
+          "fileCount": 276,
+          "sizeBytes": 38480,
+          "recognitionOnly": true,
+          "inventoryPath": "market/inventories/31e95596acb79569199f21c5a36997b9b465b307ad2d6d530d7479222850c375.json"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "github-release",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-vision/releases/download/v0.7.0/vision-0.7.0-linux-arm64.wlpkg.gz",
+          "sha256": "c7c214020d583ba4a6e6509a50497e482ae852502363bc2cfa4c664169425edf",
+          "fileCount": 276,
+          "sizeBytes": 747702,
+          "inventorySha256": "f313a21e6cb38d8d70b63753cdea0d89a3d5da5867d4184a8f7885ab3d8801fd"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "inventory",
+          "sha256": "f313a21e6cb38d8d70b63753cdea0d89a3d5da5867d4184a8f7885ab3d8801fd",
+          "fileCount": 276,
+          "sizeBytes": 38480,
+          "recognitionOnly": true,
+          "inventoryPath": "market/inventories/f313a21e6cb38d8d70b63753cdea0d89a3d5da5867d4184a8f7885ab3d8801fd.json"
+        },
         {
           "version": "0.6.0",
           "hostRange": "0.1.0",

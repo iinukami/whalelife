@@ -68,7 +68,7 @@ export class PersonaFiles {
    * - avatar bound but the file is missing (e.g. after restoring an older memory backup):
    *   fall back to the repository default avatar so the URL in snapshot() stays renderable.
    */
-  async avatar(id: string): Promise<{ bytes: Buffer; revision: string } | null> {
+  async avatar(id: string): Promise<{ bytes: Buffer; revision: string; fallback?: true } | null> {
     if (typeof id !== "string" || !Object.hasOwn(this.config.personas ?? {}, id)) return null;
     const entry = this.config.personas[id];
     if (!entry?.avatar) return null;
@@ -79,7 +79,7 @@ export class PersonaFiles {
       const bytes = await readFile(target);
       return { bytes, revision: String(entry.avatarRevision ?? createHash("sha256").update(bytes).digest("hex")) };
     } catch {
-      return { bytes: await defaultAvatarBytes(), revision: String(entry.avatarRevision ?? "default") };
+      return { bytes: await defaultAvatarBytes(), revision: String(entry.avatarRevision ?? "default"), fallback: true };
     }
   }
   async get(id: string) {

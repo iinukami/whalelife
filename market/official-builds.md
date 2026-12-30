@@ -8,17 +8,17 @@
 
 如果插件在标准数据目录之外生成运行资料，在 `official-releases.json` 对应的 `verifiedReleases[]` 中按[运行数据路径](community-packages.md#运行数据路径)登记 `runtimePaths`。核对原包与新版的完整文件清单，并用已有数据验证升级和失败回滚。原有 `preserve` 记录继续生效。
 
-官方子插件声明它需要的最低父插件版本。例如，QQ 空间 0.5.2 要求 QQ 至少为 0.22.0。装有兼容版本时商店会沿用它，已停用时会提示启用。从空缓存安装时，商店会选择清单中适配当前宿主和平台、且达到最低要求的最新父插件。已使用旧版商店的用户需要更新宿主才能使用此规则。
+官方子插件声明它需要的最低父插件版本。例如，QQ 空间 0.5.3 要求 QQ 至少为 0.22.0。装有兼容版本时商店会沿用它，已停用时会提示启用。从空缓存安装时，商店会选择清单中适配当前宿主和平台、且达到最低要求的最新父插件。已使用旧版商店的用户需要更新宿主才能使用此规则。
 
 | 插件 | 版本 | 程序文件数 | 此版验证的必需插件 |
 | --- | --- | ---: | --- |
 | QQ | 0.33.0 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
-| QQ 空间 | 0.5.2 | 136 | QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1、0.33.0（最低 0.22.0） |
+| QQ 空间 | 0.5.3 | Windows x64 为 136，Linux x64 和 ARM64 各 150 | QQ 0.33.0（最低 0.22.0，Linux 外接包从 0.29.0 起提供） |
 | 自主性 | 0.7.0 | 17 | — |
-| 图库 | 0.1.5 | Windows x64 为 382，macOS ARM64 为 385 | — |
+| 图库 | 0.1.6 | Windows x64 为 382，macOS ARM64 为 385，Linux x64 和 ARM64 各 396 | — |
 | 网上冲浪 | 0.1.2 | 1239 | — |
 | B 站 | 0.2.11 | 339 | 网上冲浪 0.1.1、0.1.2（最低 0.1.1） |
-| 视听理解 | 0.6.0 | 386 | — |
+| 视听理解 | 0.7.0 | Windows x64 为 394，Linux x64 和 ARM64 各 276 | — |
 | 电脑与文件 | 0.5.0 | 28 | — |
 | 游戏平台 | 0.1.16 | 27 | — |
 | 鲸湾商街 | 0.9.10 | 31 | 游戏平台（最低 0.1.5） |
@@ -34,11 +34,11 @@
 
 ## Linux 安装范围
 
-支持 Linux x64 和 ARM64 的官方插件包括 QQ、自主性、网上冲浪、B 站、游戏平台和鲸湾商街。首次安装官方插件使用宿主随附的发行清单。旧版用户需要更新到包含这份清单的宿主或容器镜像。仅刷新商店无法替换随附清单。
+支持 Linux x64 和 ARM64 的官方插件包括 QQ、QQ 空间、图库、视听理解、自主性、网上冲浪、B 站、游戏平台和鲸湾商街。首次安装官方插件使用宿主随附的发行清单。旧版用户需要更新到包含这份清单的宿主或容器镜像。仅刷新商店无法替换随附清单。
 
 [QQ 0.29.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.29.0) 的 Linux 包仅提供外接模式，需要自备已登录的 OneBot v11 正向 WebSocket 服务。两个架构均在 glibc 和 musl 上用模拟协议端验证。Windows x64 沿用完整桌面包，已验证从 0.28.0 原地更新并保留配置、数据和启停状态。
 
-图库按平台提供 Windows x64 和 macOS ARM64 原生包。QQ 空间和视听理解的现有安装包带有 Windows 版原生组件，电脑与文件依赖 Windows 可执行程序。点「查看安装条件」可查看本机平台和已验证的平台。
+图库和 QQ 空间分别提供 Windows x64、Linux x64 和 Linux ARM64 原生包。图库还支持使用 ARM64 版 Node.js 的 Apple Silicon Mac。视听理解在 Linux 上首次使用前需在设置页准备组件。电脑与文件依赖 Windows 可执行程序。点「查看安装条件」可查看本机平台和已验证的平台。
 
 自主性、网上冲浪、B 站、游戏平台和鲸湾商街在 WhaleLife 0.1.19 上通过 Linux 两种架构的安装验证。使用隔离的 Linux 虚拟机、Node.js 24 和空缓存，从控制台安装接口验证依赖、文件校验、插件加载、页面访问和重启识别。联网下载与安装分开验证，在宿主机核对 GitHub 附件的字节数和 SHA-256，虚拟机使用同一份附件响应下载请求。外部账号登录、在线服务及游戏业务不在本次验证范围内。
 
@@ -112,16 +112,28 @@ QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.
 
 ### 视听理解
 
-视听理解 0.6.0 的插件仓附件提供 382 个程序文件。安装时，控制台另外从 Gyan 的 GitHub Release 下载锁定的 FFmpeg 9.0.2 归档，校验后取出 `ffmpeg.exe`、`ffprobe.exe`、`LICENSE`、`README.txt`。组合后的 386 个文件与原 Windows x64 完整安装一致。语音模型、Ollama 和视觉模型由用户在插件设置中另行准备。[插件的 FFmpeg 固定版本及文件摘要](https://github.com/iinukami/whalelife-plugin-vision/blob/a3ca1889f0db60e811b8e0eec74916efc5a585fc/vendor/ffmpeg.json)
+[视听理解 0.7.0](https://github.com/iinukami/whalelife-plugin-vision/releases/tag/v0.7.0) 在 Windows x64 沿用分件安装，在 Linux x64 和 ARM64 提供按架构构建的程序包。用户配置和已准备的资源随插件数据保留。
 
-维护者可使用 Node.js 24.22.1 对原始完整本地包执行以下命令。第一条构建插件仓附件，第二条独立核对文件清单、每项内容和压缩封装。上传时只选择第二条通过的附件。含 FFmpeg 的完整本地包仍受插件仓的 `build:release` 和 `release:check` 检查，源码材料审查进度见插件仓。[FFmpeg 材料说明](https://github.com/iinukami/whalelife-plugin-vision/blob/a3ca1889f0db60e811b8e0eec74916efc5a585fc/vendor/FFMPEG-SOURCE-REVIEW.md)
+#### Windows x64
+
+商店从插件仓库下载 390 个程序文件，另从 Gyan 的 GitHub Release 下载固定版本 FFmpeg 9.0.2。核对 ZIP 与文件摘要后取出 `ffmpeg.exe`、`ffprobe.exe`、`LICENSE` 和 `README.txt`，组合后共 394 个文件。详见[来源与摘要](https://github.com/iinukami/whalelife-plugin-vision/blob/2e7f36537effd151758f44e121418430d7612dcd/vendor/ffmpeg.json)。语音模型、托管 Ollama 和视觉模型由用户在插件设置中另行准备。
+
+复现本版程序包时，`src/page.ts` 第 304 行末保留 CRLF，文件中其余行末为 LF。Windows 生产依赖沿用原生 x64 文件清单，不包含 npm 可能额外安装的 `@img/sharp-wasm32`、`@emnapi/runtime` 和 `tslib`。可用下方脚本检查 Windows 分件包。
+
+维护者使用 Node.js 24.22.3 为经过验收的本地完整包生成插件附件。工具按摘要匹配已登记的 0.6.0 或 0.7.0，先核对完整清单和逐文件摘要，再剔除四个上游文件。只上传核验通过的分件包，含 FFmpeg 的完整本地包仍受插件仓库的[整包发行检查](https://github.com/iinukami/whalelife-plugin-vision/blob/2e7f36537effd151758f44e121418430d7612dcd/vendor/FFMPEG-SOURCE-REVIEW.md)限制。另附[图像组件源码](https://github.com/iinukami/whalelife-plugin-vision/releases/download/v0.7.0/vision-0.7.0-sharp-win32-x64-sources.zip)，见[材料说明](https://github.com/iinukami/whalelife-plugin-vision/blob/2e7f36537effd151758f44e121418430d7612dcd/vendor/WINDOWS-IMAGE-SOURCES.md)。商店不会下载这份源码。
 
 ```powershell
-$full = './.artifacts/official-packages/5b6858487bf0f44dc378ac04ab1ed758aca1ec3f642919b05008e2a5e0e094d9.wlpkg.gz'
-$part = './.artifacts/vision-0.6.0-win32-x64-plugin-only.wlpkg.gz'
+$full = './.artifacts/official-packages/82dd3182d4bff231e4587811a9c26f649bcc80372f33f21992afc00784560640.wlpkg.gz'
+$part = './.artifacts/vision-0.7.0-win32-x64-plugin-only.wlpkg.gz'
 node ./market/tools/vision-without-decoders.mjs build $full $part
 node ./market/tools/vision-without-decoders.mjs check $part
 ```
+
+#### Linux x64 和 ARM64
+
+每个架构的程序包同时支持 glibc 和 musl。首次安装后进入视听理解设置，点击「一键准备文件处理组件」。插件从 npm 和 Docker Hub 获取与本机匹配的图像组件、FFmpeg 和 ffprobe，校验后写入本插件的 `data/file-runtime/`。无需安装 Docker。首次在线准备约下载 132–136 MiB，建议预留至少 600 MiB 可写空间。可在[组件说明](https://github.com/iinukami/whalelife-plugin-vision/blob/2e7f36537effd151758f44e121418430d7612dcd/vendor/LINUX-COMPONENTS.md)中查看离线准备、所需文件和执行权限。
+
+Linux 安装包不附带这些原生组件或任何本地缓存。程序随包的两项 JavaScript 依赖为 undici 和 detect-libc。与 Windows 不同，Linux 不提供桌面看屏、本地 SenseVoice 转写和一键准备 Ollama。
 
 ### 电脑与文件
 
@@ -248,3 +260,13 @@ B 站 0.2.11 由提交 `aa8b2a5a95ebb45689b1ad2d18dfef0693a60b8f` 构建。安�
 Windows 验证从商店正式包 0.1.4 更新和回退。Mac 首次提供 ARM64 发行包，使用 ARM64 版 Node.js。已验证保留旧版图库数据后安装，手动安装的旧程序不自动认作官方旧包。更新或更换程序前建议导出备份。
 
 [Windows 验收](https://github.com/iinukami/whalelife-plugin-gallery/actions/runs/52492330671/job/162393353206)和 [Mac 验收](https://github.com/iinukami/whalelife-plugin-gallery/actions/runs/52491125566/job/162389286254)均在目标平台执行 `npm ci --include=optional --ignore-scripts`、`npm run build -- --target=<平台>-<架构>`、`node scripts/package-release.mjs`。Windows 正式包使用保留 Git 原始换行的检出。Mac 包来自 macOS 15 ARM64 上的 [2f9e0d6](https://github.com/iinukami/whalelife-plugin-gallery/commit/2f9e0d68fb9903d0e472f204b272d1bc97622daf)。此后到发布标签之间仅变更验收工作流，已按标签源码和锁定依赖核对 Mac 包的全部文件。两份附件的大小和 SHA-256 见[发行清单](official-releases.json)。
+
+## 图库 0.1.6 和 QQ 空间 0.5.3
+
+[图库 0.1.6](https://github.com/iinukami/whalelife-plugin-gallery/releases/tag/v0.1.6) 和 [QQ 空间 0.5.3](https://github.com/iinukami/whalelife-plugin-qzone/releases/tag/v0.5.3) 新增两种 Linux 架构的发行包。每个架构只需一份文件，内含该架构的 glibc 和 musl 原生组件，运行时由 sharp 选择。安装和升级使用的七份程序包及识别清单均见[官方发行清单](official-releases.json)。
+
+两款插件以各自的依赖锁文件构建，按架构分别安装两种 libc 的生产依赖，并检查 ELF 架构。在隔离的 Linux x64 和 ARM64 环境，用同一架构的相同文件分别验证 glibc 和 musl。宿主 0.1.41 的商店联测覆盖全新安装、冷启动、失败回滚、重试和数据保留。两款插件此前均无正式 Linux 旧包，联测使用降低版本标记的对照包验证商店替换流程。
+
+图库使用 Node.js 24.22.1 构建，按原始 Git 换行打包。Windows x64 和 [Apple Silicon Mac](https://github.com/iinukami/whalelife-plugin-gallery/actions/runs/52528868274/job/162516834966) 均验证正式包 0.1.5 到 0.1.6 的更新、回退和重启。检查原图、标签、描述、向量、设置、WebP 预览及图片上传。Linux 插件测试还覆盖最低宿主 0.1.0。
+
+QQ 空间在 Windows x64 使用 QQ 0.33.0 和空间 0.5.2 原包，分别验证启用、停用状态下的升级和重启。Linux 使用外接 QQ 0.33.0 与模拟 OneBot 服务，验证父插件联装、复用和连接状态。空间保持 QQ 0.22.0 的最低依赖，Linux 还需要有对应平台的 QQ 发行包。浏览和发表依赖外接端的空间能力，未使用真实账号发帖。随包的 qq/qzone/gallery 用于旧宿主兼容，当前宿主通过可选服务直接连接图库。

@@ -49,6 +49,7 @@ import { persona } from "./persona.ts";
 
 type SessionState = {
   root: string;
+  services?: { modelConfig?: { invalidateAvatarCache(): void } };
   locks: Set<string>;
   diaries?: { busy(id?: string): boolean };
   memoryMaintenance?: boolean;
@@ -1502,6 +1503,7 @@ export class MemoryAdmin {
             }
             throw error;
           }
+          this.sessions.services?.modelConfig?.invalidateAvatarCache();
           this.logger.info("记忆恢复完成", {
             id: manifest.id,
             safety_backup: safety.id,

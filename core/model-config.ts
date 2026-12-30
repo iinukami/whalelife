@@ -587,6 +587,12 @@ export class ModelConfig {
   source: any;
   queue: Promise<unknown> = Promise.resolve();
   private compatibilityRunning = false;
+  // A restore can replace avatar files without changing config.json. Keep this
+  // browser cache key out of both the persisted file names and edit revisions.
+  private avatarCacheEpoch = randomUUID();
+  invalidateAvatarCache() {
+    this.avatarCacheEpoch = randomUUID();
+  }
   constructor(root: string, config: any, logger: Logger) {
     this.root = resolve(root);
     this.file = join(root, "config", "config.json");
@@ -685,7 +691,7 @@ export class ModelConfig {
         name: p.name || id,
         model: p.model ?? null,
         ...(typeof p.avatar === "string" && p.avatar
-          ? { avatar: `/api/persona/avatar?id=${encodeURIComponent(id)}&v=${encodeURIComponent(p.avatarRevision || "legacy")}` }
+          ? { avatar: `/api/persona/avatar?id=${encodeURIComponent(id)}&v=${p.avatarRevision ? hash(this.avatarCacheEpoch + ":" + p.avatarRevision) : "legacy"}` }
           : {}),
       })),
     };
@@ -1192,6 +1198,8 @@ export class ModelConfig {
       this.revision = hash(content);
       this.source = normalize(disk, this.root);
       this.apply();
+      // Re-uploading the same missing image repairs the file at the same URL.
+      if (avatarWritten && previousAvatarPath === nextAvatarPath) this.invalidateAvatarCache();
       this.logger.info(creating ? "人格已创建" : "人格已保存", {
         persona: personaId,
         active: this.config.channels.web.persona === personaId,

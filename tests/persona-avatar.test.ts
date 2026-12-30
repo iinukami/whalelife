@@ -269,7 +269,7 @@ test("流式正文记录当前轮 personaId；旧记录同名且无 ID 时不误
 });
 
 test("头像选择并发与失败：最后一次操作生效、处理中禁止保存、失败保留原草稿", async () => {
-  const { bindPersonas } = await loadPersonas();
+  const { bindPersonas, invalidateRestoredPersonas } = await loadPersonas();
   const app: any = appFixture();
   app.state.page = "personas";
   const avatarInput: any = { files: [], listeners: {}, addEventListener(type: string, fn: any) { this.listeners[type] = fn; } };
@@ -434,12 +434,116 @@ test("头像选择并发与失败：最后一次操作生效、处理中禁止�
     assert.match(draft.avatarPreview, /QkxVRQ==$/);
     assert.equal(draft.dirty, true);
     app.state.page = "personas";
+
+    // 8) 选图期间恢复备份，图片随后失败。保留真实草稿，仅让干净的旧正文失效。
+    for (const dirty of [true, false]) {
+      const editor = appFixture().state.personaDrafts.whale;
+      app.state.personaDrafts.whale = editor;
+      editor.dirty = dirty;
+      bindPersonas(app);
+      const pending = avatarInput.listeners.change({ currentTarget: { files: [{ type: "image/png", size: 10 }] } });
+      invalidateRestoredPersonas(app.state);
+      assert.equal(app.state.personaDrafts.whale, editor);
+      await resolveRead(readers.at(-1), "data:image/png;base64,BAD");
+      await pending;
+      assert.equal(app.state.personaDrafts.whale, dirty ? editor : undefined);
+    }
   } finally {
     globalThis.fetch = originalFetch;
     g.document = saved.document;
     g.Image = saved.Image;
     g.FileReader = saved.FileReader;
   }
+});
+
+test("放弃修改后慢速重读，不混入已放弃的字段，也不吞掉新输入或更新其冲突版本", async (t) => {
+  const { bindPersonas, renderPersonas } = await loadPersonas();
+  const app = appFixture(), s = app.state;
+  s.page = "personas";
+  delete s.personaDrafts.whale;
+  const fields: any = { name: {}, model: {}, prompt: {} };
+  const form: any = { elements: fields, querySelector: () => ({}) };
+  let reload: () => void;
+  app.content = {
+    querySelectorAll: () => [],
+    querySelector: (sel: string) => sel === "#persona-form" ? form : sel === "[data-new-persona]" ? {} :
+      sel === "[data-reload-persona]" ? { addEventListener(_: string, fn: () => void) { reload = fn; } } : null,
+  };
+  app.load = async () => {};
+  app.dialog = (_title: string, _body: string, accept: () => void) => accept();
+  app.render = () => {
+    for (const key of Object.keys(fields)) fields[key].value = s.personaDrafts.whale?.[key];
+    bindPersonas(app);
+  };
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+  const file = (text: string) => Response.json({ id: "whale", revision: text, prompt: text });
+  let finish!: (response: Response) => void;
+  const delayed = new Promise<Response>(resolve => { finish = resolve; });
+  const fetch = t.mock.method(globalThis, "fetch", async () => file("别处已保存"));
+  fetch.mock.mockImplementationOnce(async () => file("初版"));
+  fetch.mock.mockImplementationOnce(async () => delayed, 1);
+  app.render();
+  await tick();
+  fields.name.value = "放弃的名字";
+  fields.prompt.value = "放弃的正文";
+  form.oninput();
+  reload!();
+  await tick();
+  assert.match(renderPersonas(app), /正在重新读取/);
+  assert.equal(fields.name.value, "鲸鲸");
+  assert.equal(fields.prompt.value, "初版");
+  fields.prompt.value = "新输入";
+  fields.model.value = "manual";
+  form.oninput();
+  finish(file("别处已保存"));
+  await tick();
+  const draft = s.personaDrafts.whale;
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(draft.prompt, "新输入");
+  assert.equal(draft.name, "鲸鲸");
+  assert.equal(draft.model, "manual");
+  assert.equal(draft.revision, "初版");
+  assert.equal(draft.dirty, true);
+  reload!();
+  await tick();
+  assert.equal(s.personaDrafts.whale.prompt, "别处已保存");
+  assert.equal(s.personaDrafts.whale.dirty, false);
+  fetch.mock.mockImplementationOnce(async () => Response.json({ error: "读取失败" }, { status: 503 }));
+  reload!();
+  await tick();
+  assert.match(renderPersonas(app), /读取失败.*重新读取/);
+  assert.equal(s.personaDrafts.whale, undefined);
+  reload!();
+  await tick();
+  assert.equal(s.personaDrafts.whale.prompt, "别处已保存");
+});
+
+test("切回窗口按正文版本核对，忽略核对期间开始的编辑，刷新保留其余草稿", async (t) => {
+  const { checkPersonaOnFocus, invalidateSavedPersonas } = await loadPersonas();
+  const app = appFixture(), s = app.state, draft = s.personaDrafts.whale;
+  s.page = "personas";
+  let renders = 0;
+  app.render = () => { renders++; };
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ revision: "另一个版本" }));
+  fetch.mock.mockImplementationOnce(async () => Response.json({ revision: draft.revision }));
+  await checkPersonaOnFocus(app);
+  assert.equal(renders, 0);
+  const pending = checkPersonaOnFocus(app);
+  draft.dirty = true;
+  await pending;
+  await checkPersonaOnFocus(app);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(s.personaDrafts.whale, draft);
+  const keep = { new: {}, typing: { dirty: true }, image: { avatarProcessing: true },
+    remove: { avatarPngBase64: null }, saving: {} };
+  s.personaSaving = keep.saving;
+  Object.assign(s.personaDrafts, keep, { clean: {} });
+  invalidateSavedPersonas(s);
+  assert.deepEqual(s.personaDrafts, { whale: draft, ...keep });
+  draft.dirty = false;
+  await checkPersonaOnFocus(app);
+  assert.equal(renders, 1);
+  assert.deepEqual(s.personaDrafts, keep);
 });
 
 test("切版保护：仅头像的新建草稿与头像处理中同样纳入未保存修改", async () => {

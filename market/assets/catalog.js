@@ -18,7 +18,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "qzone",
-      "version": "0.5.2",
+      "version": "0.5.3",
       "name": "QQ 空间",
       "author": "iinukami 和贡献者",
       "description": "浏览好友的空间动态，发表说说，并按白名单设置点赞、评论。",
@@ -42,7 +42,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "gallery",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "name": "图库",
       "author": "iinukami 和贡献者",
       "description": "在本地收藏图片和表情，编辑描述与标签，按含义找回需要的那张图。",
@@ -77,7 +77,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "vision",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "name": "视听理解",
       "author": "iinukami 和贡献者",
       "description": "理解图片、视频和音频。视频可智能选帧或按间隔采样，支持调整帧数和分析时长。",

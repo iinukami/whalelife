@@ -244,24 +244,83 @@ test("恢复旧备份后头像文件缺失：头像地址回退默认头像而�
     const bound = saved.config.personas.find((p: any) => p.id === "whale");
     assert.match(String(bound.avatar), /^\/api\/persona\/avatar\?id=whale&v=[a-f0-9]{64}$/);
     assert.deepEqual(Buffer.from(await (await get("/api/persona/avatar?id=whale")).arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+    const legacy = await get("/api/persona/avatar?id=whale&v=legacy");
+    assert.match(legacy.headers.get("cache-control") || "", /no-store/);
+    assert.deepEqual(Buffer.from(await legacy.arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+    const cached = await get(bound.avatar);
+    assert.match(cached.headers.get("cache-control") || "", /private, max-age=300/);
+    assert.deepEqual(Buffer.from(await cached.arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
     const disk = JSON.parse(await readFile(join(root, "config", "config.json"), "utf8"));
     assert.match(String(disk.personas.whale.avatar), /^memory\/personas\/avatars\/whale\.[a-f0-9]{64}\.png$/);
 
     // 3) 恢复旧备份：托管头像文件随旧记忆目录一起消失，但配置里仍绑定头像
+    const avatarUrl = async () => (await (await get("/api/model-config")).json())
+      .personas.find((p: any) => p.id === "whale").avatar;
+    await assert.rejects(app.memoryAdmin.restore({ id: "missing" }));
+    assert.equal(await avatarUrl(), bound.avatar);
     const restored = await post("/api/memory/restore", { id: backup.id });
     assert.equal(restored.status, 200);
+    const safety = (await restored.json()).safety_backup.id;
     const after: any = await (await get("/api/model-config")).json();
     const afterPersona = after.personas.find((p: any) => p.id === "whale");
     assert.match(String(afterPersona.avatar), /^\/api\/persona\/avatar\?id=whale&v=[a-f0-9]{64}$/);
+    assert.equal(after.revision, saved.config.revision);
+    assert.notEqual(afterPersona.avatar, bound.avatar, "恢复后不可复用已缓存的原图");
 
     // 4) 头像地址不能失效：返回默认头像 PNG
     const defaultAvatar = Buffer.from(await (await get("/ui/default-avatar.png")).arrayBuffer());
     const fallbackRes = await get("/api/persona/avatar?id=whale");
     assert.equal(fallbackRes.status, 200);
     assert.match(fallbackRes.headers.get("content-type") || "", /image\/png/);
+    assert.match(fallbackRes.headers.get("cache-control") || "", /no-store/);
     assert.deepEqual(Buffer.from(await fallbackRes.arrayBuffer()), defaultAvatar);
     const fallback = await app.personaFiles.avatar("whale");
     assert.deepEqual(fallback?.bytes, defaultAvatar);
+    assert.equal(await avatarUrl(), afterPersona.avatar);
+    const versionedFallback = await get(afterPersona.avatar);
+    assert.match(versionedFallback.headers.get("cache-control") || "", /no-store/);
+    assert.deepEqual(Buffer.from(await versionedFallback.arrayBuffer()), defaultAvatar);
+
+    // 反向恢复时，另一窗口可能已经缓存了同一绑定的默认图。
+    assert.ok((await app.memoryAdmin.restore({ id: safety })).ok);
+    const recoveredUrl = await avatarUrl();
+    assert.notEqual(recoveredUrl, afterPersona.avatar);
+    assert.deepEqual(Buffer.from(await (await get(recoveredUrl)).arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+    assert.equal((await post("/api/memory/restore", { id: backup.id })).status, 200);
+    const missingUrl = await avatarUrl();
+    assert.deepEqual(Buffer.from(await (await get(missingUrl)).arrayBuffer()), defaultAvatar);
+    const reupload = await post("/api/persona/config", {
+      id: "whale", name: "鲸鲸", model: null, prompt: detail.prompt,
+      revision: detail.revision, configRevision: after.revision, activate: false, avatarPngBase64: PNG_1X1,
+    });
+    assert.equal(reupload.status, 200);
+    const newUrl = (await reupload.json()).config.personas.find((p: any) => p.id === "whale").avatar;
+    assert.notEqual(newUrl, missingUrl, "重传同图后不可复用已缓存的默认图");
+    assert.equal(await avatarUrl(), newUrl);
+    assert.deepEqual(Buffer.from(await (await get(newUrl)).arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+
+    // 先移除或换图，再传回原图时，原图地址可能与回退图完全相同。
+    const setAvatar = async (avatarPngBase64: string | null) => {
+      const current = await (await get("/api/model-config")).json();
+      const response = await post("/api/persona/config", {
+        id: "whale", name: "鲸鲸", model: null, prompt: detail.prompt,
+        revision: detail.revision, configRevision: current.revision, activate: false, avatarPngBase64,
+      });
+      assert.equal(response.status, 200);
+    };
+    for (const intermediate of [null, makeTestPng(2, 2).toString("base64")]) {
+      assert.equal((await post("/api/memory/restore", { id: backup.id })).status, 200);
+      const missing = await get(await avatarUrl());
+      assert.match(missing.headers.get("cache-control") || "", /no-store/);
+      assert.deepEqual(Buffer.from(await missing.arrayBuffer()), defaultAvatar);
+      await setAvatar(intermediate);
+      if (intermediate === null) assert.equal(await avatarUrl(), undefined);
+      else assert.deepEqual(Buffer.from(await (await get(await avatarUrl())).arrayBuffer()), Buffer.from(intermediate, "base64"));
+      await setAvatar(PNG_1X1);
+      const actual = await get(await avatarUrl());
+      assert.match(actual.headers.get("cache-control") || "", /private, max-age=300/);
+      assert.deepEqual(Buffer.from(await actual.arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+    }
   } finally {
     await app?.close();
   }

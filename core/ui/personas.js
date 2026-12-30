@@ -17,6 +17,42 @@ function newDraftDirty(draft) {
   return !!(String(draft?.name || "").trim() || draft?.model || String(draft?.prompt || "").trim() || avatarPending(draft));
 }
 
+// 恢复会替换人格文件，配置版本却可能不变。保留草稿及其读取时的版本，
+// 让保存时仍能发现正文冲突。恢复前在途的读取不得重新填回旧副本。
+export function invalidateRestoredPersonas(s) {
+  s.personaRestoreEpoch = (s.personaRestoreEpoch || 0) + 1;
+  invalidateSavedPersonas(s);
+}
+
+function cleanEditor(s, id, draft) {
+  return draft && id !== "new" && draft !== s.personaSaving && !draft.dirty && !avatarPending(draft);
+}
+
+// 只改正文不会改变配置版本。重新进入或主动刷新时只丢弃可重读的副本。
+export function invalidateSavedPersonas(s) {
+  s.personaLoading = null;
+  s.personaLoadError = "";
+  for (const [id, draft] of Object.entries(s.personaDrafts || {})) {
+    if (cleanEditor(s, id, draft)) delete s.personaDrafts[id];
+  }
+}
+
+// 切回窗口时不重绘未变化的表单，也不干扰读取期间开始的输入。
+export async function checkPersonaOnFocus(app) {
+  const s = app.state, id = s.personaSelection, draft = s.personaDrafts?.[id];
+  if (s.page !== "personas" || s.personaLoading || !cleanEditor(s, id, draft)) return;
+  const file = await api("/api/persona?id=" + encodeURIComponent(id));
+  if (s.page !== "personas" || s.personaSelection !== id || s.personaLoading ||
+      s.personaDrafts[id] !== draft || !cleanEditor(s, id, draft) || file.revision === draft.revision) return;
+  delete s.personaDrafts[id];
+  app.render();
+}
+
+function savedEditor(file, meta, configRevision) {
+  const saved = { ...file, name: meta.name, model: meta.model || "" };
+  return { ...saved, saved, configRevision, dirty: false };
+}
+
 // 同一窗口保存 A 可能更新整份配置。B 的配置版本只跟随这一次已确认的变更，
 // 正文版本仍用读取 B 时的值，让服务端能发现另一窗口对 B 的修改。
 function syncOtherDrafts(state, before, result) {
@@ -114,6 +150,7 @@ export function renderPersonas(app) {
       : d?.avatarPreview || selectedPersona?.avatar || DEFAULT_AVATAR;
   const hasAvatar = d?.avatarPngBase64 === null ? false : Boolean(d?.avatarPngBase64 || selectedPersona?.avatar);
   const avatarBusy = d?.avatarProcessing === true;
+  const reloading = selected && app.state.personaLoading?.id === selected;
   return `<div class="page-heading"><div><h1>人格配置</h1><p>当前聊天人格：<strong>${e(current?.name || "未指定")}</strong></p></div>
   <div class="heading-actions"><button class="btn" data-persona-transfer aria-haspopup="dialog">导入 / 导出</button><button class="btn primary" data-new-persona>${icon("plus")}新建人格</button></div></div><div class="persona-layout"><aside class="panel persona-list">${creating ? '<div class="connection-item active"><strong>新建人格 · 未保存</strong></div>' : ""}${c.personas.map((p) => `<button class="connection-item ${p.id === selected ? "active" : ""}" data-persona="${e(p.id)}"><span class="avatar${p.avatar ? "" : " default"}"><img src="${e(p.avatar || DEFAULT_AVATAR)}" alt=""${p.avatar ? ' data-avatar-fallback="1"' : ""}></span><span><strong>${e(p.name)}</strong><small>${p.id === c.activePersona ? "当前聊天人格" : "未启用"}</small></span></button>`).join("")}</aside><section class="panel persona-editor">${
     !selected
@@ -126,7 +163,7 @@ export function renderPersonas(app) {
   <div class="persona-avatar-row"><label class="persona-avatar-pick" title="点击更换头像"><span class="persona-avatar${avatarSrc === DEFAULT_AVATAR ? " default" : ""}"><img src="${e(avatarSrc)}" alt="人设头像"${avatarSrc === DEFAULT_AVATAR ? "" : ' data-avatar-fallback="1"'}></span><input type="file" accept="image/*" data-avatar-file hidden></label><div class="persona-avatar-copy"><strong>头像</strong><p class="hint">点击头像更换图片：支持 JPG / PNG / WebP / GIF 等常见格式，会自动转成 PNG 并裁剪为 ${AVATAR_WIDTH}×${AVATAR_HEIGHT}；未设置时显示默认头像。</p>${avatarBusy ? '<p class="hint" id="persona-avatar-state" role="status">头像处理中，请稍候…</p>' : ""}<button type="button" class="btn small link" data-remove-avatar ${hasAvatar ? "" : "hidden"}>移除头像，恢复默认</button></div></div>
   <div class="persona-meta-fields"><label class="form-field"><span>人格名称</span><input name="name" required maxlength="100" placeholder="例如：写作助手" value="${e(d.name)}"></label><label class="form-field"><span>对话模型</span><select name="model"><option value="">跟随工作空间选择</option>${models.map((m) => `<option value="${e(m.id)}" ${m.id === d.model ? "selected" : ""}>${e(m.name)}</option>`).join("")}</select></label></div>
   <div class="persona-prompt-body"><label for="persona-prompt-text"><strong>人格内容</strong></label><p class="hint">具体写明身份、性格、回答方式和行为要求。这段内容会作为系统提示词发送给模型。</p><textarea id="persona-prompt-text" name="prompt" aria-label="人格内容" spellcheck="false" required placeholder="例如：你是一位严谨的写作助手。回答简洁，先给结论，再说明理由。">${e(d.prompt)}</textarea>
-  <p class="form-error" id="persona-error" role="alert"></p><div class="persona-save-row row"><span class="muted" id="persona-save-state">${avatarBusy ? "头像处理中…" : d.dirty ? "有未保存的修改" : creating ? "新建人格（未填写内容）" : savedStatus(selected === c.activePersona)}</span><div class="row"><button class="btn" type="submit" value="save"${avatarBusy ? " disabled" : ""}>保存</button><button class="btn primary" type="submit" value="activate"${avatarBusy ? " disabled" : ""}>${icon("check")}保存并启用</button></div></div><p class="hint persona-help">保存：保留配置。保存并启用：同时指定给聊天，保持当前会话不变。</p>
+  <p class="form-error" id="persona-error" role="alert"></p><div class="persona-save-row row"><span class="muted" id="persona-save-state">${avatarBusy ? "头像处理中…" : d.dirty ? "有未保存的修改" : creating ? "新建人格（未填写内容）" : reloading ? "正在重新读取…" : savedStatus(selected === c.activePersona)}</span><div class="row"><button class="btn" type="submit" value="save"${avatarBusy ? " disabled" : ""}>保存</button><button class="btn primary" type="submit" value="activate"${avatarBusy ? " disabled" : ""}>${icon("check")}保存并启用</button></div></div><p class="hint persona-help">保存：保留配置。保存并启用：同时指定给聊天，保持当前会话不变。</p>
   ${creating ? "" : `<div class="row persona-save-row">
     <button type="button" class="btn small tonal" data-test-persona${selected === c.activePersona ? "" : " hidden"}>开始新会话测试</button>
     <div class="row"><small data-delete-hint${protectedPersona ? "" : " hidden"}>启用其他人格后可删除</small>
@@ -141,19 +178,19 @@ async function loadPersona(app, id) {
   app.state.personaLoadError = "";
   try {
     await app.load();
+    if (app.state.personaLoading !== loading) return;
     const p = app.state.config.personas.find((p) => p.id === id);
+    if (!p) return;
     loading.configRevision = app.state.config.revision;
     const file = await api("/api/persona?id=" + encodeURIComponent(id));
     if (app.state.personaLoading !== loading) return;
-    app.state.personaDrafts[id] = {
-      ...file,
-      name: p.name,
-      model: p.model || "",
-      configRevision: loading.configRevision,
-      dirty: false,
-    };
+    app.state.personaDrafts[id] = savedEditor(file, p, loading.configRevision);
   } catch (error) {
-    if (app.state.personaLoading === loading) app.state.personaLoadError = error.message;
+    if (app.state.personaLoading === loading) {
+      // 重读失败时显示错误和重试入口，不把等待期间展示的旧副本标为已保存。
+      if (cleanEditor(app.state, id, app.state.personaDrafts[id])) delete app.state.personaDrafts[id];
+      app.state.personaLoadError = error.message;
+    }
   } finally {
     if (app.state.personaLoading === loading) {
       app.state.personaLoading = null;
@@ -220,9 +257,9 @@ export function bindPersonas(app) {
     (b) =>
       (b.onclick = () => {
         app.state.personaSelection = b.dataset.persona;
-        // Switching the active persona can leave a clean cached editor at an old revision.
+        app.state.personaLoadError = "";
         const cached = app.state.personaDrafts[b.dataset.persona];
-        if (cached && !cached.dirty && cached.configRevision !== app.state.config.revision)
+        if (cleanEditor(app.state, b.dataset.persona, cached))
           delete app.state.personaDrafts[b.dataset.persona];
         app.render();
       }),
@@ -237,23 +274,21 @@ export function bindPersonas(app) {
         app.state.personaSelection = app.state.config.activePersona;
         app.render();
       } else {
-        // 放弃修改/重新读取时让仍在读取的旧选图结果失效，避免迟到结果写回被放弃的草稿。
-        // 首次读取失败时草稿尚未建立，此时没有旧选图需要作废，照常发起重读请求。
+        // 先回到上次读取的版本，等待服务器时可以继续写，不把已放弃的字段混进新稿。
         const current = app.state.personaDrafts[id];
-        if (current) {
-          current.avatarToken = (current.avatarToken || 0) + 1;
-          current.avatarProcessing = false;
-        }
+        if (current && current === app.state.personaSaving) return;
+        if (current?.saved)
+          app.state.personaDrafts[id] = savedEditor(current.saved, current.saved, current.configRevision);
+        else delete app.state.personaDrafts[id];
         void loadPersona(app, id);
+        app.render();
       }
     };
     if (d?.dirty)
       app.dialog(
         "放弃当前修改？",
         "<p>重新读取已保存的人格配置。</p>",
-        async () => {
-          setTimeout(reload, 0);
-        },
+        reload,
         "放弃修改",
       );
     else reload();
@@ -263,16 +298,21 @@ export function bindPersonas(app) {
     return;
   }
   const form = root.querySelector("#persona-form");
+  // 主动重读期间的新编辑仍属于用户实际看到的旧版本，不能接续迟到响应的版本。
+  const cancelRead = () => {
+    if (app.state.personaLoading?.id === id) app.state.personaLoading = null;
+  };
   root.querySelector("[data-delete-persona]")?.addEventListener("click", () => confirmDeletion(app, id, d));
   // Navigation replaces the form. Only the draft being submitted stays locked.
   if (app.state.personaSaving === d) setSaving(form, true);
   form.oninput = (event) => {
     if (app.state.personaSaving === d) return;
     if (event?.target?.matches?.('input[type="file"]')) return;
+    cancelRead();
     d.name = form.elements.name.value;
     d.model = form.elements.model.value;
     d.prompt = form.elements.prompt.value;
-    d.dirty = id === "new" ? newDraftDirty(d) : !!(d.name.trim() || d.model || d.prompt.trim() || avatarPending(d));
+    d.dirty = id === "new" ? newDraftDirty(d) : true;
     markPersonaEdit(app, id);
     form.querySelector("#persona-save-state").textContent = d.dirty ? "有未保存的修改" : (app.state.personaSelection === "new" ? "新建人格（未填写内容）" : "已保存");
   };
@@ -283,6 +323,8 @@ export function bindPersonas(app) {
     const input = event.currentTarget;
     const file = input.files && input.files[0];
     if (!file) return;
+    cancelRead();
+    const avatarEpoch = app.state.personaRestoreEpoch;
     // 以最后一次选图/移除操作为准：每次操作递增令牌，迟到的读取结果直接丢弃。
     const token = (d.avatarToken || 0) + 1;
     d.avatarToken = token;
@@ -303,11 +345,14 @@ export function bindPersonas(app) {
       d.avatarProcessing = false;
       // 失败时保留选图前的头像、文字草稿与未保存状态，不额外标记修改。
       if (id === "new") d.dirty = newDraftDirty(d);
+      else if (avatarEpoch !== app.state.personaRestoreEpoch && cleanEditor(app.state, id, d))
+        delete app.state.personaDrafts[id];
       renderEditor();
       app.toast(error.message || "读取图片失败", true);
     }
   });
   root.querySelector("[data-remove-avatar]")?.addEventListener("click", () => {
+    cancelRead();
     // 让仍在读取的旧选图结果失效；移除是用户最后一次操作。
     d.avatarToken = (d.avatarToken || 0) + 1;
     d.avatarProcessing = false;
@@ -341,6 +386,8 @@ export function bindPersonas(app) {
       ...(d.avatarPngBase64 !== undefined ? { avatarPngBase64: d.avatarPngBase64 } : {}),
     };
     const submittedConfig = app.state.config;
+    cancelRead();
+    const submittedEpoch = app.state.personaRestoreEpoch;
     app.state.personaSaving = d;
     errorBox.textContent = "";
     setSaving(form, true);
@@ -358,18 +405,23 @@ export function bindPersonas(app) {
     } finally {
       app.state.personaSaving = false;
     }
+    // 保存已完成，但回执可能晚于恢复。先前提交的内容不能再标为当前正文。
+    if (submittedEpoch !== app.state.personaRestoreEpoch) {
+      const s = app.state;
+      if (s.personaDrafts[id] === d) {
+        delete s.personaDrafts[id];
+        if (id === "new" && s.personaSelection === id) s.personaSelection = result.persona.id;
+      }
+      if (s.page === "personas") app.render();
+      return;
+    }
     // A refresh can observe A → B → A with the original revision hash.
     // Never replace a snapshot read during the save with its delayed receipt.
     if (app.state.config === submittedConfig) app.state.config = result.config;
     const savedId = result.persona.id;
     const editor = app.state.personaDrafts[savedId];
     if (!editor || editor === d) {
-      app.state.personaDrafts[savedId] = {
-        ...result.persona,
-        model: result.persona.model || "",
-        configRevision: result.config.revision,
-        dirty: false,
-      };
+      app.state.personaDrafts[savedId] = savedEditor(result.persona, result.persona, result.config.revision);
     }
     if (id === "new" && app.state.personaDrafts.new === d) {
       delete app.state.personaDrafts.new;

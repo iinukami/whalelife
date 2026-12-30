@@ -6,7 +6,7 @@ import { api, escapeHTML as e, availableModels } from "./api.js";
 import { icon, whale } from "./icons.js";
 import { renderRich, detailsState, applyDetailsState, hasVisibleText, personaAvatarMarkup, DEFAULT_PERSONA_AVATAR } from "./rich.js";
 import { renderModels, bindModels } from "./models.js";
-import { renderPersonas, bindPersonas } from "./personas.js";
+import { renderPersonas, bindPersonas, invalidateSavedPersonas, checkPersonaOnFocus } from "./personas.js";
 import { watchEditors } from "./persona-transfer.js";
 import { renderMemory, bindMemory, loadMemory } from "./memory.js";
 import { renderContextMeter } from "./context.js";
@@ -26,6 +26,7 @@ import {
   renderPlugins,
   bindPlugins,
   renderChat,
+  refreshChat,
   bindChat,
   renderLogs,
   bindLogs,
@@ -152,6 +153,7 @@ class ConsoleApp {
       this.storeNavigating = false;
       const route = storeRoute();
       const page = this.pageFromHash();
+      if (page === "personas" && this.state.page !== page) invalidateSavedPersonas(this.state);
       if (route && this.authenticated) {
         if (page !== this.state.page) {
           this.hideStore();
@@ -565,6 +567,7 @@ class ConsoleApp {
       ? { id: input.id }
       : await api("/api/session/current", input ??
       (this.sessionReady ? undefined : { legacyId: localStorage.whaleSession }));
+    if (sequence !== this.sessionSync || this.state.chatBusy) return;
     // 刷新时按上次读到的条数取回同样多，不然只会拿回最后一页、位置全丢
     if (id === this.state.session) this.saveChatView();
     const savedView = this.savedView(id);
@@ -1160,6 +1163,12 @@ class ConsoleApp {
         $("chat-context").textContent = error.message;
     }
   }
+  finishViewSync() {
+    this.syncing = false;
+    if (!this.pendingChatRefresh) return;
+    this.pendingChatRefresh = false;
+    if (this.state.page === "chat" && !this.sessionChanging) void this.syncView();
+  }
   async syncView(options) {
     if ($("store-drawer").open) return;
     const page = this.state.page;
@@ -1169,6 +1178,7 @@ class ConsoleApp {
       this.syncing = true;
       try {
         await this.refreshStatus();
+        if (page === "personas") await checkPersonaOnFocus(this);
         if (page === "chat") {
           await this.refreshSessionContext();
           await this.reconcileSession();
@@ -1176,7 +1186,7 @@ class ConsoleApp {
       } catch (error) {
         if (error.status === 401) this.requireLogin();
       } finally {
-        this.syncing = false;
+        this.finishViewSync();
       }
       return;
     }
@@ -1187,7 +1197,7 @@ class ConsoleApp {
         await this.refreshStatus();
         if (this.state.page === page && before !== extensionSignature(this.state.status)) this.render(true);
       } catch (error) { this.toast(error.message, true); }
-      finally { this.syncing = false; }
+      finally { this.finishViewSync(); }
       return;
     }
     if (
@@ -1206,13 +1216,14 @@ class ConsoleApp {
         if (!this.sessionChanging) refreshBindingSession(this);
         return;
       }
-      if (this.state.page === page && !this.state.chatBusy &&
-          !(page === "overview" && this.content.querySelector("[data-console-access] :focus"))) this.render();
+      // 其他页的同步也可能切换当前会话。期间若已进入聊天，要同步更新发送目标。
+      if ((this.state.page === page || this.state.page === "chat") && !this.state.chatBusy &&
+          !(this.state.page === "overview" && this.content.querySelector("[data-console-access] :focus"))) this.render();
     } catch (error) {
       if (error.status === 401) this.requireLogin();
       else this.toast(error.message, true);
     } finally {
-      this.syncing = false;
+      this.finishViewSync();
     }
   }
   /**
@@ -1245,6 +1256,7 @@ class ConsoleApp {
     button.disabled = true;
     try {
       await this.load();
+      if (this.state.page === "personas") invalidateSavedPersonas(this.state);
       if (this.state.page === "memory") await loadMemory(this);
       this.render(extensionActiveKey(this.state.status, this.state.page).startsWith("plugin:"));
       if (!this.sessionFollowPaused) this.toast("状态已刷新");
@@ -1282,8 +1294,10 @@ class ConsoleApp {
     $("nav-model-count").title = `${count} 个已启用且配置有效的模型`;
     $("nav-model-count").setAttribute("aria-label", `${count} 个可用模型`);
     const markup = page.render(this);
-    if (!preserveExtension || !updateExtensionContent(this.content, markup)) this.content.innerHTML = markup;
-    page.bind?.(this);
+    if (page !== pages.chat || !refreshChat(this, markup)) {
+      if (!preserveExtension || !updateExtensionContent(this.content, markup)) this.content.innerHTML = markup;
+      page.bind?.(this);
+    }
     this.updateConnection();
   }
   configDraft() {
@@ -1549,7 +1563,9 @@ class ConsoleApp {
         }
         this.state.chatBusy = false;
         this.reply = null;
-        this.syncView();
+        // 回执可能比切页时的旧历史先到。只合并刷新需求，绝不重发消息。
+        if (this.syncing && this.state.page === "chat") this.pendingChatRefresh = true;
+        else this.syncView();
         this.updateChatControls();
       }
       if (this.state.page === "chat") this.renderMessages();
@@ -1639,8 +1655,8 @@ class ConsoleApp {
       );
       // 本轮还在跑时按钮不禁用，改成「补充」：这句话并进当前回合，不另起一轮。
       button.disabled = this.sessionChanging || !this.state.session || !this.chatConnected || !selected;
-      button.innerHTML =
-        (this.state.chatBusy ? "补充" : "发送") + " " + icon("send");
+      const label = this.state.chatBusy ? "补充" : "发送";
+      if (button.textContent?.trim() !== label) button.innerHTML = label + " " + icon("send");
     }
     if ($("new-session")) $("new-session").disabled = this.state.chatBusy || this.sessionChanging;
   }
@@ -1970,6 +1986,8 @@ class ConsoleApp {
     } catch {
       return this.toast("消息未发出，原文和图片仍在输入区。", true);
     }
+    // 发送前读到的快照不能覆盖这一轮，哪怕回复已经结束、chatBusy 已恢复为 false。
+    this.sessionSync++;
     this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl) });
     // 记下这一条，服务端没接住时好把原文放回输入框
     this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };

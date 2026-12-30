@@ -810,6 +810,34 @@ for (const local of [true, false]) {
   });
 }
 
+test("恢复前的迟到读取不能覆盖恢复后重新读取的人格", async t => {
+  const { renderPersonas, bindPersonas, invalidateRestoredPersonas } =
+    await import(new URL("../core/ui/personas.js", import.meta.url).href);
+  const app = uiFixture(), s = app.state;
+  const started = deferred<void>(), old = deferred<Response>(), loaded = deferred<void>();
+  s.page = "personas";
+  app.load = async () => {};
+  app.render = () => loaded.resolve();
+  app.content = { querySelector: (key: string) => key === "[data-new-persona]" ? {} : null, querySelectorAll: () => [] };
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, "/api/persona?id=whale");
+    if (++reads === 1) { started.resolve(); return old.promise; }
+    return Response.json({ id: "whale", prompt: "海边", revision: "restored" });
+  });
+  renderPersonas(app);
+  bindPersonas(app);
+  await started.promise;
+  invalidateRestoredPersonas(s);
+  bindPersonas(app);
+  await loaded.promise;
+  old.resolve(Response.json({ id: "whale", prompt: "山里", revision: "old" }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  assert.equal(s.personaDrafts.whale.revision, "restored");
+  assert.match(renderPersonas(app), />海边<\/textarea>/);
+});
+
 for (const mode of ["改名", "首次只改正文", "反序并启用", "别窗改正文", "别窗改名", "旧草稿"]) {
   test(`同窗两份人格草稿依次保存，配置与正文分别校验（${mode}）`, async t => {
     const { bindPersonas, renderPersonas } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
@@ -1080,6 +1108,22 @@ test("persona save-and-activate keeps the current session and messages", async t
   assert.equal(page.app.state.config.activePersona, "helper");
   assert.match(page.notices.at(-1)!, /已启用「研究助手」/);
   assert.deepEqual(page.calls, ["POST /api/persona/config"]);
+});
+
+test("恢复后到达的启用回执不会重新放回旧正文或推进另一份草稿的版本", async t => {
+  const { invalidateRestoredPersonas } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
+  const { app, original, finish, calls, notices } = await pendingActivation(t);
+  const s = app.state, other = s.personaDrafts.whale;
+  s.page = "memory";
+  invalidateRestoredPersonas(s);
+  await finish();
+  assert.equal(s.config, original);
+  assert.equal(s.personaDrafts.helper, undefined);
+  assert.equal(s.personaDrafts.whale, other);
+  assert.equal(other.configRevision, original.revision);
+  assert.equal(other.dirty, true);
+  assert.deepEqual(calls, ["POST /api/persona/config"]);
+  assert.deepEqual(notices, []);
 });
 
 test("a delayed activation updates the list without replacing the other draft's editor", async t => {

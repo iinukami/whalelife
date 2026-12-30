@@ -42,6 +42,48 @@ function fixture(tab = "local-facts", text = "") {
   };
 }
 
+test("only successful restore invalidates saved persona editors and late reads, never pending edits", async t => {
+  const app: any = fixture("backups");
+  const s = app.state;
+  const clean = { prompt: "山里", revision: "mountain", configRevision: "same", dirty: false };
+  const drafts = {
+    edited: { ...clean, prompt: "继续编辑", dirty: true },
+    new: { name: "新建", prompt: "草稿", dirty: true, configRevision: "same" },
+    choosing: { ...clean, avatarProcessing: true },
+    removing: { ...clean, avatarPngBase64: null },
+    uploading: { ...clean, avatarPngBase64: "png" },
+    saving: { ...clean, dirty: true },
+  };
+  const expected = structuredClone(drafts);
+  const loading = { id: "pending", configRevision: "same" };
+  Object.assign(s, {
+    personaSelection: "whale", personaLoadError: "读取失败", personaLoading: loading,
+    personaSaving: drafts.saving, personaDrafts: { ...drafts, whale: clean, other: { ...clean } },
+  });
+  const restore: any = { dataset: { restore: "backup-1" } };
+  app.content.querySelectorAll = (q: string) => q === "[data-restore]" ? [restore] : [];
+  app.dialog = (_title: string, _body: string, confirm: () => Promise<void>) => confirm();
+  app.load = async () => {};
+  let allow = false;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url !== "/api/memory/restore") return Response.json({});
+    assert.equal(init.method, "POST");
+    assert.deepEqual(JSON.parse(String(init.body)), { id: "backup-1" });
+    return allow ? Response.json({ safety_backup: { id: "safety" } })
+      : Response.json({ error: "恢复失败" }, { status: 409 });
+  });
+  bindMemory(app);
+  await assert.rejects(restore.onclick(), /恢复失败/);
+  assert.equal(s.personaDrafts.whale, clean);
+  assert.equal(s.personaLoading, loading);
+  allow = true;
+  await restore.onclick();
+  assert.equal(s.personaSelection, "whale");
+  assert.ok(!s.personaLoading && !s.personaLoadError);
+  assert.deepEqual(s.personaDrafts, expected);
+  for (const [id, draft] of Object.entries(drafts)) assert.equal(s.personaDrafts[id], draft);
+});
+
 test("cognition maintenance exposes provenance and rollback without reviving superseded records", () => {
   const app = fixture("knowledge");
   app.state.memoryDetails = { items: [

@@ -436,28 +436,55 @@ export function bindPlugins(app) {
 export function renderChat(app) {
   const model = activeChat(app);
   const personaName = app.state.status.personaName || "助手";
-  return `<div class="page-heading"><div><div class="eyebrow">PLAYGROUND</div><h1>和${e(personaName)}聊聊</h1><p>测试当前人格的回复，也可以要求记下一条事实。</p></div><div class="heading-actions"><button type="button" class="btn small" id="rename-session" title="给这个会话改名">${icon("edit")}改名</button><a class="btn" href="#bindings">当前会话：${e(sessionName(app.state))} ${icon("sliders")}</a></div></div><section class="panel chat-panel"><div class="chat-header">${personaAvatarMarkup(app.state, { activeFallback: true, className: "avatar" })}<div><h3>${e(app.state.status.personaName || "鲸鲸")}</h3><small>${e(model?.name || "请先选择对话模型")} <span>·</span> ${e(app.state.status.persona)}</small></div><div class="spacer"></div><a href="#bindings" class="btn small link">更换模型 ${icon("sliders")}</a></div><div id="chat-context">${renderContextMeter(app.state.sessionContext, true)}</div><div class="chat-body"><div id="chat-rail" class="chat-rail" role="navigation" aria-label="会话导航" hidden></div><div id="messages" class="messages" aria-live="polite"></div></div><div id="nudge-unsent" class="nudge-unsent" hidden></div><form id="chat-form" class="composer"><textarea id="chat-input" aria-label="聊天消息" placeholder="和${e(personaName)}说点什么…" rows="2"></textarea><div id="composer-images" class="composer-images" hidden></div><div class="composer-footer"><small>Enter 发送 · Shift + Enter 换行</small><label class="btn small attach" title="添加图片（也可直接粘贴或拖进来）">图片<input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label><button id="send" class="btn primary small" type="submit" ${!app.chatConnected || !model ? "disabled" : ""}>${app.state.chatBusy ? "补充" : "发送"} ${icon("send")}</button></div></form></section>`;
+  const target = JSON.stringify([app.generation, app.state.session, app.state.status.persona, model?.id]);
+  return `<div class="page-heading"><div><div class="eyebrow">PLAYGROUND</div><h1>和${e(personaName)}聊聊</h1><p>测试当前人格的回复，也可以要求记下一条事实。</p></div><div class="heading-actions"><button type="button" class="btn small" id="rename-session" title="给这个会话改名">${icon("edit")}改名</button><a class="btn" href="#bindings">当前会话：${e(sessionName(app.state))} ${icon("sliders")}</a></div></div><section class="panel chat-panel"><div class="chat-header">${personaAvatarMarkup(app.state, { activeFallback: true, className: "avatar" })}<div><h3>${e(app.state.status.personaName || "鲸鲸")}</h3><small>${e(model?.name || "请先选择对话模型")} <span>·</span> ${e(app.state.status.persona)}</small></div><div class="spacer"></div><a href="#bindings" class="btn small link">更换模型 ${icon("sliders")}</a></div><div id="chat-context">${renderContextMeter(app.state.sessionContext, true)}</div><div class="chat-body"><div id="chat-rail" class="chat-rail" role="navigation" aria-label="会话导航" hidden></div><div id="messages" class="messages" aria-live="polite"></div></div><div id="nudge-unsent" class="nudge-unsent" hidden></div><form id="chat-form" class="composer" data-chat-target="${e(target)}"><textarea id="chat-input" aria-label="聊天消息" placeholder="和${e(personaName)}说点什么…" rows="2"></textarea><div id="composer-images" class="composer-images" hidden></div><div class="composer-footer"><small>Enter 发送 · Shift + Enter 换行</small><label class="btn small attach" title="添加图片（也可直接粘贴或拖进来）">图片<input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label><button id="send" class="btn primary small" type="submit" ${!app.chatConnected || !model ? "disabled" : ""}>${app.state.chatBusy ? "补充" : "发送"} ${icon("send")}</button></div></form></section>`;
+}
+
+function refreshChatMessages(app) {
+  app.refreshSessionContext();
+  app.renderMessages();
+  const renameBtn = document.querySelector("#rename-session");
+  if (renameBtn) renameBtn.onclick = () => app.renameSession();
+}
+
+// 切回聊天时历史可能在输入或按下发送键之后才返回。保留原表单及其事件，
+// 让浏览器完成本次输入或点击。切换会话、人格、模型或重新登录仍整页重建。
+export function refreshChat(app, markup) {
+  const content = app.content;
+  const form = content.querySelector("#chat-form");
+  if (!form) return false;
+  const template = content.ownerDocument.createElement("template");
+  template.innerHTML = markup;
+  const next = template.content;
+  if (form.dataset.chatTarget !== next.querySelector("#chat-form").dataset.chatTarget) return false;
+  for (const selector of [".page-heading", ".chat-header", "#chat-context"])
+    content.querySelector(selector).replaceWith(next.querySelector(selector));
+  const input = form.querySelector("#chat-input");
+  input.placeholder = next.querySelector("#chat-input").placeholder;
+  refreshChatMessages(app);
+  app.updateChatControls();
+  return true;
 }
 
 export function bindChat(app) {
-  app.refreshSessionContext();
-  app.renderMessages();
+  refreshChatMessages(app);
   const input = document.querySelector("#chat-input");
+  const session = app.state.session;
   input.value = app.state.chatDraft || "";
   input.oninput = () => app.editChatDraft(input.value);
   app.bindImageComposer();
   input.onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
+      if (event.repeat) return;
       document.querySelector("#chat-form").requestSubmit();
     }
   };
   document.querySelector("#chat-form").onsubmit = (event) => {
     event.preventDefault();
+    if (app.sessionChanging || app.state.session !== session) return;
     app.sendMessage();
   };
-  const renameBtn = document.querySelector("#rename-session");
-  if (renameBtn) renameBtn.onclick = () => app.renameSession();
 }
 
 export function renderLogs(app) {
