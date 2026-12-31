@@ -74,6 +74,12 @@ export class SessionQueue {
     return promise;
   }
 
+  /** 只读：这条会话有没有一轮在跑、还有几条在排队。不占执行槽，不改任何状态。 */
+  queueState(id: string): { running: boolean; queued: number } {
+    const lane = this.lanes.get(id);
+    return { running: lane?.running ?? false, queued: lane?.jobs.length ?? 0 };
+  }
+
   private drain(id: string, lane: Lane) {
     if (lane.running) return;
     const job = lane.jobs.shift();

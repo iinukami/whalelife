@@ -171,7 +171,7 @@ function failureMessage(error) {
 function installSteps(plugin) {
   const steps = plugin.steps || [];
   const components = plugin.components || [];
-  return `<ul class="official-plan">${steps.map(step => `<li><span>${e(stepNames[step.action])}</span><strong>${e(step.name || step.id)}</strong><small>v${e(step.version)}</small></li>`).join("")}${components.map(part => `<li><span>从上游下载并校验</span><strong>${e(part.name)}</strong><small>v${e(part.version)}</small></li>`).join("")}</ul>`;
+  return `<ul class="official-plan">${steps.map(step => `<li><span>${e(step.split ? "补装" : stepNames[step.action])}</span><strong>${e(step.name || step.id)}</strong><small>v${e(step.version)}</small></li>`).join("")}${components.map(part => `<li><span>从上游下载并校验</span><strong>${e(part.name)}</strong><small>v${e(part.version)}</small></li>`).join("")}</ul>`;
 }
 
 async function refreshAfterOperation(app, plugin, applied, source) {
@@ -250,10 +250,12 @@ export async function confirmPluginUpdate(app, entry, update, stillCurrent) {
     state.pluginUpdatePreview = null;
     app.storeOfficialChange?.();
   }
-  const body = `<p class="official-dialog-text">${e(entry.name)} 将从 v${e(plan.installedVersion)} 更新到 <strong>v${e(plan.version)}</strong>。配置、数据和该插件原有的启停状态都会保留。</p>` +
+  const splitCount = plan.steps?.filter(step => step.split).length || 0;
+  const body = `<p class="official-dialog-text">${e(entry.name)} 将从 v${e(plan.installedVersion)} 更新到 <strong>v${e(plan.version)}</strong>。配置、数据和启停状态都会保留。</p>` +
     (plan.migratedFrom ? `<div class="official-dialog-text">仓库迁移已通过审核，更新成功后将使用新仓库。
 原仓库　<strong>${e(plan.migratedFrom.replace("https://github.com/", ""))}</strong>
 新仓库　<strong>${e(plan.repository.replace("https://github.com/", ""))}</strong></div>` : "") +
+    (splitCount ? `<p class="official-dialog-text">原有的 ${splitCount} 个子插件已独立发布，本次更新会自动补装。</p>` : "") +
     installSteps(plan);
   openDialog(app, entry, "确认更新 " + entry.name, body, async () => {
     if (!stillCurrent()) throw Error("更新计划已变化，请关闭并重新检查。");

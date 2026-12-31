@@ -101,6 +101,38 @@ test("tool results take precedence over turn references without replay or changi
   assert.match(f.requests[3].at(-1).content, /full/);
 });
 
+test("channel reasoning follows references actually sent, including ones evicted by an ordinary tool", async t => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-14T00:00:00Z") });
+  const route = { channel: "bridge", account: "bot", peer: "peer", persona: "p", permission: "full" as const,
+    includeFinalReasoning: true as const };
+  const run = async (id: string) => {
+    await f.memory.saveSessionMeta(id, {});
+    return f.sessions.dispatchIncoming(id, route, async (generate, turn) => {
+      assert.equal(await generate("核对"), "本次回复");
+      assert.equal(turn.transient, false);
+      return turn.finalReasoning;
+    });
+  };
+  f.tools.entries = new Map([["lookup", { origin: { plugin: "normal" } }]]);
+  f.tools.list = () => [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }];
+  f.tools.call = async () => ({ ok: true, result: "普通结果".repeat(250) });
+  f.respond(input => input.messages.at(-1).role === "tool"
+    ? { ...answer(), reasoning_content: "思考" }
+    : { ...answer(""), toolCalls: [{ id: "one", name: "lookup", arguments: "{}" }] });
+  assert.equal(await run("baseline"), "思考");
+  const fit = (index: number) => estimateTokens(promptText(f.requests[index]) + JSON.stringify(f.tools.list())) + 512 + 20;
+  t.after(f.sessions.contextProviders.register("probe", new AbortController().signal, () => "临时参考"));
+  f.config.models[0].context_window = fit(1);
+  assert.equal(await run("later"), undefined);
+  assert.match(JSON.stringify(f.requests[2]), /临时参考/);
+  assert.deepEqual(f.requests[3], f.requests[1]);
+  f.config.models[0].context_window = fit(0);
+  f.respond(() => ({ ...answer(), reasoning_content: "思考" }));
+  assert.equal(await run("before"), "思考");
+  assert.deepEqual(f.requests[4], f.requests[0]);
+});
+
 test("outbound function definitions stay byte-identical after re-registration", async t => {
   const requests: any[] = [];
   t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {

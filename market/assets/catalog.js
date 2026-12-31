@@ -2722,7 +2722,150 @@ window.WHALELIFE_CATALOG = {
           ]
         }
       ],
-      "icon": "assets/community-icons/54423ad06fa30492927f7eab01196b9e8d39fe2efbcd63a01a8cd651f7291c64.png"
+      "icon": "assets/community-icons/54423ad06fa30492927f7eab01196b9e8d39fe2efbcd63a01a8cd651f7291c64.png",
+      "split": {
+        "version": "0.7.1",
+        "description": "集中管理本机代理。随附 DSH 和 Marvis。升级时会为已有适配器补装对应独立包。",
+        "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/blob/2ad51f4730d97922a0de44a17f22ff0f1edd3e68/README.md",
+        "verifiedReleases": [
+          {
+            "version": "0.7.1",
+            "hostRange": ">=0.1.43 <0.2.0",
+            "platform": "win32",
+            "arch": "x64",
+            "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/releases/download/v0.7.1/agents-0.7.1.wlpkg.gz",
+            "sizeBytes": 65824,
+            "sha256": "c82af0251393a59dc404c68381040de8c586fe8854607101af54fef1fede3e42",
+            "dependencies": {},
+            "bundledPluginIds": [
+              "agents/dsh",
+              "agents/marvis"
+            ]
+          }
+        ],
+        "children": [
+          {
+            "id": "agents/codex",
+            "name": "无头 Codex",
+            "version": "0.7.2",
+            "author": "SSSSmallSlimeSmile",
+            "description": "后台执行 Codex 任务，查看运行记录和线程。",
+            "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-codex",
+            "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-codex/blob/48dfdb3cc231fe334376462cb1df18d4843d1454/README.md",
+            "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-codex/issues",
+            "dependencies": [
+              "agents"
+            ],
+            "collected": "2026-12-31",
+            "stars": 0,
+            "verifiedReleases": [
+              {
+                "version": "0.7.2",
+                "hostRange": ">=0.1.43 <0.2.0",
+                "platform": "win32",
+                "arch": "x64",
+                "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-codex/releases/download/v0.7.2/agents-codex-0.7.2.wlpkg.gz",
+                "sizeBytes": 99683,
+                "sha256": "1f8a817b24b4c69a50e592cd76c063cdd33bebd0a8a06311fc0a8585af2a5388",
+                "dependencies": {
+                  "agents": "0.7.1"
+                }
+              }
+            ],
+            "icon": "assets/community-icons/d28c376568709f41ae8751457b954996fc808f924125c0b8b5406d7b94fb8999.png"
+          },
+          {
+            "id": "agents/opencode",
+            "name": "无头 OpenCode",
+            "version": "0.7.2",
+            "author": "SSSSmallSlimeSmile",
+            "description": "通过本机或局域网 OpenCode HTTP API 跑任务，支持续会话与 CLI 回退。",
+            "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-opencode",
+            "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-opencode/blob/d9c13aaa2af80269d64b42a1feead1f09f0e88d1/README.md",
+            "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-opencode/issues",
+            "dependencies": [
+              "agents"
+            ],
+            "collected": "2026-12-31",
+            "stars": 0,
+            "verifiedReleases": [
+              {
+                "version": "0.7.2",
+                "hostRange": ">=0.1.43 <0.2.0",
+                "platform": "win32",
+                "arch": "x64",
+                "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-opencode/releases/download/v0.7.2/agents-opencode-0.7.2.wlpkg.gz",
+                "sizeBytes": 77299,
+                "sha256": "0680e4e949b40f534f824609d8c3e6387530e92d7697ae848a0d529ebec7f3da",
+                "dependencies": {
+                  "agents": "0.7.1"
+                }
+              }
+            ],
+            "icon": "assets/community-icons/37e3eb8046e0bffdd1f45b18badf63866334e1604810cf449f6b2f0985c8f0cd.png"
+          },
+          {
+            "id": "agents/antigravity",
+            "name": "无头 Antigravity",
+            "version": "0.7.2",
+            "author": "SSSSmallSlimeSmile",
+            "description": "查看 Antigravity 后端状态并派发任务。",
+            "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-antigravity",
+            "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-antigravity/blob/58b52f6bed2c40cc847c0c47e5bef64c4f258d63/README.md",
+            "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-antigravity/issues",
+            "dependencies": [
+              "agents"
+            ],
+            "collected": "2026-12-31",
+            "stars": 0,
+            "verifiedReleases": [
+              {
+                "version": "0.7.2",
+                "hostRange": ">=0.1.43 <0.2.0",
+                "platform": "win32",
+                "arch": "x64",
+                "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-antigravity/releases/download/v0.7.2/agents-antigravity-0.7.2.wlpkg.gz",
+                "sizeBytes": 69017,
+                "sha256": "dbc786f14829e14382cd3e4858cbfc26fdc1f91a3ddd2992ae623924514b538b",
+                "dependencies": {
+                  "agents": "0.7.1"
+                }
+              }
+            ],
+            "icon": "assets/community-icons/5c8d92e3686587ce16e9e53d419dbebc98bcf6c6c7191da3636d7f671afd46ee.png"
+          },
+          {
+            "id": "agents/workbuddy",
+            "name": "无头 WorkBuddy",
+            "version": "0.7.2",
+            "author": "SSSSmallSlimeSmile",
+            "description": "管理 WorkBuddy 登录服务，检查 CLI 并试用。",
+            "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-workbuddy",
+            "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-workbuddy/blob/8d1683498eca75d073395505250cc13f19daa90d/README.md",
+            "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-workbuddy/issues",
+            "dependencies": [
+              "agents"
+            ],
+            "collected": "2026-12-31",
+            "stars": 0,
+            "verifiedReleases": [
+              {
+                "version": "0.7.2",
+                "hostRange": ">=0.1.43 <0.2.0",
+                "platform": "win32",
+                "arch": "x64",
+                "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents-workbuddy/releases/download/v0.7.2/agents-workbuddy-0.7.2.wlpkg.gz",
+                "sizeBytes": 64649,
+                "sha256": "0817c8f140876615d32fba61c8f8b18951e7a470bf894392565dbfaba489bec2",
+                "dependencies": {
+                  "agents": "0.7.1"
+                }
+              }
+            ],
+            "icon": "assets/community-icons/f101c1e777dac49e31359f97130d1d34267c175f0e6dda0ee89c057926785758.png"
+          }
+        ]
+      }
     },
     {
       "id": "mcp",
@@ -3537,17 +3680,30 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "buddy-credits",
-      "version": "0.1.18",
+      "version": "0.1.36",
       "name": "WorkBuddy",
       "author": "ZweiEins",
-      "description": "查看 WorkBuddy 积分和消耗，管理本地反代。默认开启自动签到，启用时会检查本机已有账号并尝试恢复反代。",
+      "description": "查看积分和消耗，管理本地反代，随包提供子代理。默认开启自动签到，启用时检查本机已有账号并尝试恢复反代。",
       "repository": "https://github.com/ZweiEins/whalelife-aixi-kan",
-      "installation": "https://github.com/ZweiEins/whalelife-aixi-kan/blob/267a170b678cb99c5e5ae9fcb191205e0160eb55/README.md",
+      "installation": "https://github.com/ZweiEins/whalelife-aixi-kan/blob/b5c66ba3c4ecfa14e80091dc96faa7f5f5ec4055/README.md",
       "feedback": "https://github.com/ZweiEins/whalelife-aixi-kan/issues",
       "dependencies": [],
       "collected": "2026-12-29",
       "stars": 3,
       "verifiedReleases": [
+        {
+          "version": "0.1.36",
+          "hostRange": ">=0.1.42 <0.2.0",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/ZweiEins/whalelife-aixi-kan/releases/download/v0.1.36/buddy-credits-0.1.36.wlpkg.gz",
+          "sizeBytes": 334613,
+          "sha256": "19163ff5cd22b77b95a6fdd2d7486bdc9b6d47be0ad18a134c73bd4d8cad9384",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "buddy-credits/subagent"
+          ]
+        },
         {
           "version": "0.1.18",
           "hostRange": ">=0.1.35 <0.2.0",

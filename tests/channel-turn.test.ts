@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Channels, type ChannelHandle } from "../core/channels.ts";
-import type { ChannelProgressEvent, ChannelTurn, IncomingMessageData } from "../core/plugin-api.ts";
+import type { Context } from "../core/context.ts";
+import type { ChannelProgressEvent, ChannelProgressUpdate, ChannelTurn, IncomingMessageData } from "../core/plugin-api.ts";
 import { Tools } from "../core/tools.ts";
 import { Sessions } from "../core/session.ts";
 import { Memory } from "../core/memory.ts";
@@ -575,6 +576,66 @@ test("a slow observer never delays delivery, only keeps bounded pending previews
     ]);
   }
   assert.deepEqual(f.deliveries.map(d => d.text), ["最终回答", "最终回答"]);
+});
+
+test("appending an image withdraws the draft and gives one final-only notice through tool continuation and retry", async t => {
+  const f = await progressFixture(t), gate = f.gate();
+  const events: ChannelProgressUpdate[] = [];
+  const channel = f.channels.register({
+    id: "mock", account: "images", persona: "a", permission: "full", receiveReplyReasoning: true,
+    async send(outgoing) {
+      f.deliveries.push(outgoing);
+      if (f.deliveries.length === 1) throw Error("模拟投递失败");
+    },
+  });
+  let actions = 0;
+  f.tools.register({ name: "check", schema: {}, run: () => { actions++; return "ok"; } });
+  f.respond(async input => {
+    if (f.requests.length === 1) {
+      input.onChunk("旧候选");
+      await gate.promise;
+      return answer("旧候选");
+    }
+    assert.equal(input.onReasoning, undefined);
+    assert.equal(input.onChunk, undefined);
+    if (f.requests.length === 2) return { text: "", toolCalls: [{ name: "check", id: "PRIVATE_ID", arguments: "{}" }] };
+    return { ...answer(), reasoning_content: "PRIVATE_THINKING" };
+  });
+  const first = message("start");
+  const turn = await channel.openTurn!(first, {
+    includeReasoning: true, onProgressWithStatus(batch) { events.push(...batch); },
+  });
+  await until(() => events.some(e => e.type === "chunk"));
+  assert.equal((await turn.append({ ...message("extra"), images: [picture()] })).status, "accepted");
+  gate.resolve();
+  assert.equal((await turn.result()).status, "delivery_failed");
+  await until(() => events.at(-1)?.type === "end");
+  assert.deepEqual(events.map(e => e.type), ["chunk", "reset", "preview", "tool", "tool", "end"]);
+  assert.deepEqual(events[2], { type: "preview", mode: "final_only", round: 2 });
+  assert.equal((await channel.retry(first.peer, first.messageId)).status, "sent");
+  assert.equal(f.requests.length, 3);
+  assert.equal(actions, 1);
+  assert.equal(events.length, 6);
+  assert.deepEqual(f.deliveries.map(d => [d.text, d.reasoning]), [["最终答案", undefined], ["最终答案", undefined]]);
+  assert.doesNotMatch(JSON.stringify([events, f.deliveries]), /PRIVATE_|iVBORw/);
+});
+
+test("a plugin reference leaves the local Web console's own stream unchanged", async t => {
+  const f = await fixture(t);
+  t.after(f.sessions.contextProviders.register("reference", new AbortController().signal, () => "PRIVATE_REFERENCE"));
+  await f.memory.saveSessionMeta("local", {});
+  const chunks: string[] = [], thinking: string[] = [];
+  f.respond(input => {
+    assert.match(JSON.stringify(input.messages), /PRIVATE_REFERENCE/);
+    input.onReasoning("仅展示");
+    input.onChunk("回答");
+    return answer("回答");
+  });
+  await f.channels.web("local", "提问", value => chunks.push(value), undefined, "a", undefined, undefined,
+    value => thinking.push(value));
+  assert.equal(chunks.join(""), "回答");
+  assert.deepEqual(thinking, ["仅展示"]);
+  assert.doesNotMatch(await diskText(f.memory.root), /PRIVATE_REFERENCE|仅展示/);
 });
 
 test("temporary context from a different plugin stays out of inbound previews", async t => {
@@ -1161,6 +1222,34 @@ test("an isolated installed plugin uses open, append, close and result through t
   assert.deepEqual(rows.map((row: any) => row.text), ["RPC原始输入", "RPC追加输入", "RPC最终回复"]);
   assert.ok(rows.every((row: any) => row.origin.plugin === "turn-rpc"));
 });
+
+for (const entry of ["receive", "openTurn"]) {
+  test(`an isolated channel omits final reasoning only for injected references via ${entry} without progress`, { timeout: 15000 }, async t => {
+    const f = await isolatedFixture(t);
+    f.app.config.channel_reasoning_visible = true;
+    const marker = "SYNTHETIC_PRIVATE_REFERENCE";
+    f.respond(({ messages }) => ({ ...answer(), reasoning_content: JSON.stringify(messages).includes(marker)
+      ? `参考了${marker}` : "SYNTHETIC_ORDINARY_REASONING" }));
+    for (const id of ["ordinary", "injected", "blank"]) {
+      if (id === "injected") await f.app.runtime.load("reference", { name: "Reference" }, (ctx: Context) => {
+        ctx.sessions.registerContextProvider!(({ text }) => text === "blank" ? "  \n " : marker);
+      });
+      if (entry === "openTurn") await f.api.open(id, message(id));
+      const result = entry === "receive" ? await f.api.receive(message(id)) : await f.api.result(id);
+      assert.equal(result.status, "sent");
+      assert.equal(result.text, "最终答案");
+      assert.doesNotMatch(JSON.stringify(result), /SYNTHETIC_/);
+    }
+    assert.deepEqual(f.requests.map(rows => JSON.stringify(rows).includes(marker)), [false, true, false]);
+    assert.doesNotMatch(await diskText(join(f.root, "memory")), /SYNTHETIC_/);
+    const delivered = await f.api.deliveries();
+    assert.deepEqual(delivered.map((row: any) => row.text), ["最终答案", "最终答案", "最终答案"]);
+    assert.equal(delivered[0].reasoning, "SYNTHETIC_ORDINARY_REASONING");
+    assert.equal(delivered[2].reasoning, "SYNTHETIC_ORDINARY_REASONING");
+    assert.doesNotMatch(JSON.stringify(delivered[1]), /SYNTHETIC_/);
+    assert.equal(Object.hasOwn(delivered[1], "reasoning"), false);
+  });
+}
 
 test("an isolated channel snapshots each sender profile once across receive, openTurn and append", { timeout: 15000 }, async t => {
   const f = await isolatedFixture(t);

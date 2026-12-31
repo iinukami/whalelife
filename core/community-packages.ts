@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { parse } from "yaml";
 import { PluginPackages, type PackageEntry, type PackageRelease } from "./official-plugins.ts";
 import { directoryAt, isPackageDataPath, verifiedPackageManifests, verifyRuntimePath } from "./official-package-files.ts";
-import { reviewedCommunityEntries, isReservedPluginId } from "./community-reviews.ts";
+import { reviewedCommunityEntries, recheckCommunityEntries, isReservedPluginId } from "./community-reviews.ts";
 import { readPackageInstalls } from "./community-install-receipts.ts";
 import { assertPluginCompatibility } from "./plugin-compatibility.ts";
 import { validPluginId } from "./plugin-state.ts";
@@ -22,6 +22,7 @@ export type RepositoryMigration = { fromRepository: string; toRepository: string
 export type ReviewedCommunityEntry = {
   id: string; name: string; repository: string; installation: string; description: string; version?: string;
   dependencies: string[]; verifiedReleases?: ReviewedCommunityRelease[]; repositoryMigrations?: RepositoryMigration[];
+  splitPluginIds?: string[];
 };
 const directory = (id: string) => "plugins/" + id.split("/").join("/sub/");
 const repositoryKey = (url: string) => url.replace(/\/$/, "").toLowerCase();
@@ -35,7 +36,7 @@ const officialAliases = new Map(official.map(e => [e.id, officialId(e)]));
 
 function reviewedPackage(record: ReviewedCommunityEntry): PackageEntry {
   return {id:record.id, name:record.name, repository:record.repository, parentId:null, community:true,
-    repositoryMigrations:record.repositoryMigrations,
+    repositoryMigrations:record.repositoryMigrations, splitPluginIds:record.splitPluginIds,
     requiredPlugins:record.dependencies, verifiedReleases:record.verifiedReleases ?? []};
 }
 /** Only preserved data (including data belonging to a previously removed child) can occupy a fresh target. */
@@ -107,7 +108,7 @@ export class CommunityPackages {
   private manager: PluginPackages;
   constructor(runtime: Runtime, records: readonly ReviewedCommunityEntry[], officialEntries = official) {
     const entries: PackageEntry[] = [];
-    for (const record of reviewedCommunityEntries({ official: [], community: records })) {
+    for (const record of recheckCommunityEntries(records)) {
       if (runtime.records.get(record.id.split("/")[0])?.manifest.builtin || !record.verifiedReleases?.length) continue;
       entries.push(reviewedPackage(record));
     }
@@ -147,7 +148,8 @@ export class CommunityPackages {
     return { plugins: plugins.filter(p => this.ids.has(p.id)).map(p => {
       const recognized = p.installed && p.recognized;
       const action = recognized ? "installed" : !p.installed && p.action === "install" ? "install" : "blocked";
-      const reason = recognized ? "" : p.installed ? "已发现同名插件，无法确认文件归属，原文件已保留。" + p.reason : p.reason;
+      const reason = recognized ? "" : p.installed && !p.bundledOwner
+        ? "已发现同名插件，无法确认文件归属，原文件已保留。" + p.reason : p.reason;
       return { ...p, action, reason, buttonLabel: recognized ? "已安装" : p.label || "无法安装",
         steps: action === "install" ? p.steps : [], planKey: action === "install" ? p.planKey : "" };
     }) };

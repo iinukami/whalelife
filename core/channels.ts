@@ -77,6 +77,7 @@ export type RebindOptions = {
 };
 export interface ChannelHandle {
   readonly supportsProgress?: true;
+  readonly supportsProgressStatus?: true;
   readonly supportsSenderProfile?: true;
   readonly supportsImageInput?: true;
   readonly supportsConfirmedText?: true;
@@ -265,8 +266,8 @@ export class Channels {
     const describe = reg.adapter.describeImages;
     const include = message && reg.adapter.receiveReplyReasoning === true && this.config.channel_reasoning_visible === true;
     const visible = include && options?.includeReasoning === true ? () => this.config.channel_reasoning_visible === true : undefined;
-    const progress = typeof options?.onProgress === "function"
-      ? new ChannelProgress(options.onProgress, () => !reg.controller.signal.aborted, visible) : undefined;
+    const progress = typeof options?.onProgressWithStatus === "function" || typeof options?.onProgress === "function"
+      ? new ChannelProgress(options, () => !reg.controller.signal.aborted, visible) : undefined;
     return {
       channel: reg.adapter.id, account: reg.adapter.account, peer,
       sender: message?.sender, messageId: message?.messageId,
@@ -862,6 +863,7 @@ export class Channels {
     const reg = { adapter: { ...adapter }, owner, controller: new AbortController() } as Registration;
     const handle: ChannelHandle = {
       supportsProgress: true,
+      supportsProgressStatus: true,
       supportsSenderProfile: true,
       supportsImageInput: true,
       supportsConfirmedText: true,

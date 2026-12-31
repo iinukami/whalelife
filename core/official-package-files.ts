@@ -696,7 +696,8 @@ async function replacementPaths(root: string, tree: string, old: OfficialPackage
 }
 
 /** The caller stops the target before switching and stops a failed trial before rollback. */
-export async function replaceOfficialFiles(root: string, oldSpec: OfficialPackageSpec, newSpec: OfficialPackageSpec, transactionId?: string) {
+export async function replaceOfficialFiles(root: string, oldSpec: OfficialPackageSpec, newSpec: OfficialPackageSpec,
+    transactionId?: string, split: readonly OfficialPackageSpec[] = []) {
   root = resolve(root);
   return serialized(root, async () => {
     if (oldSpec.directory !== newSpec.directory || newSpec.recognitionOnly) throw Error("更新必须替换同一插件的已审核发行包。");
@@ -706,6 +707,17 @@ export async function replaceOfficialFiles(root: string, oldSpec: OfficialPackag
     const oldFiles = { ...oldSpec, preserve }, newFiles = { ...newSpec, preserve, ...(runtime.length && {runtimePaths:runtime}) };
     await checkPendingReplacement(root, directory);
     const old = await releaseAt(root, oldFiles), next = await releaseAt(root, newFiles);
+    // A split child is part of the old tree. Build its independent replacement inside
+    // the private candidate, so the existing journal and the single swap cover both.
+    const childrenToStage = [];
+    for (const child of split) {
+      const path = child.directory.slice(directory.length + 1);
+      if (!child.directory.startsWith(directory + "/") || !/^sub\/[a-z][a-z0-9-]*$/.test(path) ||
+          child.recognitionOnly || !old.inventory.byPath.has(path + "/plugin.yaml") || next.inventory.directories.has(path))
+        throw Error("独立子包与原发行包的文件归属不符：" + child.directory);
+      const source = await releaseAt(root, child);
+      childrenToStage.push({path, child, source});
+    }
     checkRuntimeInventory(old.inventory, runtime);
     const base = join(root, directory);
     if (!await directoryAt(root, directory)) throw Error("原版本程序文件缺失，无法安全更新。");
@@ -756,6 +768,12 @@ export async function replaceOfficialFiles(root: string, oldSpec: OfficialPackag
       };
       await writeFile(join(stage, "transaction.json"), JSON.stringify(journal), { flag: "wx", mode: 0o600, flush: true });
       await readPackage(next.archive, candidate, next.inventory);
+      for (const {path, source} of childrenToStage) {
+        await directoryAt(candidate, "sub", true);
+        const target = join(candidate, path);
+        await mkdir(target);
+        await readPackage(source.archive, target, source.inventory);
+      }
       if (!await directoryAt(root, directory) || await replacementIdentity(base) !== oldIdentity) throw Error("更新前插件路径已变化。");
       const configs = await mergedConfigs(root, oldFiles, newFiles, old.inventory, next.inventory, candidate);
       // Only the private trial tree receives the merged bytes. The original is
@@ -786,6 +804,11 @@ export async function replaceOfficialFiles(root: string, oldSpec: OfficialPackag
       }
       for (const [path, stamp] of stamps) {
         if (await dataStamp(path) !== stamp) throw Error("复制期间插件资料已变化，请等待写入结束后再试：" + path);
+      }
+      for (const {path, child, source} of childrenToStage) {
+        const files = {...child, directory:"candidate/" + path};
+        if ((await inspectTree(stage, files, source.inventory, true)).state !== "installed")
+          throw Error("切换前独立子包文件已变化：" + path);
       }
       if (await replacementIdentity(candidate) !== trialIdentity ||
           (await inspectTree(stage, { ...newFiles, directory: "candidate",

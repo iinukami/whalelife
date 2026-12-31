@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { catalog } from "./check-official.mjs";
+import { catalog, displayCatalog } from "./check-official.mjs";
 
 const args = process.argv.slice(2);
 assert.ok(args.length === 0 || (args.length === 1 && args[0] === "--check"),
@@ -21,7 +21,7 @@ function destination(url) {
   return "<" + new URL(url).href.replaceAll("|", "%7C").replaceAll("&", "&amp;") + ">";
 }
 
-const names = new Map([...catalog.official, ...catalog.community].map(entry => [entry.id, entry.name]));
+const names = new Map([...catalog.official, ...displayCatalog.community].map(entry => [entry.id, entry.name]));
 function table(entries) {
   const rows = ["| 插件 | 收录版本 | 作者 | 用途 | 必需插件 | 相关链接 |", "| --- | --- | --- | --- | --- | --- |"];
   for (const entry of entries) {
@@ -37,7 +37,7 @@ function table(entries) {
   return rows.join("\n");
 }
 
-const community = [...catalog.community].sort((a, b) =>
+const community = [...displayCatalog.community].sort((a, b) =>
   b.stars - a.stars || b.collected.localeCompare(a.collected) || a.id.localeCompare(b.id));
 const readme = [
   "<!-- Generated from catalog.json by tools/generate-catalog.mjs. -->",

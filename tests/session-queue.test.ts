@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { WebSocket } from "ws";
 import { boot } from "../core/index.ts";
 import { SessionQueue } from "../core/session-queue.ts";
+import { pluginServices } from "../core/plugin-services.ts";
 import { MemoryAdmin } from "../core/memory-admin.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 import { queuedStarter } from "./queued-starter.ts";
@@ -388,4 +389,67 @@ test("a sealed Web turn acknowledges its duplicates and rejects new text until d
   const rows = await f.app.memory.readSession(f.id);
   assert.equal(rows.filter((row: any) => row.text === "accepted addition").length, 1);
   assert.ok(!rows.some((row: any) => row.text === "late addition"));
+});
+
+test("queue state is a read-only snapshot of running and waiting work, and never reserves the slot", async () => {
+  const locks = new Set<string>(), queue = new SessionQueue(locks), gate = deferred();
+  assert.deepEqual(queue.queueState("idle"), { running: false, queued: 0 });
+  const running = queue.submit("s", signal(), () => gate.promise);
+  const wait = (label: string) => queue.submit("s", signal(), async () => label, { wait: true });
+  const one = wait("one"), two = wait("two");
+  await until(() => queue.queueState("s").running && queue.queueState("s").queued === 2);
+  assert.deepEqual(queue.queueState("s"), { running: true, queued: 2 });
+  assert.deepEqual(queue.queueState("other"), { running: false, queued: 0 });
+  assert.equal(locks.has("s"), true, "reading state must not change the lock");
+  gate.resolve(); await Promise.all([running, one, two]);
+  assert.deepEqual(queue.queueState("s"), { running: false, queued: 0 });
+  await until(() => locks.size === 0);
+});
+
+test("a plugin can read the session slot state before deciding to enqueue", async t => {
+  const f = await fixture(t), api = pluginServices(f.app.config, f.app.modelConfig, f.app.sessions, f.app.memory)
+    .sessions.plugin("queue-state-probe", new AbortController().signal);
+  assert.equal(typeof api.queueState, "function");
+  assert.deepEqual(await api.queueState!(f.id), { running: false, queued: 0, busy: false });
+  const gate = f.hold(), turn = f.app.channels.web(f.id, "先看队列再决定", () => {});
+  await gate.started;
+  assert.deepEqual(await api.queueState!(f.id), { running: true, queued: 0, busy: true });
+  gate.release(); await turn;
+  await until(async () => !(await api.queueState!(f.id)).busy);
+  assert.throws(() => f.app.sessions.queueState("../bad"), /无效|不允许|会话|id/);
+});
+
+test("session slot state answers unknown and maintenance-locked sessions without throwing", async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.app.sessions.queueState("never-created"), { running: false, queued: 0, busy: false });
+  f.app.sessions.locks.add(f.id);
+  try {
+    const held = await f.app.sessions.queueState(f.id);
+    assert.equal(held.busy, true, "a maintenance lock must read as busy");
+    assert.equal(held.running, false);
+  } finally { f.app.sessions.locks.delete(f.id); }
+  assert.deepEqual(await f.app.sessions.queueState(f.id), { running: false, queued: 0, busy: false });
+});
+
+test("queue state reports only the session being deleted as busy", async t => {
+  const { app, id } = await fixture(t);
+  const admin = new MemoryAdmin(app.memory, app.sessions, app.logger);
+  const other = await app.sessions.create();
+  const deleting = admin.deleteSession({ id });
+  const held = app.sessions.queueState(id), independent = app.sessions.queueState(other);
+  await deleting;
+  assert.deepEqual(held, { running: false, queued: 0, busy: true });
+  assert.deepEqual(independent, { running: false, queued: 0, busy: false });
+  assert.deepEqual(app.sessions.queueState(id), { running: false, queued: 0, busy: false });
+});
+
+test("queue state reports memory restore as busy and clears when it finishes", async t => {
+  const { app, id } = await fixture(t);
+  const admin = new MemoryAdmin(app.memory, app.sessions, app.logger);
+  const backup = await admin.backup();
+  const restoring = admin.restore({ id: backup.id });
+  const held = app.sessions.queueState(id);
+  await restoring;
+  assert.deepEqual(held, { running: false, queued: 0, busy: true });
+  assert.deepEqual(app.sessions.queueState(id), { running: false, queued: 0, busy: false });
 });

@@ -4,7 +4,7 @@
  */
 import { readFileSync } from "node:fs";
 import { validPluginId } from "./plugin-state.ts";
-import { parseHostRange } from "./package-host-range.ts";
+import { compareVersions, parseHostRange } from "./package-host-range.ts";
 import { mutableJsonPaths, reviewedRuntimeFields } from "./package-mutable-json.ts";
 import { marketMetadata } from "./market-download.ts";
 import { networkFetch, type NetworkFetch } from "./network-proxy.ts";
@@ -106,7 +106,70 @@ function reviewedRelease(value: unknown, id: string, repository: string, require
     ...(parentCompatibility === "minimum" ? { parentCompatibility } : {}) };
 }
 
+const overlaps = (a: string, b: string) => a === b || a === "any" || b === "any";
+
+// Keep the old listing intact for clients which cannot hand bundled files over to new owners.
+// Do not let split metadata override the parent's repository, identity or dependencies.
+function expandSplit(entry: Record<string, unknown>, id: string) {
+  const {split, ...parent} = entry;
+  if (!record(split) || Object.keys(split).some(key => !["version","description","installation","verifiedReleases","children"].includes(key)) ||
+      !version(split.version) || typeof split.description !== "string" || typeof split.installation !== "string" ||
+      !Array.isArray(parent.verifiedReleases) || !parent.verifiedReleases.length ||
+      !Array.isArray(split.verifiedReleases) || !split.verifiedReleases.length ||
+      split.verifiedReleases.length + parent.verifiedReleases.length > 256 || !Array.isArray(split.children) ||
+      !split.children.length || split.children.length > 128)
+    return invalid(id, "split 须保留旧包，登记新版父包及独立子插件");
+  const splitPluginIds = split.children.map(child => {
+    if (!record(child) || !pluginId(child.id) || !child.id.includes("/") || child.id.slice(0, child.id.lastIndexOf("/")) !== id ||
+        Object.hasOwn(child, "split") || Object.hasOwn(child, "splitPluginIds"))
+      return invalid(id, "拆包子项须为完整的独立插件条目");
+    return child.id;
+  });
+  if (new Set(splitPluginIds).size !== splitPluginIds.length) return invalid(id, "拆包子项重复登记");
+  if (!split.verifiedReleases.some(row => record(row) && row.version === split.version))
+    return invalid(id, "拆包展示版本没有已审核的父包");
+  for (const current of split.verifiedReleases) {
+    if (!record(current) || !version(current.version) || typeof current.platform !== "string" || typeof current.arch !== "string")
+      return invalid(id, "新版父包登记不完整");
+    const bundled = current.bundledPluginIds ?? [];
+    if (!idList(bundled) || splitPluginIds.some(child => bundled.includes(child)))
+      return invalid(id, "新版父包不能仍携带已拆出的子插件");
+    const covered = new Set([...bundled, ...splitPluginIds]);
+    for (const old of parent.verifiedReleases) {
+      if (!record(old) || typeof old.platform !== "string" || typeof old.arch !== "string" ||
+          !overlaps(old.platform, current.platform) || !overlaps(old.arch, current.arch) || !idList(old.bundledPluginIds)) continue;
+      for (const child of old.bundledPluginIds) if (!covered.has(child))
+        return invalid(id, "旧包中的子插件缺少拆包登记：" + child);
+    }
+  }
+  return [{...parent, version:split.version, description:split.description, installation:split.installation,
+    verifiedReleases:[...split.verifiedReleases, ...parent.verifiedReleases], splitPluginIds}, ...split.children];
+}
+
+function checkSplit(parent: ReviewedCommunityEntry, children: Map<string, ReviewedCommunityEntry>) {
+  const releases = parent.verifiedReleases ?? [];
+  for (const id of parent.splitPluginIds ?? []) {
+    const child = children.get(id);
+    const prior = releases.filter(row => row.bundledPluginIds?.includes(id));
+    if (!prior.length || !child?.verifiedReleases?.length)
+      invalid(parent.id, "拆包需要旧版随包记录和已审核的独立子包：" + id);
+    for (const release of child.verifiedReleases) {
+      const required = release.dependencies[parent.id];
+      const supports = (row: ReviewedCommunityRelease) => overlaps(row.platform, release.platform) && overlaps(row.arch, release.arch);
+      if (!prior.some(row => compareVersions(row.version, required) < 0) ||
+          !releases.some(row => supports(row) && row.version === required && !row.bundledPluginIds?.includes(id)) ||
+          prior.some(row => supports(row) && (row.version === required ||
+            (release.parentCompatibility === "minimum" && compareVersions(row.version, required) > 0))))
+        invalid(parent.id, "独立子包必须依赖已经拆出的父包版本：" + id);
+    }
+  }
+}
+
 function reviewedEntry(entry: Record<string, unknown>, id: string, primaryIds: ReadonlySet<string>, includeManual: boolean) {
+  const splitPluginIds = entry.splitPluginIds;
+  if (splitPluginIds !== undefined && (!idList(splitPluginIds) || !splitPluginIds.length ||
+      splitPluginIds.some(child => !child.includes("/") || child.slice(0, child.lastIndexOf("/")) !== id)))
+    return invalid(id, "拆包仅允许已审核的直属子插件，不能重复登记");
   if (Object.hasOwn(entry, "parentCompatibility")) return invalid(id, "parentCompatibility 须登记在已审核发行包中");
   if (Object.hasOwn(entry, "mutableJson")) return invalid(id, "mutableJson 须登记在已审核发行包中");
   if (Object.hasOwn(entry, "runtimePaths")) return invalid(id, "runtimePaths 须登记在已审核发行包中");
@@ -124,11 +187,10 @@ function reviewedEntry(entry: Record<string, unknown>, id: string, primaryIds: R
   for (const value of listedReleases) {
     const release = reviewedRelease(value, id, entry.repository, entry.dependencies);
     const minimumHost = parseHostRange(release.hostRange)!.minimum;
-    const overlaps = (a: string, b: string) => a === b || a === "any" || b === "any";
     if (releases.some(prev => prev.version === release.version && parseHostRange(prev.hostRange)!.minimum === minimumHost &&
       overlaps(prev.platform, release.platform) && overlaps(prev.arch, release.arch))) return invalid(id, "同版本的平台匹配重复");
     for (const child of release.bundledPluginIds ?? [])
-      if (primaryIds.has(child)) return invalid(id, "包内子插件 ID 已被占用：" + child);
+      if (primaryIds.has(child) && !splitPluginIds?.includes(child)) return invalid(id, "包内子插件 ID 已被占用：" + child);
     releases.push(release);
   }
   const migrations = entry.repositoryMigrations === undefined ? undefined :
@@ -136,6 +198,7 @@ function reviewedEntry(entry: Record<string, unknown>, id: string, primaryIds: R
   if (migrations?.length && !releases.length) return invalid(id, "repositoryMigrations 需要已审核的新仓库发行包");
   if (releases.length || includeManual) return { id, repository: entry.repository, name: entry.name, description: entry.description,
     ...(migrations ? {repositoryMigrations:migrations} : {}),
+    ...(splitPluginIds ? {splitPluginIds:[...splitPluginIds]} : {}),
     ...(version(entry.version) ? {version:entry.version} : {}),
     installation: entry.installation, dependencies: entry.dependencies, verifiedReleases: releases };
 }
@@ -150,18 +213,42 @@ export function reviewedCommunityEntries(catalog: unknown,
     if (!record(entry) || !pluginId(entry.id)) return invalid("official", "无效的官方条目");
     primaryIds.add(entry.id);
   }
-  const duplicates = new Set<string>();
+  const entries: unknown[] = [];
   for (const entry of catalog.community) {
+    try {
+      if (record(entry) && Object.hasOwn(entry, "splitPluginIds"))
+        invalid(pluginId(entry.id) ? entry.id : "catalog", "公开目录须使用 split 声明拆包");
+      if (record(entry) && pluginId(entry.id) && Object.hasOwn(entry, "split")) entries.push(...expandSplit(entry, entry.id));
+      else entries.push(entry);
+    } catch (error) {
+      if (!(error instanceof InvalidReview)) throw error;
+      onInvalid(error);
+    }
+  }
+  return checkEntries(entries, primaryIds, onInvalid, includeManual);
+}
+
+/** Recheck the normalized records, including all ownership transfers, before planning an installation. */
+export function recheckCommunityEntries(records: readonly ReviewedCommunityEntry[]) {
+  return checkEntries(records, new Set(reservedIds), error => { throw error; }, false);
+}
+
+function checkEntries(entries: readonly unknown[], primaryIds: Set<string>, onInvalid: (error: InvalidReview) => void,
+    includeManual: boolean): ReviewedCommunityEntry[] {
+  const duplicates = new Set<string>();
+  for (const entry of entries) {
     if (!record(entry) || !pluginId(entry.id)) continue;
     if (primaryIds.has(entry.id)) duplicates.add(entry.id);
     primaryIds.add(entry.id);
   }
-  const reviewed = [];
+  const reviewed: ReviewedCommunityEntry[] = [];
+  const groups: [string,string[]][] = [];
   const owners = new Map<string, string>();
   const conflicts = new Map<string, string>();
-  for (const entry of catalog.community) {
+  for (const entry of entries) {
     try {
       if (!record(entry) || !pluginId(entry.id)) invalid("catalog", "插件 ID 无效或重名");
+      if (idList(entry.splitPluginIds)) groups.push([entry.id, entry.splitPluginIds]);
       if (duplicates.has(entry.id)) invalid(entry.id, "插件 ID 无效或重名");
       const plugin = reviewedEntry(entry, entry.id, primaryIds, includeManual);
       if (!plugin) continue;
@@ -178,12 +265,26 @@ export function reviewedCommunityEntries(catalog: unknown,
       onInvalid(err);
     }
   }
-  return reviewed.filter(plugin => {
+  const unique = reviewed.filter(plugin => {
     const child = conflicts.get(plugin.id);
     if (!child) return true;
     onInvalid(new InvalidReview(plugin.id, "包内子插件 ID 已被占用：" + child));
     return false;
   });
+  const valid = new Map(unique.map(plugin => [plugin.id,plugin]));
+  for (const [id, childIds] of groups) {
+    const parent = valid.get(id);
+    if (parent) {
+      try { checkSplit(parent, valid); continue; }
+      catch (error) {
+        if (!(error instanceof InvalidReview)) throw error;
+        onInvalid(error);
+      }
+    }
+    valid.delete(id);
+    for (const child of childIds) valid.delete(child);
+  }
+  return [...valid.values()];
 }
 
 export async function readPublishedCommunityReviews(shutdown: AbortSignal, request: NetworkFetch = networkFetch,

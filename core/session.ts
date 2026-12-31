@@ -422,6 +422,15 @@ export class Sessions {
     } finally { this.locks.delete(id); }
     return this.contextStatus(id);
   }
+  /** 会话执行位和维护状态的即时快照。查询不预留执行位。 */
+  queueState(id: string): { running: boolean; queued: number; busy: boolean } {
+    safeId(id);
+    const lane = this.queue.queueState(id);
+    const busy = this.memoryMaintenance || this.blockedSessions.has(id) || this.locks.has(id)
+      || lane.running || lane.queued > 0;
+    return { ...lane, busy };
+  }
+
   async chat(
     id: string,
     text: string,
@@ -948,7 +957,7 @@ export class Sessions {
       };
       // Completion is the model's decision; cancellation, permissions and context capacity still apply.
       let receivedResponse = false;
-      let privatePreview = false;
+      let finalOnly = false;
       for (let round = 0; ; round++) {
         turn.round = round + 1;
         while (input?.hasPending()) await consumeInput();
@@ -991,11 +1000,14 @@ export class Sessions {
         }
         diagnostics?.event("context.change", { operation: "refresh", source: "clock", after: requestTime, round: turn.round });
         const showReasoning = !transient && !turn.transient && !isolated && !channelPictures.length;
-        // A temporary reference may later leave the request to make room,
-        // but previous model outputs can still depend on it.
+        // Only count references surviving the budget checks. Later requests can still
+        // depend on them, even after eviction. Protect send() without a preview too.
         const progress = route?.progress;
-        if (progress && (reference || !showReasoning)) privatePreview = true;
-        const displayChunk = progress && !privatePreview
+        if (!finalOnly && (progress || route?.includeFinalReasoning) && (reference || !showReasoning)) {
+          finalOnly = true;
+          if (progress?.withStatus) progress.push({ type: "preview", mode: "final_only", round: round + 1 });
+        }
+        const displayChunk = progress && !finalOnly
           ? (text: string) => progress.push({ type: "chunk", round: round + 1, text }) : onChunk;
         const historyReply = labels.size && !userInputs.some(requestsHistoryExample)
           ? new HistoryReply(labels, historyLiteralInputs(userInputs, diaryApplied ? diary.remaining : short.remaining,
@@ -1016,7 +1028,7 @@ export class Sessions {
             session_id: id,
             onChunk: channelPictures.length ? undefined : emit, signal: requestSignal,
             ...(layout === "claude" && frame.volatileStart !== undefined ? { cacheVolatileStart: frame.volatileStart } : {}),
-            ...(showReasoning && !privatePreview && route?.onReasoning && {
+            ...(showReasoning && !finalOnly && route?.onReasoning && {
               onReasoning: (text: string, replace?: boolean) => route.onReasoning!(text, round + 1, replace),
             }),
             ...(channelPictures.length && { privateChannelImages: true }),
@@ -1115,7 +1127,7 @@ export class Sessions {
           if (typeof final !== "string" || !final.trim())
             throw new EmptyModelResponseError(reply.finish_reason,
               typeof reply.reasoning_content === "string" && !!reply.reasoning_content.trim());
-          if (showReasoning && route?.includeFinalReasoning && typeof reply.reasoning_content === "string" && reply.reasoning_content.trim())
+          if (showReasoning && !finalOnly && route?.includeFinalReasoning && typeof reply.reasoning_content === "string" && reply.reasoning_content.trim())
             turn.finalReasoning = reply.reasoning_content;
           break;
         }
@@ -1153,6 +1165,7 @@ export class Sessions {
           const factWrite = FACT_WRITE_TOOLS.has(call.name);
           // Also guard calls already in this batch or returned despite the narrower tool list.
           const skipped = superseded || (factWriteRejected && factWrite);
+          const stepStart = progress?.withStatus && !skipped ? performance.now() : undefined;
           if (step && !skipped) progress.push({ ...step, status: "started" });
           if (skipped) {
             result = superseded
@@ -1192,7 +1205,8 @@ export class Sessions {
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, error: result.result,
               ...(turn.transient ? {} : { arguments: call.arguments }) });
           }
-          if (step) progress.push({ ...step, status: skipped ? "skipped" : result.ok ? "completed" : "failed" });
+          if (step) progress.push({ ...step, status: skipped ? "skipped" : result.ok ? "completed" : "failed",
+            ...(stepStart !== undefined && { durationMs: Math.round(performance.now() - stepStart) }) });
           if (!superseded && !result.ok && factWrite && !factWriteRejected) {
             // Keep the original scoped tools, including any plugin's completion action.
             factWriteRejected = true;

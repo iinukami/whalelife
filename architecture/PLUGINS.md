@@ -247,7 +247,7 @@ hibernation:
 用户可以在「插件休眠」里给每个可休眠插件单独选闲置时间：跟随全局、出厂默认（取清单里的 `idleMinutes` 或 `idleSeconds`）或自定义（分钟 1–1440，或秒 1–86400），优先顺序为 自定义 > 出厂默认 > 全局；全局也能选分钟或秒（`plugin_runtime.idleSeconds`，与 `hibernation` 平级）。单插件的分钟选择写在 `plugin_runtime.idleMinutesByPlugin`，单插件的秒数另存 `plugin_runtime.idleSecondsByPlugin`（与它平级），`idleMinutesByPlugin` 里始终只有旧版认识的 `{ mode, idleMinutes }`——选了秒时同时写一条向上取整的兼容分钟（秒数精确值在 `idleSecondsByPlugin`）；`hibernation` 内始终只有 `enabled`、`idleMinutes`、`alwaysOn` 三个键。这样回退到 v0.1.34 等旧宿主时，多出的键会被忽略，旧版仍能正常启动（旧版改过分钟后，秒数作废、以旧版为准）。
 
 - 模块顶层与 `apply` 必须能无副作用地重复执行。初次启动仍正常加载一次，之后每次唤醒都要重新导入并执行 `apply`。只在初始化时按固定顺序注册静态工具或只读的 `ctx.web.page` GET 页面。名称、描述、参数、风险级别、注册方式和页面入口保持一致。读取配置可以，初始化时不能写配置、发消息、调用工具或启动任务。
-- 在工具、页面或接口处理完成前保存必要状态。休眠会丢弃进程内变量。不要依赖退出回调保存唯一副本。需要持续监听未放行的事件、提供跨插件服务、声明可选依赖、渠道、上下文提供器、模型预设、动态注册、`ctx.effect` 等功能的插件保持常驻。默认只放行明确的只读查询。`models.list()`、`personas.list()`、`sessions.list()` 不会让插件常驻；同一个服务的其他方法（例如 `sessions.registerContextProvider()`、`personas.registerTransfer()`、`models.connection()`）、`llm` 以及其他插件提供的服务，一被调用就固定为常驻——睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开。
+- 在工具、页面或接口处理完成前保存必要状态。休眠会丢弃进程内变量。不要依赖退出回调保存唯一副本。需要持续监听未放行的事件、提供跨插件服务、声明可选依赖、渠道、上下文提供器、模型预设、动态注册、`ctx.effect` 等功能的插件保持常驻。默认只放行明确的只读查询。`models.list()`、`models.visionBinding()`、`personas.list()`、`sessions.list()`、`sessions.queueState()`（只读查忙闲）不会让插件常驻；同一个服务的其他方法（例如 `sessions.registerContextProvider()`、`personas.registerTransfer()`、`models.connection()`）、`llm` 以及其他插件提供的服务，一被调用就固定为常驻——睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开。
 - 插件可以在清单顶层声明 `hibernationUses: ["llm.chat"]`。最多填写 16 项，格式为 `服务.方法`，格式不对会导致清单校验失败。声明只影响休眠资格，不增加调用权限。宿主目前只支持 `llm.chat`，未声明或未放行的方法仍按原规则处理。旧宿主会忽略不认识的顶层字段。
   - 工具、页面、接口或已放行事件的处理器可以在执行期间调用模型。宿主跟踪每次处理的异步调用，已发出的模型请求在完成、失败或取消前阻止休眠，结束后重新计算闲置时间。处理器应等待自己的工作完成。
   - 旧插件无需补写 `hibernationUses`。未声明 `llm.chat` 时，即使在休眠唤醒后的处理器里首次取得模型服务，当次请求也能正常调用，插件从首次取得服务起保持常驻。声明该方法并获宿主放行后，处理完成仍可按原条件休眠。
@@ -346,6 +346,7 @@ QQ接入只需由QQ插件会话在**父插件**plugin.yaml加入上述声明，Q
 | `ctx.personas.registerTransfer?(adapter)` | 登记[人格文件导入与导出](#人格文件导入与导出)回调，由主干控制台逐次确认。返回撤销登记的函数 |
 | `ctx.llm.chat({model,messages,signal?,...})` | 使用明确选择的对话模型配置ID，返回text/toolCalls/usage；不隐式添加人格、记忆或执行工具 |
 | `ctx.sessions.list()` | 已存在的未删除会话ID、名称、更新时间 |
+| `ctx.sessions.queueState?(id)` | 可选的[会话队列查询](#统一会话队列)，返回 `Promise<SessionQueueState>`。查询不占执行位，不阻止插件休眠 |
 | `ctx.sessions.create(name?)` | 显式创建空会话，返回ID |
 | `ctx.sessions.current()` | 获取主干与Web共用的当前会话ID；没有选择时按下述规则初始化 |
 | `ctx.sessions.currentPersona?()` | 可选只读入口，返回当前 Web 默认人格 ID（`Promise<string>`）；先检测方法存在，需要固定身份时将此 ID 显式传给后续会话调用 |
@@ -635,6 +636,14 @@ Web、渠道receive以及新的enqueue/enqueueTransient共用按会话串行的�
 
 这是兼容新增能力：旧run/runTransient在会话忙时仍拒绝，依赖旧行为的插件无需修改；需要等待的插件显式改用enqueue/enqueueTransient。旧宿主应先检测方法是否存在，不要偷偷退回会污染记忆的run。原生渠道适配器使用receive会自动获得统一排队；自行用sessions.run驱动聊天的适配器需要主动选择enqueue。
 
+调用前可用 `typeof ctx.sessions?.queueState === "function"` 检测支持。缺少接口时，忙闲未知。`await ctx.sessions.queueState(id)` 只读取内存快照，不预留执行位，也不创建或选择会话。ID 须为 1–100 个英文字母、数字、下划线或连字符，无效 ID 会被拒绝。没有任务或维护阻塞时，未创建的合法 ID 也返回 `{ running: false, queued: 0, busy: false }`。
+
+- `running` 表示已有任务占用执行位，包括 `beforeRun` 检查期间。
+- `queued` 只统计去重后仍在等待的任务，不含正在执行的任务，也不重复计算同键跟随者。
+- `busy` 在 `running` 为真、`queued > 0`、会话锁被占用、该会话正在删除或全局记忆正在恢复时为真。恢复期间所有合法 ID 都受阻。普通备份本身不占会话锁。
+
+例如修改上下文时可读到 `{ busy: true, running: false, queued: 0 }`。此时维护操作占用会话，阻塞期间提交会被拒绝，定时任务可稍后再查。已有任务执行时，`enqueue` 仍可排队。即使查到空闲，后续请求也可能排队或失败（例如全局队列已满），调用方仍需处理提交结果。在 `beforeRun` 里查忙闲也要留意：进入回调时这项任务已经占住执行位（`running: true`），用 `!busy` 判断会把自身取消；`beforeRun` 只检查任务是否过期、是否仍需执行。
+
 SessionQueuedRun保留SessionRun全部字段，并增加三个可选字段：
 
 | 字段 | 行为 |
@@ -740,7 +749,9 @@ export function apply(ctx: Context) {
 
 聊天界面可检测 `handle.supportsProgress === true`，给 `receive` 或 `openTurn` 传可选的 `onProgress` 批量回调，展示正文、模型返回的思考、工具步骤、候选撤回和生成结束。旧宿主继续按原方式接收最终回复。每轮进度只交给发起方，不要从公共事件或磁盘拼接其他会话的过程。
 
-只有主干开关、适配器和本轮都同意时才展示思考。临时资料原文不开放。预览只能用于本地显示，不能触发外发或重试。正式投递仍走适配器的 `send`。详见[渠道回合实时进度与最小示例](CHANNELS.md#渠道回合实时进度)。
+支持 `handle.supportsProgressStatus === true` 时可选用 `onProgressWithStatus`。收到 `preview` 的 `final_only` 状态时提示用户等待最终答复，工具完成或失败时可展示 `durationMs`。原回调无需迁移。
+
+只有主干开关、适配器和本轮都同意时才展示思考。临时资料原文不开放。模型请求实际带过插件临时参考资料时，渠道本轮后续不再收到正文和思考增量，首次正式投递也不附带思考。预览只能用于本地显示，不能触发外发或重试。正式投递仍走适配器的 `send`。详见[渠道回合实时进度与最小示例](CHANNELS.md#渠道回合实时进度)。
 
 ### 渠道轮内追加（2026-11-08兼容新增）
 

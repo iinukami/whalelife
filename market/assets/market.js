@@ -4,7 +4,8 @@
  */
 "use strict";
 
-let catalog = window.WHALELIFE_CATALOG;
+const bundled = window.whaleLifeCatalogView(window.WHALELIFE_CATALOG);
+let catalog = bundled;
 const viewLinks = Array.from(document.querySelectorAll("[data-view]"));
 const results = document.querySelector("#results");
 const template = document.querySelector("#plugin-card");
@@ -28,7 +29,7 @@ function makeCard(plugin, isOfficial, pluginNames) {
   }
   card.querySelector(".kind").textContent = isOfficial ? "官方" : "社区";
   card.querySelector("h2").textContent = plugin.name;
-  const version = window.whaleLifeCatalogVersion(plugin, window.WHALELIFE_CATALOG[isOfficial ? "official" : "community"]);
+  const version = window.whaleLifeCatalogVersion(plugin, bundled[isOfficial ? "official" : "community"]);
   card.querySelector(".version").textContent = version ? "收录版本 v" + version : "版本未提供";
   card.querySelector(".author").textContent = "作者 · " + plugin.author;
   card.querySelector(".description").textContent = plugin.description;
@@ -88,8 +89,10 @@ async function refreshPublishedCatalog() {
     });
     if (!response.ok) return;
     const published = await response.json();
-    if (window.isWhaleLifeCatalog(published) && JSON.stringify(published) !== JSON.stringify(catalog)) {
-      catalog = published;
+    if (!window.isWhaleLifeCatalog(published)) return;
+    const next = window.whaleLifeCatalogView(published);
+    if (JSON.stringify(next) !== JSON.stringify(catalog)) {
+      catalog = next;
       showView();
     }
   } catch {

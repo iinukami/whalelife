@@ -92,7 +92,9 @@ await channel.send({ peer, messageId, text: descriptor }, options);
 
 ### 展示模型思考
 
-用户在主干开启渠道思考显示（`channel_reasoning_visible`，默认关闭），且适配器注册时设定 `receiveReplyReasoning: true` 后，普通入站回复首次调用 `send` 时，可以收到可选的 `message.reasoning`。它是模型在生成最终答复时返回的思考文本。适配器可提供本地开关，单独显示这段文字；`message.text` 始终是最终答复。旧宿主、缺少文本的模型、用过临时工具或包含入站图片的轮次均省略该字段。
+用户在主干开启渠道思考显示（`channel_reasoning_visible`，默认关闭），且适配器注册时设定 `receiveReplyReasoning: true` 后，普通入站回复首次调用 `send` 时，可以收到可选的 `message.reasoning`。它是模型在生成最终答复时返回的思考文本。适配器可提供本地开关，单独显示这段文字。`message.text` 始终是最终答复。
+
+模型没有返回思考、渠道输入含图、使用了临时工具或模型请求带过插件临时参考资料时，宿主省略 `message.reasoning`，即使未订阅进度也一样。仅注册资料提供者、返回空白或在首次请求前因预算移除资料，不影响普通显示。资料一旦进入请求，即使后续被工具结果挤出上下文，本轮也不恢复思考投递。旧宿主的保护范围可能不同。
 
 `receive` 和 `openTurn` 共用此行为。工具调用、因补充输入而作废的候选及同一轮的其他模型请求不通过这个最终投递字段传递思考。该字段仅在首次投递期间经内存传给注册账号，主干的渠道结果、回执、聊天历史和重试只含最终答复；开启完整诊断时，模型原始响应仍按既有诊断设置记录。插件应将思考与原有正文的发送确认分开，避免把思考写进其消息台账或因展示失败重发已确认的正文。
 
@@ -100,22 +102,25 @@ await channel.send({ peer, messageId, text: descriptor }, options);
 
 `handle.supportsProgress === true` 时，`receive` 和 `openTurn` 的第二个参数可传 `onProgress(events)`。宿主只回调首次发起这轮入站的插件。每次调用用独立的预览区，避免同一会话的不同渠道共用预览。没有回调时沿用原有流程。重复入站、直接发送和投递重试都不订阅或回放进度。
 
-**最小接入示例**。下方的 `draw` 由插件实现，只更新当前界面的临时显示。正式消息仍由已注册适配器的 `send` 处理。这里用 `receive` 演示单条消息，需要轮内补充时可把同一组选项交给 `openTurn`，通过返回的句柄追加消息并等待 `turn.result()`。
+需要在等待时提示用户，可检测 `handle.supportsProgressStatus === true`，改传 `onProgressWithStatus(events)`。它沿用同一条批量回调，额外提供预览状态和工具耗时。两个回调同时传入时，新宿主只调用后者。原 `onProgress` 的事件种类和字段保持不变。
+
+**最小接入示例**。下方的 `draw` 由插件实现，只更新当前界面的临时显示。收到 `preview` 时可以显示「正在生成，完成后显示回复」，收到 `end` 或调用结束时清理提示。正式消息仍由已注册适配器的 `send` 处理。需要轮内补充时可把同一组选项交给 `openTurn`，通过返回的句柄追加消息并等待 `turn.result()`。
 
 ```ts
-import type { ChannelHandle, ChannelInputOptions, ChannelProgressEvent, IncomingMessageData } from "whalelife";
+import type { ChannelHandle, ChannelInputOptions, ChannelProgressUpdate, IncomingMessageData } from "whalelife";
 
 export async function receiveWithPreview(
   handle: ChannelHandle, message: IncomingMessageData,
-  draw: (event: ChannelProgressEvent) => void, showReasoning = false,
+  draw: (event: ChannelProgressUpdate) => void, showReasoning = false,
 ) {
   if (!handle.supportsProgress) return handle.receive(message);
   let closed = false;
+  const display = (events: ChannelProgressUpdate[]) => {
+    if (!closed) for (const event of events) draw(event);
+  };
   const options: ChannelInputOptions = {
     includeReasoning: showReasoning,
-    onProgress(events) {
-      if (!closed) for (const event of events) draw(event);
-    },
+    ...(handle.supportsProgressStatus ? { onProgressWithStatus: display } : { onProgress: display }),
   };
   try {
     return await handle.receive(message, options);
@@ -130,9 +135,12 @@ export async function receiveWithPreview(
 | --- | --- |
 | `chunk` | 按从 1 开始的模型请求序号 `round` 追加 `text`。不要将工具前的文字拼进最终答复。 |
 | `reasoning` | 按 `round` 分开显示。通常追加 `text`，遇到 `replace: true` 则整段替换，空字符串也有效。 |
+| `preview` | 仅新回调。首次限制预览时最多通知一次，`mode: "final_only"` 和 `round` 表示从第几次请求起只等最终答复。仍可更新工具状态。`reset` 不解除限制。事件不含原因或资料来源。 |
 | `tool` | 以本轮内的 `stepId` 更新同一步，显示 `name` 和可选的注册动作名 `label`。状态为 `started`、`completed`、`failed` 或 `skipped`。跳过可直接出现。完成只表示调用返回成功，业务结果由工具负责。 |
 | `reset` | 清掉失效的候选正文和思考，保留已发生的动作。补充消息可能使旧候选作废。 |
 | `end` | `completed`、`failed` 或 `cancelled` 表示生成结束。实际送达状态以 `receive` 或 `turn.result()` 为准。 |
+
+新回调的 `tool` 事件在 `completed` 或 `failed` 时带有 `durationMs`，表示该步骤从开始到返回的耗时，取整到毫秒，可能为 0。`started` 和 `skipped` 不含耗时。没有额外的计时推送。
 
 **隐私与投递**
 

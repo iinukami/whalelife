@@ -30,7 +30,7 @@ import type { MarketplaceAPI, ModelPreset, ModelPresetsAPI } from "./plugin-api.
 const HIBERNATION_QUERY_METHODS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   models: ["list", "visionBinding"],
   personas: ["list"],
-  sessions: ["list"],
+  sessions: ["list", "queueState"],
 });
 
 /**

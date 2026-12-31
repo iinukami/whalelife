@@ -150,7 +150,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
       if (visited.has(id)) return false;
       visited.add(id);
       const entry = available.get(id);
-      return !entry || entry.dependencies.some(usesOfficial);
+      return !entry || entry.dependencies.some(usesOfficial) || !!entry.splitPluginIds?.some(usesOfficial);
     }
     const needsOfficial = [...ids].some(usesOfficial);
     return new CommunityPackages(runtime, reviews, !needsOfficial ? undefined :

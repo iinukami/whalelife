@@ -55,6 +55,7 @@ export class MarketplacePackages {
       const entry = byId.get(id);
       if (!entry) return readOfficialUpdateEntries(this.signal);
       for (const dep of entry.dependencies) pending.add(dep);
+      for (const child of entry.splitPluginIds ?? []) pending.add(child);
     }
     return [];
   }

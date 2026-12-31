@@ -17,13 +17,16 @@ const context = { window: {}, URL };
 runInNewContext(read("../assets/catalog-validation.js"), context);
 export const catalog = JSON.parse(read("../catalog.json"));
 assert.ok(context.window.isWhaleLifeCatalog(catalog), "Invalid plugin catalog");
-for (const entry of catalog.community) {
+const reviewedCommunity = reviewedCommunityEntries(catalog);
+export const displayCatalog = context.window.whaleLifeCatalogView(catalog);
+const splitCount = catalog.community.reduce((count, entry) => count + (entry.split?.children.length ?? 0), 0);
+assert.equal(displayCatalog.community.length, catalog.community.length + splitCount, "Invalid split plugin listing");
+for (const entry of displayCatalog.community) {
   if (entry.icon === undefined) continue;
   assert.ok(context.window.whaleLifeCommunityIconURL(entry), entry.id + ": invalid reviewed icon path");
   const bytes = readFileSync(new URL("../" + entry.icon, import.meta.url));
   assert.equal(entry.icon, "assets/community-icons/" + inspectCommunityIcon(bytes).sha256 + ".png", entry.id + ": icon digest mismatch");
 }
-const reviewedCommunity = reviewedCommunityEntries(catalog);
 // The same reviewed archive must have the same data policy on every platform.
 export function checkCommunitySettings(entry) {
   const byDigest = new Map();
@@ -40,7 +43,7 @@ export function checkCommunitySettings(entry) {
   }
 }
 const packagedIds = new Set(reviewedCommunity.map(entry => entry.id));
-for (const entry of catalog.community) {
+for (const entry of displayCatalog.community) {
   checkCommunitySettings(entry);
   // This listing predates the package requirement and only provides manual instructions.
   if (entry.id === "color-note" && entry.repository === "https://github.com/iinukami/whalelife-community-color-note") continue;
@@ -52,8 +55,9 @@ function checkDisplayVersion(card, releases) {
     card.id + ": catalog display version differs from the newest reviewed release");
 }
 for (const entry of reviewedCommunity) {
-  checkDisplayVersion(catalog.community.find(card => card.id === entry.id), entry.verifiedReleases);
+  checkDisplayVersion(displayCatalog.community.find(card => card.id === entry.id), entry.verifiedReleases);
 }
+for (const entry of catalog.community) if (entry.split) checkDisplayVersion(entry, entry.verifiedReleases);
 const { official } = catalog;
 const manifest = JSON.parse(read("../official-releases.json"));
 

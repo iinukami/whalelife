@@ -725,13 +725,13 @@ test("秒级阈值从 config.json 读回：plugin_runtime.idleSeconds 平级、�
   assert.equal(snapshot("warm").state, "sleeping");
 });
 
-test("只读查询放行：models.list / models.visionBinding / personas.list / sessions.list 不常驻，其余服务方法一调就 pin", async t => {
+test("只读查询放行：models.list / models.visionBinding / personas.list / sessions.list / sessions.queueState 不常驻，其余服务方法一调就 pin", async t => {
   const { snapshot, idle, tools } = await fixture(t, [
     { id: "reader", setup: `
       const models = ctx.get("models");
       const personas = ctx.get("personas");
       const sessions = ctx.get("sessions");
-      models.list(); models.visionBinding(); personas.list(); await sessions.list();
+      models.list(); models.visionBinding(); personas.list(); await sessions.list(); await sessions.queueState("probe");
       note("listed");
       ` + tool("reader_ping", `return "ok";`) },
     { id: "connector", setup: `

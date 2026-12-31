@@ -12,6 +12,7 @@ import { Runtime } from "../core/runtime.ts";
 import { startWeb } from "../core/web.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 import { compatibleHostFloor } from "../core/package-host-range.ts";
+import { reviewedCommunityEntries } from "../core/community-reviews.ts";
 
 const hash = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const program = "export function apply(){}";
@@ -101,6 +102,114 @@ test("the web confirmation rejects a withdrawn or changed approval and cannot by
   assert.equal(saved.status,200,await saved.text());
   assert.equal(f.runtime.records.get("notes").manifest.version,"1.1.0");
   assert.equal((await post("/api/plugin-updates/apply",confirmed)).status,409);
+});
+
+async function splitFixture(t: TestContext, manual = false) {
+  const f = await fixture(t);
+  const oldChild = f.plugin("studio/brush");
+  const old = f.plugin("studio", "1.0.0", {children:["studio/brush"],
+    extra:Object.fromEntries(oldChild.files.map(file => ["sub/brush/" + file.path, file.bytes.toString()]))});
+  const initial = f.manager([old.entry]);
+  if (manual) {
+    const base = join(f.root,"plugins/studio");
+    await mkdir(join(base,"sub/brush"),{recursive:true});
+    for (const file of old.files) await writeFile(join(base,file.path), file.bytes);
+    await f.runtime.loadPath("studio");
+  } else await initial.apply(await row(initial,"studio"));
+  const data = join(f.root,"plugins/studio/sub/brush/data");
+  await mkdir(data,{recursive:true});
+  await writeFile(join(data,"history.json"),'{"test":1}');
+  const next = f.plugin("studio", "2.0.0", {manifest:{sub:["brush"]}});
+  const child = f.plugin("studio/brush", "2.0.0", {deps:{studio:"2.0.0"}});
+  function records(target = child.entry) {
+    return reviewedCommunityEntries({official:[],community:[{...old.entry, version:"1.0.0",
+      split:{version:"2.0.0",description:"parent",installation:next.entry.repository,
+        verifiedReleases:[next.release],children:[target]}}]});
+  }
+  return {...f, records, old, child, next, history:() => readFile(join(data,"history.json"),"utf8")};
+}
+
+for (const manual of [false,true]) test("split a bundled child in one confirmed transaction, manual=" + manual, async t => {
+  const f = await splitFixture(t,manual);
+  const s = f.manager(f.records());
+  const childCard = await row(s,"studio/brush");
+  assert.equal(childCard.action,"blocked");
+  assert.match(childCard.reason,/^此子插件随studio安装/);
+  const versions = await s.compatibleUpdateVersions(new Set(["studio","studio/brush"]));
+  assert.deepEqual([...versions], [["studio","2.0.0"]]);
+  const plan = await s.updatePlan("studio","2.0.0");
+  assert.equal(plan.action, "update",plan.reason);
+  assert.deepEqual(plan.steps.map(step => [step.id,step.action,!!step.split]),
+    [["studio","update",false],["studio/brush","install",true]]);
+  assert.equal((await s.updatePlan("studio/brush","2.0.0")).action,null);
+  const before = f.downloads.length;
+  const changed = f.manager(f.records({...f.child.entry, verifiedReleases:[{...f.child.release,sha256:"a".repeat(64)}]}));
+  await assert.rejects(changed.applyUpdate({...plan,version:"2.0.0"}), /状态已变化/);
+  assert.equal(f.downloads.length,before);
+  await s.applyUpdate({...plan,version:"2.0.0"});
+  assert.equal(await f.history(),'{"test":1}');
+  const installs = (await readPackageInstalls(f.root)).community;
+  assert.deepEqual(installs.get("studio")?.bundledPluginIds,[]);
+  assert.deepEqual(installs.get("studio/brush")?.dependencies,["studio"]);
+  assert.equal(installs.get("studio/brush")?.transactionId,installs.get("studio")?.transactionId);
+  assert.equal(installs.get("studio/brush")?.sha256,f.child.release.sha256);
+  for (const id of ["studio","studio/brush"]) {
+    assert.equal(f.runtime.records.get(id)?.status,"active");
+    assert.equal((await row(s,id)).installedVersion,"2.0.0");
+  }
+  const removal = await installedCommunityPackages(f.runtime, f.records());
+  assert.match((await removal.preview("studio")).reason,/依赖/);
+  const child = await removal.preview("studio/brush");
+  assert.equal(child.action,"uninstall",child.reason);
+  await removal.apply("studio/brush",child.planKey);
+  assert.equal(await f.history(),'{"test":1}');
+  const future = f.plugin("studio","2.1.0");
+  const records = f.records();
+  records.find(x=>x.id==="studio")!.verifiedReleases!.unshift(future.release);
+  const again = await f.manager(records).updatePlan("studio","2.1.0");
+  assert.deepEqual(again.steps.map(s=>s.id),["studio"]);
+  await f.manager(records).applyUpdate({...again,version:"2.1.0"});
+  assert(!f.runtime.records.has("studio/brush"));
+  assert.equal(await f.history(),'{"test":1}');
+});
+
+test("split keeps disabled children disabled and refuses modified bundled files", async t => {
+  const f = await splitFixture(t,true);
+  const store = f.manager(f.records());
+  await f.runtime.pluginState.setEnabled("studio/brush",false);
+  await f.runtime.stop("studio/brush");
+  const plan = await store.updatePlan("studio","2.0.0");
+  assert.equal(plan.action,"update",plan.reason);
+  const file = join(f.root,"plugins/studio/sub/brush/index.ts");
+  await writeFile(file,program+" // local edit");
+  await assert.rejects(store.applyUpdate({...plan,version:"2.0.0"}), /原版本|文件/);
+  assert.equal(await readFile(file,"utf8"),program+" // local edit");
+  assert.equal(f.runtime.records.get("studio")?.manifest.version,"1.0.0");
+  assert.equal((await readPackageInstalls(f.root)).community.size,0);
+  await writeFile(file,program);
+  const retry = await store.updatePlan("studio","2.0.0");
+  await store.applyUpdate({...retry,version:"2.0.0"});
+  assert.equal(f.runtime.pluginState.enabled("studio/brush"),false);
+  assert.equal(f.runtime.records.get("studio/brush")?.status,"stopped");
+  assert.equal(await f.history(),'{"test":1}');
+});
+
+test("split requires a compatible independent build and preserves the installed bundle on failure",async t=>{
+  const f = await splitFixture(t);
+  const blocked = f.manager(f.records({...f.child.entry,verifiedReleases:[{...f.child.release,hostRange:"99.0.0"}]}));
+  assert.equal((await blocked.compatibleUpdateVersions(new Set(["studio"]))).size,0);
+  assert.equal((await blocked.updatePlan("studio","2.0.0")).action,null);
+  const broken = f.plugin("studio/brush","2.0.0",{deps:{studio:"2.0.0"},source:'export function apply(){throw Error("child unavailable")}'});
+  const store = f.manager(f.records(broken.entry));
+  const plan = await store.updatePlan("studio","2.0.0");
+  const before = (await readPackageInstalls(f.root)).community;
+  await assert.rejects(store.applyUpdate({...plan,version:"2.0.0"}),/未就绪|加载新版/);
+  assert.deepEqual((await readPackageInstalls(f.root)).community,before);
+  assert.equal(await f.history(),'{"test":1}');
+  for(const id of ["studio","studio/brush"]){
+    assert.equal(f.runtime.records.get(id)?.manifest.version,"1.0.0");
+    assert.equal(f.runtime.records.get(id)?.status,"active");
+  }
 });
 
 test("a matching reviewed child cannot be removed separately from an unrecognized manual parent build", async t => {

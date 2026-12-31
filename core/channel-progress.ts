@@ -2,34 +2,44 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import type { ChannelInputOptions, ChannelProgressEvent } from "./plugin-api.ts";
+import type { ChannelInputOptions, ChannelProgressUpdate } from "./plugin-api.ts";
 import { inToolCall } from "./tool-caller.ts";
 
-type ProgressHandler = NonNullable<ChannelInputOptions["onProgress"]>;
-type EndStatus = Extract<ChannelProgressEvent, { type: "end" }>["status"];
+type ProgressHandler = NonNullable<ChannelInputOptions["onProgressWithStatus"]>;
+type EndStatus = Extract<ChannelProgressUpdate, { type: "end" }>["status"];
 const intervalMs = 80;
 const maxCharacters = 64 * 1024;
 const maxEvents = 256;
 
 /** One optional observer for one generation. No subscriptions or session-wide lookup. */
 export class ChannelProgress {
+  readonly withStatus: boolean;
   private handler?: ProgressHandler;
   private active: () => boolean;
   private visible?: () => boolean;
-  private pending: ChannelProgressEvent[] = [];
+  private pending: ChannelProgressUpdate[] = [];
   private characters = 0;
   private timer?: NodeJS.Timeout;
   private busy = false;
   private ended = false;
   private overflow = false;
 
-  constructor(handler: ProgressHandler, active: () => boolean, visible?: () => boolean) {
-    this.handler = handler;
+  constructor({ onProgress, onProgressWithStatus }: ChannelInputOptions, active: () => boolean, visible?: () => boolean) {
+    if (typeof onProgressWithStatus === "function") {
+      this.withStatus = true;
+      this.handler = onProgressWithStatus;
+    } else {
+      this.withStatus = false;
+      // Legacy batches are built without status events. Narrow without copying every batch.
+      this.handler = events => {
+        if (events.every(event => event.type !== "preview")) return onProgress?.(events);
+      };
+    }
     this.active = active;
     this.visible = visible;
   }
 
-  push(event: Exclude<ChannelProgressEvent, { type: "end" }>) {
+  push(event: Exclude<ChannelProgressUpdate, { type: "end" }>) {
     if (!this.handler || this.ended || this.overflow) return;
     if (event.type === "reasoning" && !this.visible?.()) return;
     if ("text" in event) {

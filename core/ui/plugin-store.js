@@ -20,7 +20,7 @@ async function readCatalog(url) {
   if (!response.ok) throw Error("获取插件目录失败");
   const catalog = await response.json();
   if (!globalThis.isWhaleLifeCatalog(catalog)) throw Error("插件目录格式有误");
-  return catalog;
+  return globalThis.whaleLifeCatalogView(catalog);
 }
 
 function externalLink(url, text) {

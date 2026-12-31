@@ -85,6 +85,7 @@ export function pluginServices(config: any, modelConfig: ModelConfig, sessions: 
         context(id, persona) { return sessions.contextStatus(id, route(id, persona)); },
         run: (input) => run(input),
         runTransient: (input) => run(input, true),
+        async queueState(id) { check(); return sessions.queueState(id); },
         enqueue: (input) => run(input, false, true),
         enqueueTransient: (input) => run(input, true, true),
       };

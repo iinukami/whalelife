@@ -39,6 +39,8 @@ WhaleLife 是本地运行的 AI 伙伴框架。你可以在 QQ 和网页里与�
 
 第一次使用时，在「模型服务」添加模型，在「使用配置」选择模型与人格，然后打开「对话」。可以从默认人格「鲸鲸」开始，也可以新建自己的人格。
 
+从 DSH、AstrBot 或其他工具迁移记忆时，可以把[记忆迁移规范](architecture/MEMORY-MIGRATION.md)交给本地 Agent，先预览哪些资料能迁、会放进哪个会话。
+
 <details>
 <summary>手动安装（Node.js 24 或更新版本）</summary>
 

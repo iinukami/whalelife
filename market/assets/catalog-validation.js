@@ -60,6 +60,28 @@
     return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value;
   }
 
+  // The old parent remains the fallback for readers without split support.
+  // This projection supplies display fields only. The host checks every package independently.
+  scope.whaleLifeCatalogView = value => {
+    if (!value.community.some(entry => entry.split !== undefined)) return value;
+    const seen = new Set([...value.official, ...value.community].map(entry => entry.id));
+    const community = value.community.flatMap(entry => {
+      const { split, ...legacy } = entry;
+      if (!split || !Array.isArray(split.children) || !split.children.length || split.children.length > 128 ||
+          !validVersion(split.version) || !Array.isArray(split.verifiedReleases) ||
+          !Array.isArray(entry.verifiedReleases)) return [legacy];
+      const parent = { ...legacy, version: split.version, description: split.description, installation: split.installation,
+        verifiedReleases: [...split.verifiedReleases, ...entry.verifiedReleases] };
+      const group = [parent, ...split.children];
+      if (!scope.isWhaleLifeCatalog({ official: [], community: group }) ||
+          split.children.some(child => seen.has(child.id) || !child.id.startsWith(entry.id + "/") ||
+            child.id.lastIndexOf("/") !== entry.id.length || !child.dependencies.includes(entry.id))) return [legacy];
+      for (const child of split.children) seen.add(child.id);
+      return group;
+    });
+    return { ...value, community };
+  };
+
   scope.isWhaleLifeCatalog = value => {
     if (!value || !Array.isArray(value.official) || !Array.isArray(value.community)) return false;
     const seen = new Set();

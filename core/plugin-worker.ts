@@ -11,7 +11,7 @@ import { PluginRPC } from "./plugin-rpc.ts";
 import { createPluginHttpServer } from "./plugin-http-bridge.ts";
 import { inspectDeliveryBatch } from "./channel-inspection.ts";
 import { guardContextRun, readContextProvider } from "./session-context-provider.ts";
-import type { ChannelInputOptions, ChannelProgressEvent, DeliveryReference, SessionContextInput, SessionContextProvider } from "./plugin-api.ts";
+import type { ChannelInputOptions, DeliveryReference, SessionContextInput, SessionContextProvider } from "./plugin-api.ts";
 
 const { port, wake } = workerData;
 const send = (packet: any) => port.postMessage(packet);
@@ -27,27 +27,34 @@ let stopping = false;
 
 // Never let a display-only callback send its return value or raw error across
 // RPC, or let its unresolved promise trip the worker's general RPC deadline.
+function guardDisplay<T>(display: (events: T[]) => void | Promise<void>) {
+  return (events: T[]) => {
+    const failed = () => Error("渠道进度展示已停止");
+    try {
+      const value = display(events);
+      if (!value || typeof value.then !== "function") return;
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(failed()), Math.min(1000, peer.timeout / 2)).unref();
+        void Promise.resolve(value).then(() => { clearTimeout(timer); resolve(); },
+          () => { clearTimeout(timer); reject(failed()); });
+      });
+    } catch { throw failed(); }
+  };
+}
+
 function guardProgress(handle: any) {
   if (handle.supportsProgress !== true) return handle;
   for (const method of ["receive", "openTurn"]) {
     const invoke = handle[method];
     if (typeof invoke !== "function") continue;
     handle[method] = (message: unknown, options?: ChannelInputOptions) => {
-      const display = options?.onProgress;
-      if (typeof display !== "function") return invoke(message, options);
-      const onProgress = (events: ChannelProgressEvent[]) => {
-        const failed = () => Error("渠道进度展示已停止");
-        try {
-          const value = display(events);
-          if (!value || typeof value.then !== "function") return;
-          return new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => reject(failed()), Math.min(1000, peer.timeout / 2)).unref();
-            void Promise.resolve(value).then(() => { clearTimeout(timer); resolve(); },
-              () => { clearTimeout(timer); reject(failed()); });
-          });
-        } catch { throw failed(); }
-      };
-      return invoke(message, { signal: options?.signal, includeReasoning: options?.includeReasoning, onProgress });
+      if (!options) return invoke(message, options);
+      const { signal, includeReasoning, onProgressWithStatus, onProgress } = options;
+      if (typeof onProgressWithStatus === "function")
+        return invoke(message, { signal, includeReasoning, onProgressWithStatus: guardDisplay(onProgressWithStatus) });
+      if (typeof onProgress === "function")
+        return invoke(message, { signal, includeReasoning, onProgress: guardDisplay(onProgress) });
+      return invoke(message, options);
     };
   }
   return handle;

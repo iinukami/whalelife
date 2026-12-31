@@ -328,7 +328,21 @@ export interface SessionAPI {
   /** Wait for the session's execution slot. Existing run retains its busy error. */
   enqueue(input: SessionQueuedRun): Promise<string>;
   enqueueTransient(input: SessionQueuedTransientRun): Promise<string>;
+  /**
+   * 会话队列和维护状态的只读快照。查询不预留执行位，后续 enqueue 仍可能排队或被拒绝。
+   */
+  queueState?(id: string): Promise<SessionQueueState>;
 }
+
+/** 插件 sessions.queueState() 的只读返回；不占执行槽。 */
+export type SessionQueueState = {
+  /** 已占用执行位，包括执行前的 beforeRun 检查。 */
+  running: boolean;
+  /** 去重后仍在等待的任务数，不含已占用执行位的任务。 */
+  queued: number;
+  /** 有任务执行或等待，或会话被锁定、正在删除或全局记忆正在恢复。 */
+  busy: boolean;
+};
 
 /** Optional fields preserve legacy records; unknown data must be narrowed by its consumer. */
 export interface MemoryEvent {
@@ -420,9 +434,16 @@ export type ChannelProgressEvent =
       status: "started" | "completed" | "failed" | "skipped" }
   | { type: "reset" }
   | { type: "end"; status: "completed" | "failed" | "cancelled" };
+/** Opt-in only. Keep the original union exhaustive for existing adapters. */
+export type ChannelProgressUpdate =
+  | Exclude<ChannelProgressEvent, { type: "tool" }>
+  | (Extract<ChannelProgressEvent, { type: "tool" }> & { durationMs?: number })
+  | { type: "preview"; mode: "final_only"; round: number };
 export type ChannelInputOptions = ReceiveOptions & {
   /** Ordered, coalesced previews for this one inbound request. Never replayed on retry. */
   onProgress?: (events: ChannelProgressEvent[]) => void | Promise<void>;
+  /** Replaces onProgress when supported. No private reason or tool data is included. */
+  onProgressWithStatus?: (events: ChannelProgressUpdate[]) => void | Promise<void>;
   /** Also requires the adapter and host to allow channel reasoning. */
   includeReasoning?: boolean;
 };
@@ -449,6 +470,7 @@ export type RebindOptions = { expectedSessionId: string | null; sessionId?: stri
 export interface ChannelHandle {
   /** Feature-detect before passing progress options to receive or openTurn. */
   readonly supportsProgress?: true;
+  readonly supportsProgressStatus?: true;
   readonly supportsSenderProfile?: true;
   /** Check before supplying images to receive, openTurn or append. */
   readonly supportsImageInput?: true;
