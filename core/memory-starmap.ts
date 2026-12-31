@@ -27,6 +27,13 @@ type Versions = {
   map?: number;
 };
 
+/** Previews' exact authorization scope: initial per-session eligibility and the sessions to change. */
+type MembershipPlan = {
+  spaceId: string;
+  before: Record<string, boolean>;
+  change: string[];
+};
+
 type Ticket = {
   key: string;
   tab: string;
@@ -35,6 +42,8 @@ type Ticket = {
   versions: Versions;
   /** Edit-session baseline for `revise`: must match the live body at confirmation time. */
   baseText?: string;
+  /** Previewed membership baseline and change scope for `join`/`leave`. */
+  membershipPlan?: MembershipPlan;
   expires: number;
   clear: () => void;
 };
@@ -866,7 +875,7 @@ export class MemoryStarmap {
     return ticket;
   }
 
-  private remember(tab: string, action: string, target: any, versions: Versions, baseText?: string): string {
+  private remember(tab: string, action: string, target: any, versions: Versions, baseText?: string, membershipPlan?: MembershipPlan): string {
     if (!TAB_PATTERN.test(tab)) throw Error("控制台标签页标识无效");
     if (this.busy.has(tab)) throw busyError();
     const previous = this.pending.get(tab);
@@ -879,7 +888,12 @@ export class MemoryStarmap {
       this.pending.delete(tab);
     };
     const timer = setTimeout(clear, TICKET_TTL_MS).unref();
-    this.pending.set(tab, { key, tab, action, target: JSON.stringify(target), versions, ...(baseText !== undefined ? { baseText } : {}), expires, clear });
+    this.pending.set(tab, {
+      key, tab, action, target: JSON.stringify(target), versions,
+      ...(baseText !== undefined ? { baseText } : {}),
+      ...(membershipPlan !== undefined ? { membershipPlan } : {}),
+      expires, clear,
+    });
     return key;
   }
 
@@ -929,10 +943,18 @@ export class MemoryStarmap {
       ? [...new Set((await Promise.all(affectedSpaces.map((s: any) => this.membersOfSpace(s.id)))).flat())]
       : [];
     // A stale member list may include sessions that already reached the target state.
-    // Report only the eligibility changes this action would actually make.
+    // Bind the previewed eligibility baseline and exact change scope to the ticket so
+    // confirmation can neither exceed the preview nor undo another window's later choice.
     const membershipTargets: string[] = action === "join" || action === "leave" ? (target.sessionIds || []) : [];
     const hasAccess = await Promise.all(membershipTargets.map(async (sid: string) =>
       ((await this.engine.state(sid)).memberships || []).includes(target.spaceId)));
+    const membershipPlan: MembershipPlan | undefined = membershipTargets.length
+      ? {
+          spaceId: String(target.spaceId),
+          before: Object.fromEntries(membershipTargets.map((sid, i) => [sid, hasAccess[i]])),
+          change: membershipTargets.filter((_, i) => (action === "join" ? !hasAccess[i] : hasAccess[i])),
+        }
+      : undefined;
     const preview: any = {
       action,
       target,
@@ -944,12 +966,12 @@ export class MemoryStarmap {
       ...(target.sessionIds ? { sessionIds: target.sessionIds } : {}),
       ...(target.text !== undefined ? { proposedText: target.text, oldText: currentText ?? (records[0] as any)?.text } : {}),
       ...(conflict ? { conflict: true, baseText } : {}),
-      gainsAccess: action === "share" ? members : action === "join" ? membershipTargets.filter((_, i) => !hasAccess[i]) : [],
-      losesAccess: action === "unshare" ? members : action === "leave" ? membershipTargets.filter((_, i) => hasAccess[i]) : [],
+      gainsAccess: action === "share" ? members : action === "join" ? (membershipPlan?.change || []) : [],
+      losesAccess: action === "unshare" ? members : action === "leave" ? (membershipPlan?.change || []) : [],
       warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：本次确认已失效，草稿已保留；请点击「载入最新正文并重新编辑」，对照差异补回修改后再保存"
         : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
     };
-    const ticket = this.remember(tab, action, target, versions, baseText);
+    const ticket = this.remember(tab, action, target, versions, baseText, membershipPlan);
     return { ticket, ...preview };
   }
 
@@ -976,7 +998,7 @@ export class MemoryStarmap {
         }
         const versions = await this.versionsFor(target, input?.mapId);
         if (!this.versionsMatch(ticket.versions, versions, ticket.action, target)) throw outdated();
-        const result: Record<string, any> = await this.executeConfirmed(ticket.action, target);
+        const result: Record<string, any> = await this.executeConfirmed(ticket.action, target, ticket.membershipPlan);
         if ((ticket.action === "share" || ticket.action === "unshare") && target.spaceId) {
           result.visualSync = await this.syncBoundMapsAfterShare(target.spaceId, ticket.action, target.refs);
         }
@@ -1021,7 +1043,7 @@ export class MemoryStarmap {
     });
   }
 
-  private async executeConfirmed(action: string, target: any): Promise<Record<string, any>> {
+  private async executeConfirmed(action: string, target: any, membershipPlan?: MembershipPlan): Promise<Record<string, any>> {
     if (action === "share" || action === "unshare") {
       if (target.refs.length > 1)
         return this.applyRefBatchAtomically(action, target.spaceId, target.refs);
@@ -1049,17 +1071,26 @@ export class MemoryStarmap {
         const spaces = await this.engine.spaceData();
         if (!spaces.spaces.some((space: any) => space.id === target.spaceId))
           throw Error("共享空间不存在");
-        // Snapshot each target's membership BEFORE this batch: a pre-existing member is not
-        // a residual of a failed join, and leaving a non-member needs no rollback at all.
+        // Snapshot each target's membership BEFORE this batch inside the shared write queue,
+        // and re-verify against the previewed baseline: another window's /api/memory/settings
+        // may have landed between the initial version check and entering this queue.
         const targetIds = [...new Set(target.sessionIds as string[])];
         const before: Record<string, boolean> = {};
         for (const sid of targetIds) {
           const s = await this.engine.state(sid);
-          before[sid] = (s.memberships || []).includes(target.spaceId);
+          const has = (s.memberships || []).includes(target.spaceId);
+          if (membershipPlan && (membershipPlan.spaceId !== target.spaceId ||
+              !(sid in membershipPlan.before) || membershipPlan.before[sid] !== has))
+            throw outdated();
+          before[sid] = has;
         }
+        // Only sessions whose eligibility actually changes in the preview are written;
+        // already-at-target sessions are never touched, so a stale list cannot override
+        // another window's choice on them.
+        const writeIds = [...new Set(membershipPlan ? membershipPlan.change : targetIds)];
         const changed: string[] = [];
         try {
-          for (const sid of target.sessionIds) {
+          for (const sid of writeIds) {
             if (await this.setSpaceMembership(sid, target.spaceId, action === "join"))
               changed.push(sid);
           }
@@ -1073,11 +1104,9 @@ export class MemoryStarmap {
         } catch (e: any) {
           // Undo only this batch's target-space change; concurrent edits stay intact.
           const failedRollback: string[] = [];
-          const rollbackDone: string[] = [];
           for (const sid of changed) {
-            try {
-              if (await this.setSpaceMembership(sid, target.spaceId, action !== "join")) rollbackDone.push(sid);
-            } catch { failedRollback.push(sid); }
+            try { await this.setSpaceMembership(sid, target.spaceId, action !== "join"); }
+            catch { failedRollback.push(sid); }
           }
           // Read back every target and compare with its own pre-batch permission, instead of
           // comparing with a single rollback goal: a failed write may still have landed, a
@@ -1111,25 +1140,24 @@ export class MemoryStarmap {
             residual.length ? `其中 ${list(residual)} 与本次操作前不一致` : "",
             unknown.length ? `${list(unknown)} 状态读取失败，无法确认` : "",
           ].filter(Boolean).join("；");
-          // Only a session that was newly granted access *in this batch* and still holds it is
-          // a join residual; pre-existing members keep their permission and are never told to
-          // exit, even when their state could not be read back. A session whose rollback write
-          // failed after a successful join write is also a likely residual and is named directly.
-          // Unreadable sessions without residual evidence get a neutral check hint only.
-          const joinResidual = action === "join" ? targetIds.filter((sid) =>
-            (after[sid] === true && !before[sid]) ||
-            (unknown.includes(sid) && !before[sid] && changed.includes(sid) && !rollbackDone.includes(sid))
-          ) : [];
+          // Only a session confirmed to have gained access in this batch is named for exit.
+          // A rollback write that threw after landing may already have restored access; when
+          // its state cannot be read back, ask the user to check first and exit only if still
+          // authorized. Pre-existing members always get a neutral check hint, never an exit hint.
+          const joinResidual = action === "join" ? targetIds.filter((sid) => after[sid] === true && !before[sid]) : [];
           const lostPreexisting = action === "join" ? residual.filter((sid) => before[sid] && !after[sid]) : [];
+          const unknownNew = unknown.filter((sid) => !before[sid]);
+          const unknownOld = unknown.filter((sid) => before[sid]);
           const parts: string[] = [];
           if (action === "join") {
             if (joinResidual.length)
               parts.push(`请重新预览并确认退出 ${list(joinResidual)}，核对退出后再重试本次加入`);
             if (lostPreexisting.length)
               parts.push(`请重新预览并确认加入 ${list(lostPreexisting)}，恢复操作前权限后再重试本次加入`);
-            const unknownCheck = unknown.filter((sid) => !joinResidual.includes(sid));
-            if (unknownCheck.length)
-              parts.push(`请逐个核对 ${list(unknownCheck)} 在该共享空间的成员状态`);
+            if (unknownNew.length)
+              parts.push(`请逐个核对 ${list(unknownNew)} 在该共享空间的成员状态，仍有权限的成员请重新预览并确认退出后再重试本次加入`);
+            if (unknownOld.length)
+              parts.push(`请逐个核对 ${list(unknownOld)} 在该共享空间的成员状态`);
           } else {
             if (withAccess.length) parts.push(`请重新预览并确认退出 ${list(withAccess)}`);
             if (residual.length) parts.push(`请核对 ${list(residual)} 在该共享空间的成员状态`);

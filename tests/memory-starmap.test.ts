@@ -847,3 +847,37 @@ test("stale member-list preview reports only remaining eligibility changes", asy
   assert.equal((await engine.state("sessD")).memberships.includes(space.id), true);
 });
 
+test("confirmation re-checks the previewed membership scope inside the shared write queue", async (t) => {
+  const { memory, engine, starmaps, space } = await fixture(t);
+  const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
+  await memory.saveSessionMeta("sessD", { name: "Delta会话" });
+  await engine.settings("sessD", defaults, []);
+  // sessB is already in the space, so only sessD is in the previewed change scope.
+  const preview = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessB", "sessD"] }, TAB_A);
+  assert.deepEqual(preview.gainsAccess, ["sessD"]);
+  const payload = { tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target };
+  // Another window leaves the space after the initial version check, before A enters the queue.
+  const original = memory.listSessionMeta;
+  let calls = 0;
+  memory.listSessionMeta = async function (...args: any[]) {
+    const res = await original.apply(this, args as any);
+    if (++calls === 2) await engine.settings("sessB", defaults, []);
+    return res;
+  };
+  try {
+    await assert.rejects(() => starmaps.confirmAction(payload, TAB_A), (e: any) => e.status === 409);
+  } finally {
+    memory.listSessionMeta = original;
+  }
+  assert.equal((await engine.state("sessB")).memberships.includes(space.id), false, "other window's leave is preserved");
+  assert.equal((await engine.state("sessD")).memberships.includes(space.id), false, "previewed change is not applied when scope changed");
+  await assert.rejects(() => starmaps.confirmAction(payload, TAB_A), (e: any) => e.status === 409, "old ticket cannot be replayed");
+  // Re-previewing the new state allows both sessions to join explicitly.
+  const retry = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessB", "sessD"] }, TAB_A);
+  assert.deepEqual(retry.gainsAccess, ["sessB", "sessD"]);
+  const done = await starmaps.confirmAction({ tab: TAB_A, ticket: retry.ticket, action: retry.action, target: retry.target }, TAB_A);
+  assert.equal(done.applied, 2);
+  assert.equal((await engine.state("sessB")).memberships.includes(space.id), true);
+  assert.equal((await engine.state("sessD")).memberships.includes(space.id), true);
+});
+
