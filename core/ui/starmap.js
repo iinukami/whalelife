@@ -295,7 +295,7 @@ function buildPreviewHtml(preview, names) {
     ${conflict}
     ${preview.proposedText !== undefined ? `<p><strong>拟写入新正文（你的草稿）</strong>：${e(preview.proposedText)}</p>` : ""}
     ${spaces ? `<p class="muted">受影响空间：${spaces}${affected ? ` · 受影响会话：${affected}` : ""}</p>` : ""}
-    ${access.length ? `<p class="muted">${preview.gainsAccess?.length ? "将获得访问权的会话" : "将失去访问权的会话"}：${access.map((id) => e(names[id] || id)).join("、") || "无"}</p>` : ""}
+    ${access.length ? `<p class="muted">${preview.gainsAccess?.length ? "将获得访问权的会话" : "将失去访问权的会话"}：${access.map((id) => e(names[id] || id)).join("、") || "无"}</p>` : (preview.sessionIds || []).length ? `<p class="muted">所选会话已是目标状态，无需变更</p>` : ""}
     ${preview.warning ? `<p class="starmap-badge warn">${e(preview.warning)}</p>` : ""}
     <p class="muted" style="font-size:12px">本次确认绑定以上具体记录、读者与当前数据版本；取消、过期或另一窗口修改后均需重新预览确认。</p>
   </div>`;

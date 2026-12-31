@@ -842,15 +842,15 @@ export class MemoryStarmap {
   private stateFile(session: string) {
     return join(this.memory.root, "sessions", session, "knowledge", "state.json");
   }
-  /** Apply one space membership delta to the latest state; caller must hold memory.serial. */
+  /** Apply one space membership delta to the latest state; caller must hold memory.serial.
+   *  Only target-space eligibility matters: unrelated duplicate IDs (accepted by backup/restore)
+   *  are preserved and never counted as a change, so rollback can neither grant nor revoke access
+   *  by deduplicating an unrelated entry. */
   private async setSpaceMembership(session: string, spaceId: string, joined: boolean): Promise<boolean> {
     const s = await this.engine.state(session);
     const before: string[] = s.memberships || [];
-    const next = new Set(before);
-    if (joined) next.add(spaceId);
-    else next.delete(spaceId);
-    if (next.size === before.length && before.every((item) => next.has(item))) return false;
-    s.memberships = [...next];
+    if (before.includes(spaceId) === joined) return false;
+    s.memberships = joined ? [...before, spaceId] : before.filter((id) => id !== spaceId);
     const file = this.stateFile(session);
     await mkdir(dirname(file), { recursive: true });
     await atomic(file, JSON.stringify(s, null, 2));
@@ -928,6 +928,11 @@ export class MemoryStarmap {
     const affectedSessions = action === "revise" || action === "archive" || action === "restore"
       ? [...new Set((await Promise.all(affectedSpaces.map((s: any) => this.membersOfSpace(s.id)))).flat())]
       : [];
+    // A stale member list may include sessions that already reached the target state.
+    // Report only the eligibility changes this action would actually make.
+    const membershipTargets: string[] = action === "join" || action === "leave" ? (target.sessionIds || []) : [];
+    const hasAccess = await Promise.all(membershipTargets.map(async (sid: string) =>
+      ((await this.engine.state(sid)).memberships || []).includes(target.spaceId)));
     const preview: any = {
       action,
       target,
@@ -939,8 +944,8 @@ export class MemoryStarmap {
       ...(target.sessionIds ? { sessionIds: target.sessionIds } : {}),
       ...(target.text !== undefined ? { proposedText: target.text, oldText: currentText ?? (records[0] as any)?.text } : {}),
       ...(conflict ? { conflict: true, baseText } : {}),
-      gainsAccess: action === "share" ? members : action === "join" ? target.sessionIds : [],
-      losesAccess: action === "unshare" ? members : action === "leave" ? target.sessionIds : [],
+      gainsAccess: action === "share" ? members : action === "join" ? membershipTargets.filter((_, i) => !hasAccess[i]) : [],
+      losesAccess: action === "unshare" ? members : action === "leave" ? membershipTargets.filter((_, i) => hasAccess[i]) : [],
       warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：本次确认已失效，草稿已保留；请点击「载入最新正文并重新编辑」，对照差异补回修改后再保存"
         : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
     };
@@ -1059,18 +1064,20 @@ export class MemoryStarmap {
               changed.push(sid);
           }
           return {
-            applied: target.sessionIds.length,
-            membershipsAffected: target.sessionIds.length,
-            appliedSessions: [...target.sessionIds],
+            applied: changed.length,
+            membershipsAffected: changed.length,
+            appliedSessions: changed,
             failedSessions: [],
             atomic: true,
           };
         } catch (e: any) {
           // Undo only this batch's target-space change; concurrent edits stay intact.
           const failedRollback: string[] = [];
+          const rollbackDone: string[] = [];
           for (const sid of changed) {
-            try { await this.setSpaceMembership(sid, target.spaceId, action !== "join"); }
-            catch { failedRollback.push(sid); }
+            try {
+              if (await this.setSpaceMembership(sid, target.spaceId, action !== "join")) rollbackDone.push(sid);
+            } catch { failedRollback.push(sid); }
           }
           // Read back every target and compare with its own pre-batch permission, instead of
           // comparing with a single rollback goal: a failed write may still have landed, a
@@ -1104,17 +1111,25 @@ export class MemoryStarmap {
             residual.length ? `其中 ${list(residual)} 与本次操作前不一致` : "",
             unknown.length ? `${list(unknown)} 状态读取失败，无法确认` : "",
           ].filter(Boolean).join("；");
-          // Only a member that gained access *in this batch* and still holds it is a join
-          // residual; pre-existing members keep their permission and are never told to exit.
-          // For leave, guide the user to exit targets that still have access (the original
-          // intent), never to re-join members that were already removed.
-          const joinResidual = action === "join" ? residual : [];
+          // Only a session that was newly granted access *in this batch* and still holds it is
+          // a join residual; pre-existing members keep their permission and are never told to
+          // exit, even when their state could not be read back. A session whose rollback write
+          // failed after a successful join write is also a likely residual and is named directly.
+          // Unreadable sessions without residual evidence get a neutral check hint only.
+          const joinResidual = action === "join" ? targetIds.filter((sid) =>
+            (after[sid] === true && !before[sid]) ||
+            (unknown.includes(sid) && !before[sid] && changed.includes(sid) && !rollbackDone.includes(sid))
+          ) : [];
+          const lostPreexisting = action === "join" ? residual.filter((sid) => before[sid] && !after[sid]) : [];
           const parts: string[] = [];
           if (action === "join") {
             if (joinResidual.length)
               parts.push(`请重新预览并确认退出 ${list(joinResidual)}，核对退出后再重试本次加入`);
-            if (unknown.length)
-              parts.push(`请逐个核对 ${list(unknown)} 在该共享空间的成员状态，仍有权限的成员请重新预览并确认退出后再重试本次加入`);
+            if (lostPreexisting.length)
+              parts.push(`请重新预览并确认加入 ${list(lostPreexisting)}，恢复操作前权限后再重试本次加入`);
+            const unknownCheck = unknown.filter((sid) => !joinResidual.includes(sid));
+            if (unknownCheck.length)
+              parts.push(`请逐个核对 ${list(unknownCheck)} 在该共享空间的成员状态`);
           } else {
             if (withAccess.length) parts.push(`请重新预览并确认退出 ${list(withAccess)}`);
             if (residual.length) parts.push(`请核对 ${list(residual)} 在该共享空间的成员状态`);

@@ -753,60 +753,65 @@ test("batch join failure names only newly added residual members, not pre-existi
   assert.equal((await engine.state("sessD")).memberships.includes(space.id), false);
 });
 
-test("batch join failure never directs revoking pre-existing members", async (t) => {
+test("batch rollback preserves eligibility when a restored state has duplicate space IDs", async (t) => {
   const { memory, engine, starmaps, space } = await fixture(t);
   const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
-  // sessB is already a member, sessC is the only new target of this batch.
+  await memory.saveSessionMeta("sessD", { name: "Delta会话" });
+  await engine.settings("sessD", defaults, [space.id]);
+  // Synthetic inconsistent history accepted by backup/restore: sessC has no access to the space,
+  // but carries unrelated duplicate IDs that a Set-based writeback would silently collapse.
+  const file = join(memory.root, "sessions", "sessC", "knowledge", "state.json");
+  const state = JSON.parse(await io.readFile(file, "utf8"));
+  state.memberships = ["legacy-duplicate", "legacy-duplicate"];
+  await io.writeFile(file, JSON.stringify(state, null, 2));
+  const preview = await starmaps.previewConfirm({ action: "leave", spaceId: space.id, sessionIds: ["sessC", "sessD"] }, TAB_A);
+  const prefix = join(memory.root, "sessions");
+  const originalOpen = io.open;
+  io.open = (async (file: any, flags: any, ...args: any[]) => {
+    const path = String(file);
+    if (flags === "wx" && path.startsWith(prefix) && /[\\/]sessD[\\/]knowledge[\\/]state\.json\.[a-z0-9-]+\.tmp$/.test(path))
+      throw Object.assign(new Error("synthetic ENOSPC"), { code: "ENOSPC" });
+    return (originalOpen as any).call(io, file, flags, ...args);
+  }) as any;
+  syncBuiltinESMExports();
+  let error: any;
+  try {
+    error = await starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target }, TAB_A).catch((e: any) => e);
+  } finally {
+    io.open = originalOpen;
+    syncBuiltinESMExports();
+  }
+  assert.equal(error.status, 409, JSON.stringify(error));
+  assert.match(error.message, /已回滚/);
+  assert.equal((await engine.state("sessC")).memberships.includes(space.id), false, "rollback must not grant access");
+  assert.deepEqual((await engine.state("sessC")).memberships, state.memberships, "unrelated duplicates stay untouched");
+  assert.equal((await engine.state("sessD")).memberships.includes(space.id), true, "existing member keeps access");
+});
+
+test("batch join rollback with unreadable pre-existing member gives a neutral check hint only", async (t) => {
+  const { memory, engine, starmaps, space } = await fixture(t);
+  const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
   await engine.settings("sessC", defaults, []);
-  assert.equal((await engine.state("sessB")).memberships.includes(space.id), true);
-  assert.equal((await engine.state("sessC")).memberships.includes(space.id), false);
   const preview = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessB", "sessC"] }, TAB_A);
   const prefix = join(memory.root, "sessions");
   const originalOpen = io.open;
-  let writes = 0;
+  const originalReadFile = io.readFile;
+  let attempted = false, failed = false;
   io.open = (async (file: any, flags: any, ...args: any[]) => {
     const path = String(file);
     if (flags === "wx" && path.startsWith(prefix) && /[\\/]sessC[\\/]knowledge[\\/]state\.json\.[a-z0-9-]+\.tmp$/.test(path)) {
-      writes++;
+      attempted = true;
       throw Object.assign(new Error("synthetic ENOSPC"), { code: "ENOSPC" });
     }
     return (originalOpen as any).call(io, file, flags, ...args);
   }) as any;
-  syncBuiltinESMExports();
-  let error: any;
-  try {
-    error = await starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target }, TAB_A).catch((e: any) => e);
-  } finally {
-    io.open = originalOpen;
-    syncBuiltinESMExports();
-  }
-  assert.equal(writes, 1, "pre-existing member needs no write");
-  assert.equal(error.status, 409);
-  assert.match(error.message, /已回滚/);
-  assert.doesNotMatch(error.message, /请重新预览并确认退出 sessB/);
-  assert.equal(error.unconfirmedSessions, undefined);
-  assert.equal((await engine.state("sessB")).memberships.includes(space.id), true, "pre-existing permission is preserved");
-  assert.equal((await engine.state("sessC")).memberships.includes(space.id), false);
-});
-
-test("batch join failure names only newly added residual members, not pre-existing ones", async (t) => {
-  const { memory, engine, starmaps, space } = await fixture(t);
-  const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
-  await memory.saveSessionMeta("sessD", { name: "Delta会话" });
-  await engine.settings("sessD", defaults, []);
-  await engine.settings("sessC", defaults, []);
-  const preview = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessB", "sessC", "sessD"] }, TAB_A);
-  const prefix = join(memory.root, "sessions");
-  const originalOpen = io.open;
-  let writes = 0;
-  io.open = (async (file: any, flags: any, ...args: any[]) => {
+  io.readFile = (async (file: any, ...args: any[]) => {
     const path = String(file);
-    if (flags === "wx" && path.startsWith(prefix) && /[\\/](sessC|sessD)[\\/]knowledge[\\/]state\.json\.[a-z0-9-]+\.tmp$/.test(path)) {
-      writes++;
-      // 1st: sessC joins. 2nd: sessD join fails. 3rd: sessC rollback fails too.
-      if (writes >= 2) throw Object.assign(new Error("synthetic ENOSPC"), { code: "ENOSPC" });
+    if (attempted && !failed && /[\\/]sessB[\\/]knowledge[\\/]state\.json$/.test(path)) {
+      failed = true;
+      throw Object.assign(new Error("synthetic EIO on read"), { code: "EIO" });
     }
-    return (originalOpen as any).call(io, file, flags, ...args);
+    return (originalReadFile as any).call(io, file, ...args);
   }) as any;
   syncBuiltinESMExports();
   let error: any;
@@ -814,14 +819,31 @@ test("batch join failure names only newly added residual members, not pre-existi
     error = await starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target }, TAB_A).catch((e: any) => e);
   } finally {
     io.open = originalOpen;
+    io.readFile = originalReadFile;
     syncBuiltinESMExports();
   }
-  assert.equal(writes, 3);
-  assert.equal(error.status, 409);
-  assert.match(error.message, /请重新预览并确认退出 sessC（Gamma会话）/);
-  assert.doesNotMatch(error.message, /请重新预览并确认退出 sessB/);
-  assert.deepEqual(error.unconfirmedSessions, ["sessC"]);
-  assert.equal((await engine.state("sessB")).memberships.includes(space.id), true, "pre-existing member keeps access");
-  assert.equal((await engine.state("sessC")).memberships.includes(space.id), true, "newly added residual still has access");
-  assert.equal((await engine.state("sessD")).memberships.includes(space.id), false);
+  assert.equal(failed, true, "injected readback failure");
+  assert.equal(error.status, 409, JSON.stringify(error));
+  assert.match(error.message, /状态读取失败，无法确认/);
+  assert.match(error.message, /请逐个核对 sessB（Beta会话） 在该共享空间的成员状态$/);
+  assert.doesNotMatch(error.message, /请重新预览并确认退出/);
+  assert.equal((await engine.state("sessB")).memberships.includes(space.id), true, "pre-existing permission stays intact");
+  assert.equal((await engine.state("sessC")).memberships.includes(space.id), false);
 });
+
+test("stale member-list preview reports only remaining eligibility changes", async (t) => {
+  const { memory, engine, starmaps, space } = await fixture(t);
+  const defaults = { enabled: true, half_life_days: 30, recall_tokens: 800 };
+  await memory.saveSessionMeta("sessD", { name: "Delta会话" });
+  await engine.settings("sessD", defaults, []);
+  // Another window already completed the join before this stale preview is created.
+  const other = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessD"] }, TAB_B);
+  await starmaps.confirmAction({ tab: TAB_B, ticket: other.ticket, action: other.action, target: other.target }, TAB_B);
+  const stale = await starmaps.previewConfirm({ action: "join", spaceId: space.id, sessionIds: ["sessB", "sessD"] }, TAB_A);
+  assert.deepEqual(stale.gainsAccess, [], "already-member session is not listed as gaining access");
+  const res = await starmaps.confirmAction({ tab: TAB_A, ticket: stale.ticket, action: stale.action, target: stale.target }, TAB_A);
+  assert.equal(res.applied, 0, "no actual membership change is reported");
+  assert.deepEqual(res.appliedSessions, []);
+  assert.equal((await engine.state("sessD")).memberships.includes(space.id), true);
+});
+
