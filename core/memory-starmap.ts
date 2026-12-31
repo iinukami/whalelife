@@ -1064,28 +1064,47 @@ export class MemoryStarmap {
             try { await this.setSpaceMembership(sid, target.spaceId, action !== "join"); }
             catch { failedRollback.push(sid); }
           }
-          // Only report a completed rollback after the on-disk state is confirmed.
+          // Only report a completed rollback after the on-disk state is confirmed. Read back
+          // every target of the batch instead of inferring from which write threw: the failed
+          // target may still hold (or still lack) access, and a rollback write that threw may
+          // still have landed.
           const desired = action !== "join";
-          const unconfirmed: string[] = [];
-          for (const sid of changed) {
+          const rolledBack: string[] = [];
+          const notRolledBack: string[] = [];
+          const unknown: string[] = [];
+          for (const sid of [...new Set(target.sessionIds as string[])]) {
             try {
               const s = await this.engine.state(sid);
-              if (((s.memberships || []).includes(target.spaceId)) !== desired)
-                unconfirmed.push(sid);
-            } catch { unconfirmed.push(sid); }
+              if (((s.memberships || []).includes(target.spaceId)) === desired) rolledBack.push(sid);
+              else notRolledBack.push(sid);
+            } catch { unknown.push(sid); }
           }
-          const uncertain = [...new Set([...failedRollback, ...unconfirmed])];
+          const uncertain = [...new Set([...failedRollback, ...notRolledBack, ...unknown])];
           if (uncertain.length) {
             const label = (sid: string) => {
               const name = (sessionNames as any)[sid]?.name;
               return name ? `${sid}（${name}）` : sid;
             };
-            const list = uncertain.map(label).join("、");
-            const remedy = action === "join"
-              ? "请先在星图中重新预览确认让这些会话退出该空间，确认权限撤销后再重试本次加入"
-              : "请先在星图中重新预览确认让这些会话重新加入该空间，确认成员状态恢复后再重试本次退出";
+            const list = (ids: string[]) => ids.map(label).join("、");
+            // Rollback goal for "join" is no access, for "leave" is still holding access.
+            const withAccess = action === "leave" ? rolledBack : notRolledBack;
+            const withoutAccess = action === "leave" ? notRolledBack : rolledBack;
+            const facts = [
+              withAccess.length ? `${list(withAccess)} 仍有该共享空间的读取权限` : "",
+              withoutAccess.length ? `${list(withoutAccess)} ${action === "leave" ? "已退出" : "尚未加入"}，无读取权限` : "",
+              unknown.length ? `${list(unknown)} 状态读取失败，无法确认` : "",
+            ].filter(Boolean).join("；");
+            // Guide the user back to the operation they started. Never ask members who already
+            // lost access to re-join: following that hint would re-grant sharing permission.
+            const remedy = action === "leave"
+              ? (withAccess.length
+                ? `请重新预览并确认退出 ${list(withAccess)}${unknown.length ? `，并逐个核对 ${list(unknown)} 的成员状态` : ""}；已退出的成员保持退出即可`
+                : `请逐个核对 ${list(unknown)} 在该共享空间的成员状态，只对仍有权限的成员重新预览并确认退出；已退出的成员保持退出即可`)
+              : (withAccess.length
+                ? `请重新预览并确认退出 ${list(withAccess)}，核对退出后再重试本次加入${unknown.length ? `；并逐个核对 ${list(unknown)} 的成员状态` : ""}`
+                : `请逐个核对 ${list(unknown)} 在该共享空间的成员状态，仍有权限的成员请重新预览并确认退出后再重试本次加入`);
             throw Object.assign(
-              Error(`成员变更未全部生效，回滚未完成，状态待核对：${e?.message || e}。请核对${list}在该共享空间的成员状态；${remedy}`),
+              Error(`成员变更未全部生效，回滚未完成，状态待核对：${e?.message || e}。已核对本批目标：${facts}。${remedy}`),
               { status: 409, retryable: true, failedRollback, unconfirmedSessions: uncertain },
             );
           }
