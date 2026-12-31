@@ -1079,7 +1079,9 @@ export class MemoryStarmap {
               else notRolledBack.push(sid);
             } catch { unknown.push(sid); }
           }
-          const uncertain = [...new Set([...failedRollback, ...notRolledBack, ...unknown])];
+          // A rollback write that threw but whose read-back matches the rollback goal is already
+          // restored: only targets that still differ or cannot be read need user attention.
+          const uncertain = [...new Set([...notRolledBack, ...unknown])];
           if (uncertain.length) {
             const label = (sid: string) => {
               const name = (sessionNames as any)[sid]?.name;

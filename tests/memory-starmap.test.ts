@@ -5,6 +5,8 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import io from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { Memory } from "../core/memory.ts";
 import { MemoryEngine } from "../core/memory-engine.ts";
@@ -622,6 +624,49 @@ test("revision preview binds the edit-session baseline and refuses stale-draft o
   const pFresh = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rec.id, text: "甲窗开头。" + bText, baseText: bText }, TAB_A);
   assert.equal(pFresh.conflict, undefined);
   assert.equal((await starmaps.confirmAction({ tab: TAB_A, ticket: pFresh.ticket, action: pFresh.action, target: pFresh.target }, TAB_A)).ok, true);
+});
+
+test("batch leave rollback failure reports who still has access and never asks exited members to re-join", async (t) => {
+  const { memory, engine, starmaps, space, rA } = await fixture(t);
+  const preview = await starmaps.previewConfirm({ action: "leave", spaceId: space.id, sessionIds: ["sessB", "sessC"] }, TAB_A);
+  const prefix = join(memory.root, "sessions");
+  const originalOpen = io.open;
+  let writes = 0;
+  io.open = (async (file: any, flags: any, ...args: any[]) => {
+    const path = String(file);
+    if (flags === "wx" && path.startsWith(prefix) && /[\\/](sessB|sessC)[\\/]knowledge[\\/]state\.json\.[a-z0-9-]+\.tmp$/.test(path)) {
+      writes++;
+      // 1st: sessB leaves. 2nd: sessC leave fails. 3rd: sessB rollback fails too.
+      if (writes >= 2) throw Object.assign(new Error("synthetic ENOSPC"), { code: "ENOSPC" });
+    }
+    return (originalOpen as any).call(io, file, flags, ...args);
+  }) as any;
+  syncBuiltinESMExports();
+  let error: any;
+  try {
+    error = await starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target }, TAB_A).catch((e: any) => e);
+  } finally {
+    io.open = originalOpen;
+    syncBuiltinESMExports();
+  }
+  assert.equal(writes, 3);
+  assert.equal(error.status, 409);
+  assert.equal(error.retryable, true);
+  assert.match(error.message, /sessC（Gamma会话） 仍有该共享空间的读取权限/);
+  assert.match(error.message, /sessB（Beta会话） 已退出，无读取权限/);
+  assert.match(error.message, /请重新预览并确认退出 sessC（Gamma会话）/);
+  assert.equal(/重新加入/.test(error.message), false, "must not ask exited members to re-join (that would re-grant access)");
+  assert.deepEqual(error.failedRollback, ["sessB"]);
+  assert.deepEqual(error.unconfirmedSessions, ["sessB"]);
+  assert.equal((await engine.state("sessB")).memberships.includes(space.id), false);
+  assert.equal((await engine.state("sessC")).memberships.includes(space.id), true);
+  assert.equal((await engine.authorizedRecords("sessB", [{ session: "sessA", record: rA.id }])).length, 0);
+
+  // Following the corrected hint only needs to confirm leaving the member that still has access.
+  const retry = await starmaps.previewConfirm({ action: "leave", spaceId: space.id, sessionIds: ["sessC"] }, TAB_A);
+  assert.equal((await starmaps.confirmAction({ tab: TAB_A, ticket: retry.ticket, action: retry.action, target: retry.target }, TAB_A)).ok, true);
+  assert.equal((await engine.state("sessC")).memberships.includes(space.id), false);
+  assert.equal((await engine.authorizedRecords("sessC", [{ session: "sessA", record: rA.id }])).length, 0);
 });
 
 test("suggestion reason rejects arbitrary body fragments, not just the first eight characters", async (t) => {
