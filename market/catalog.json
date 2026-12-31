@@ -972,17 +972,37 @@
     },
     {
       "id": "chime",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "name": "提示音",
       "author": "SSSSmallSlimeSmile",
       "description": "回复写入记录后在本机播放提示音，可按回合时长和渠道筛选。Linux 需安装 paplay、aplay、ffplay 或 mpv。",
       "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-chime",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-chime/blob/46d30329d65bb5083a67a1a1352782b830cae848/README.md#怎么装",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-chime/blob/30f06db6c90e993d354dda73962defeb5389fed7/README.md#怎么装",
       "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-chime/issues",
       "dependencies": [],
       "collected": "2026-11-24",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.3.2",
+          "hostRange": "0.1.20",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-chime/releases/download/v0.3.2/chime-0.3.2.wlpkg.gz",
+          "sha256": "ed7f5ca183c7aab135a86eecc7d22cfded2d617b9575d098ef8f20895b846702",
+          "sizeBytes": 251086
+        },
+        {
+          "version": "0.3.2",
+          "hostRange": "0.1.43",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-chime/releases/download/v0.3.2/chime-0.3.2.wlpkg.gz",
+          "sha256": "ed7f5ca183c7aab135a86eecc7d22cfded2d617b9575d098ef8f20895b846702",
+          "sizeBytes": 251086
+        },
         {
           "version": "0.3.1",
           "hostRange": "0.1.20",
