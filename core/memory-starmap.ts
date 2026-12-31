@@ -1044,6 +1044,14 @@ export class MemoryStarmap {
         const spaces = await this.engine.spaceData();
         if (!spaces.spaces.some((space: any) => space.id === target.spaceId))
           throw Error("共享空间不存在");
+        // Snapshot each target's membership BEFORE this batch: a pre-existing member is not
+        // a residual of a failed join, and leaving a non-member needs no rollback at all.
+        const targetIds = [...new Set(target.sessionIds as string[])];
+        const before: Record<string, boolean> = {};
+        for (const sid of targetIds) {
+          const s = await this.engine.state(sid);
+          before[sid] = (s.memberships || []).includes(target.spaceId);
+        }
         const changed: string[] = [];
         try {
           for (const sid of target.sessionIds) {
@@ -1064,53 +1072,58 @@ export class MemoryStarmap {
             try { await this.setSpaceMembership(sid, target.spaceId, action !== "join"); }
             catch { failedRollback.push(sid); }
           }
-          // Only report a completed rollback after the on-disk state is confirmed. Read back
-          // every target of the batch instead of inferring from which write threw: the failed
-          // target may still hold (or still lack) access, and a rollback write that threw may
-          // still have landed.
-          const desired = action !== "join";
-          const rolledBack: string[] = [];
-          const notRolledBack: string[] = [];
+          // Read back every target and compare with its own pre-batch permission, instead of
+          // comparing with a single rollback goal: a failed write may still have landed, a
+          // rollback write that threw may still have restored access, and untouched pre-existing
+          // members must never be reported as newly granted access.
+          const after: Record<string, boolean> = {};
+          const restored: string[] = [];
+          const residual: string[] = [];
           const unknown: string[] = [];
-          for (const sid of [...new Set(target.sessionIds as string[])]) {
+          for (const sid of targetIds) {
             try {
               const s = await this.engine.state(sid);
-              if (((s.memberships || []).includes(target.spaceId)) === desired) rolledBack.push(sid);
-              else notRolledBack.push(sid);
+              const has = (s.memberships || []).includes(target.spaceId);
+              after[sid] = has;
+              if (has === before[sid]) restored.push(sid);
+              else residual.push(sid);
             } catch { unknown.push(sid); }
           }
-          // A rollback write that threw but whose read-back matches the rollback goal is already
-          // restored: only targets that still differ or cannot be read need user attention.
-          const uncertain = [...new Set([...notRolledBack, ...unknown])];
-          if (uncertain.length) {
-            const label = (sid: string) => {
-              const name = (sessionNames as any)[sid]?.name;
-              return name ? `${sid}（${name}）` : sid;
-            };
-            const list = (ids: string[]) => ids.map(label).join("、");
-            // Rollback goal for "join" is no access, for "leave" is still holding access.
-            const withAccess = action === "leave" ? rolledBack : notRolledBack;
-            const withoutAccess = action === "leave" ? notRolledBack : rolledBack;
-            const facts = [
-              withAccess.length ? `${list(withAccess)} 仍有该共享空间的读取权限` : "",
-              withoutAccess.length ? `${list(withoutAccess)} ${action === "leave" ? "已退出" : "尚未加入"}，无读取权限` : "",
-              unknown.length ? `${list(unknown)} 状态读取失败，无法确认` : "",
-            ].filter(Boolean).join("；");
-            // Guide the user back to the operation they started. Never ask members who already
-            // lost access to re-join: following that hint would re-grant sharing permission.
-            const remedy = action === "leave"
-              ? (withAccess.length
-                ? `请重新预览并确认退出 ${list(withAccess)}${unknown.length ? `，并逐个核对 ${list(unknown)} 的成员状态` : ""}；已退出的成员保持退出即可`
-                : `请逐个核对 ${list(unknown)} 在该共享空间的成员状态，只对仍有权限的成员重新预览并确认退出；已退出的成员保持退出即可`)
-              : (withAccess.length
-                ? `请重新预览并确认退出 ${list(withAccess)}，核对退出后再重试本次加入${unknown.length ? `；并逐个核对 ${list(unknown)} 的成员状态` : ""}`
-                : `请逐个核对 ${list(unknown)} 在该共享空间的成员状态，仍有权限的成员请重新预览并确认退出后再重试本次加入`);
-            throw Object.assign(
-              Error(`成员变更未全部生效，回滚未完成，状态待核对：${e?.message || e}。已核对本批目标：${facts}。${remedy}`),
-              { status: 409, retryable: true, failedRollback, unconfirmedSessions: uncertain },
-            );
+          if (!residual.length && !unknown.length)
+            throw Object.assign(Error(`成员变更未全部生效，已回滚：${e?.message || e}`), { status: 409, retryable: true });
+          const label = (sid: string) => {
+            const name = (sessionNames as any)[sid]?.name;
+            return name ? `${sid}（${name}）` : sid;
+          };
+          const list = (ids: string[]) => ids.map(label).join("、");
+          const withAccess = targetIds.filter((sid) => after[sid] === true);
+          const withoutAccess = targetIds.filter((sid) => after[sid] === false);
+          const facts = [
+            withAccess.length ? `${list(withAccess)} 仍有该共享空间的读取权限` : "",
+            withoutAccess.length ? `${list(withoutAccess)} ${action === "leave" ? "已退出" : "尚未加入"}，无读取权限` : "",
+            residual.length ? `其中 ${list(residual)} 与本次操作前不一致` : "",
+            unknown.length ? `${list(unknown)} 状态读取失败，无法确认` : "",
+          ].filter(Boolean).join("；");
+          // Only a member that gained access *in this batch* and still holds it is a join
+          // residual; pre-existing members keep their permission and are never told to exit.
+          // For leave, guide the user to exit targets that still have access (the original
+          // intent), never to re-join members that were already removed.
+          const joinResidual = action === "join" ? residual : [];
+          const parts: string[] = [];
+          if (action === "join") {
+            if (joinResidual.length)
+              parts.push(`请重新预览并确认退出 ${list(joinResidual)}，核对退出后再重试本次加入`);
+            if (unknown.length)
+              parts.push(`请逐个核对 ${list(unknown)} 在该共享空间的成员状态，仍有权限的成员请重新预览并确认退出后再重试本次加入`);
+          } else {
+            if (withAccess.length) parts.push(`请重新预览并确认退出 ${list(withAccess)}`);
+            if (residual.length) parts.push(`请核对 ${list(residual)} 在该共享空间的成员状态`);
+            if (unknown.length) parts.push(`请逐个核对 ${list(unknown)} 在该共享空间的成员状态`);
           }
-          throw Object.assign(Error(`成员变更未全部生效，已回滚：${e?.message || e}`), { status: 409, retryable: true });
+          throw Object.assign(
+            Error(`成员变更未全部生效，回滚未完成，状态待核对：${e?.message || e}。已核对本批目标：${facts}。${parts.join("；")}`),
+            { status: 409, retryable: true, failedRollback, unconfirmedSessions: [...new Set([...residual, ...unknown])] },
+          );
         }
       });
     }
