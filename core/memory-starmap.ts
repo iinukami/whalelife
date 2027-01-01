@@ -55,6 +55,8 @@ type PreviewScope = {
   membershipPlan?: MembershipPlan;
   refPlan?: RefPlan;
   revisionScope?: RevisionScope;
+  /** Space members shown in the preview dialog for share/unshare; confirm rejects if it changed. */
+  previewMembers?: string[];
 };
 
 type Ticket = {
@@ -63,6 +65,8 @@ type Ticket = {
   action: string;
   target: string;
   versions: Versions;
+  /** False when a write overlapped preview generation between baseline read and consistent snapshot. */
+  previewConsistent: boolean;
   /** Edit-session baseline for `revise`: must match the live body at confirmation time. */
   baseText?: string;
   /** Exact previewed authorization scope: only these changes may be committed. */
@@ -718,7 +722,14 @@ export class MemoryStarmap {
     this.guard();
     if (!fromSession || !/^[a-zA-Z0-9_-]{1,100}$/.test(fromSession)) throw Error("缺少有效来源会话");
     if (!["share", "join", "revise", "edge"].includes(input?.kind)) throw Error("建议类型无效");
-    const refs: Ref[] = Array.isArray(input.refs) ? input.refs.slice(0, 10).map((r: any) => ({ session: String(r?.session || ""), record: String(r?.record || "") })) : [];
+    const rawRefs: Ref[] = Array.isArray(input.refs) ? input.refs.slice(0, 10).map((r: any) => ({ session: String(r?.session || ""), record: String(r?.record || "") })) : [];
+    const seenRefs = new Set<string>();
+    const refs: Ref[] = rawRefs.filter((r) => {
+      const key = `${r.session}\u0000${r.record}`;
+      if (seenRefs.has(key)) return false;
+      seenRefs.add(key);
+      return true;
+    });
     if (refs.some((r) => !r.session || !r.record || r.record.length > 200)) throw Error("记忆引用无效");
     if (input.kind !== "join" && !refs.length) throw Error("建议需包含有效记忆引用");
     const reason = typeof input.reason === "string" ? input.reason.trim().slice(0, 160) : "";
@@ -766,11 +777,17 @@ export class MemoryStarmap {
     if (!CONFIRM_ACTIONS.has(action)) throw Error("不支持的待确认操作");
     const cleanRefs = (value: any): Ref[] => {
       if (!Array.isArray(value) || !value.length || value.length > 500) throw Error("记录引用列表无效");
-      return value.map((r: any) => {
+      const out: Ref[] = [];
+      const seen = new Set<string>();
+      for (const r of value) {
         const session = String(r?.session || ""), record = String(r?.record || "");
         if (!/^[a-zA-Z0-9_-]{1,100}$/.test(session) || !/^[A-Za-z0-9_-]{1,200}$/.test(record)) throw Error("记录引用无效");
-        return { session, record };
-      });
+        const key = `${session}\u0000${record}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ session, record });
+      }
+      return out;
     };
     const cleanSpaceId = () => {
       const sid = String(input?.spaceId || "");
@@ -908,7 +925,7 @@ export class MemoryStarmap {
     return ticket;
   }
 
-  private remember(tab: string, action: string, target: any, versions: Versions, baseText?: string, scope?: PreviewScope): string {
+  private remember(tab: string, action: string, target: any, versions: Versions, baseText?: string, scope?: PreviewScope, previewConsistent = true): string {
     if (!TAB_PATTERN.test(tab)) throw Error("控制台标签页标识无效");
     if (this.busy.has(tab)) throw busyError();
     const previous = this.pending.get(tab);
@@ -922,12 +939,51 @@ export class MemoryStarmap {
     };
     const timer = setTimeout(clear, TICKET_TTL_MS).unref();
     this.pending.set(tab, {
-      key, tab, action, target: JSON.stringify(target), versions,
+      key, tab, action, target: JSON.stringify(target), versions, previewConsistent,
       ...(baseText !== undefined ? { baseText } : {}),
       ...(scope !== undefined ? { scope } : {}),
       expires, clear,
     });
     return key;
+  }
+
+  /**
+   * Read spaces.json, each session state file and index.json inside memory.serial so versions,
+   * members, record bodies and plans all describe ONE consistent snapshot. Pure file reads only:
+   * never call engine.spaceDataVersion/listSessions/state here (hooks may enter memory.serial).
+   */
+  private async snapshotInQueue(target: any, mapId: string | undefined, baseIds: string[]) {
+    const sessions = new Set<string>(baseIds);
+    for (const ref of target.refs || []) sessions.add(ref.session);
+    if (target.session) sessions.add(target.session);
+    for (const sid of target.sessionIds || []) sessions.add(sid);
+    const bodies: Record<string, string> = {};
+    const memberships: Record<string, string[]> = {};
+    for (const sid of [...sessions].sort()) {
+      const raw = await readFile(this.stateFile(sid), "utf8").catch((error: any) => {
+        if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return undefined;
+        throw error;
+      });
+      if (raw === undefined) {
+        bodies[sid] = "__missing__";
+        memberships[sid] = [];
+        continue;
+      }
+      const parsed = JSON.parse(raw);
+      const { memberships: m, ...rest } = parsed;
+      bodies[sid] = createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 32);
+      memberships[sid] = [...(m || [])].sort();
+    }
+    const spaceRaw = await readFile(join(this.memory.root, "shared", "spaces.json"), "utf8").catch((error: any) => {
+      if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return undefined;
+      throw error;
+    });
+    const space = spaceRaw === undefined ? "__empty__" : createHash("sha256").update(spaceRaw).digest("hex").slice(0, 32);
+    const spacesData = spaceRaw === undefined ? { version: 1, spaces: [] } : JSON.parse(spaceRaw);
+    const map = mapId && MAP_ID.test(mapId) ? (await this.readDoc(mapId)).revision : undefined;
+    const versions: Versions = { space, bodies, memberships, ...(map !== undefined ? { map } : {}) };
+    const liveIds = await this.rawSessionIds();
+    return { versions, spacesData, memberships, liveIds };
   }
 
   /** Preview an authorization/memory-changing action and bind a one-time ticket to exact target + versions. */
@@ -937,97 +993,103 @@ export class MemoryStarmap {
     if (this.busy.has(tab)) throw busyError();
     const action = String(input?.action || "");
     const target = this.normalizeTarget(action, input);
-    // Take the version snapshot BEFORE reading bodies: any write overlapping the preview
-    // changes the snapshot and forces the old ticket to 409 at confirmation time.
-    const versions = await this.versionsFor(target, input?.mapId);
     const spaceId = target.spaceId || (typeof input?.spaceId === "string" ? input.spaceId : "");
-    const space = spaceId ? await this.engine.spaceRefs(spaceId) : null;
-    if (spaceId && !space) throw Error("共享空间不存在");
-    const members = space ? await this.membersOfSpace(space.id) : [];
-    const refs: Ref[] = action === "share" || action === "unshare" ? (target.refs as Ref[])
-      : action === "join" || action === "leave" ? (space ? (space.refs as Ref[]) : [])
-      : [{ session: String(target.session), record: String(target.record) }];
-    if (action === "share" && refs.some((ref) => !members.includes(ref.session)))
-      throw Error("部分来源会话尚未加入该共享空间，请先确认加入空间");
-    const found = await this.resolveLive(refs, CONSOLE_VIEWER);
-    const records = refs.map((ref) => {
-      const item = found.get(this.nodeKey(ref.session, ref.record));
-      return { session: ref.session, record: ref.record, ...(item ? { text: String(item.text).slice(0, 500), status: item.status } : { status: "missing" }) };
+    const baseIds = await this.rawSessionIds();
+    // Baseline read OUTSIDE memory.serial: any write overlapping preview generation differs
+    // from the consistent snapshot below and marks the ticket as overlapped. Also keeps
+    // spaceDataVersion hooks (which may themselves await writes) from deadlocking the queue.
+    const before = await this.versionsFor(target, input?.mapId, baseIds);
+    const snap = await this.memory.serial(async () => {
+      await this.guard();
+      const data = await this.snapshotInQueue(target, input?.mapId, baseIds);
+      const space = spaceId ? (data.spacesData.spaces.find((s: any) => s.id === spaceId) || null) : null;
+      if (spaceId && !space) throw Error("共享空间不存在");
+      const members = space ? data.liveIds.filter((sid: string) => (data.memberships[sid] || []).includes(space.id)) : [];
+      const refs: Ref[] = action === "share" || action === "unshare" ? (target.refs as Ref[])
+        : action === "join" || action === "leave" ? (space ? (space.refs as Ref[]) : [])
+        : [{ session: String(target.session), record: String(target.record) }];
+      if (action === "share" && refs.some((ref) => !members.includes(ref.session)))
+        throw Error("部分来源会话尚未加入该共享空间，请先确认加入空间");
+      const found = await this.resolveLive(refs, CONSOLE_VIEWER);
+      const records = refs.map((ref) => {
+        const item = found.get(this.nodeKey(ref.session, ref.record));
+        return { session: ref.session, record: ref.record, ...(item ? { text: String(item.text).slice(0, 500), status: item.status } : { status: "missing" }) };
+      });
+      if (action !== "join" && action !== "leave" && records.some((r) => r.status === "missing"))
+        throw Error("部分记录已不存在，请刷新后重新选择");
+      if (action === "revise") {
+        const current = found.get(this.nodeKey(String(target.session), String(target.record))) as any;
+        if (current?.kind === "cognition" && Array.from(String(target.text)).length > 80)
+          throw Error("认知记录正文最多80个字符");
+      }
+      const baseText = action === "revise" && typeof input?.baseText === "string" ? input.baseText : undefined;
+      const currentText = action === "revise"
+        ? String((found.get(this.nodeKey(String(target.session), String(target.record))) as any)?.text ?? "")
+        : undefined;
+      const conflict = baseText !== undefined && baseText !== currentText;
+      const affectedSpaces = action === "revise" || action === "archive" || action === "restore"
+        ? data.spacesData.spaces.filter((s: any) => (s.refs || []).some((r: Ref) => r.session === target.session && r.record === target.record))
+        : space ? [space] : [];
+      const affectedSessions = action === "revise" || action === "archive" || action === "restore"
+        ? [...new Set(affectedSpaces.flatMap((s: any) => data.liveIds.filter((sid: string) => (data.memberships[sid] || []).includes(s.id))))] as string[]
+        : [];
+      const membershipTargets: string[] = action === "join" || action === "leave" ? (target.sessionIds || []) : [];
+      const spaceTarget = String(target.spaceId || "");
+      const hasAccess = membershipTargets.map((sid) => (data.memberships[sid] || []).includes(spaceTarget));
+      const membershipPlan: MembershipPlan | undefined = membershipTargets.length
+        ? {
+            spaceId: String(target.spaceId),
+            before: Object.fromEntries(membershipTargets.map((sid, i) => [sid, hasAccess[i]])),
+            change: membershipTargets.filter((_, i) => (action === "join" ? !hasAccess[i] : hasAccess[i])),
+          }
+        : undefined;
+      const refPlan: RefPlan | undefined = action === "share" || action === "unshare"
+        ? (() => {
+            const keys = new Set((space?.refs || []).map((r: Ref) => this.nodeKey(r.session, r.record)));
+            const beforeMap: Record<string, boolean> = {};
+            for (const ref of refs) beforeMap[this.nodeKey(ref.session, ref.record)] = keys.has(this.nodeKey(ref.session, ref.record));
+            return {
+              spaceId: String(target.spaceId), before: beforeMap,
+              change: refs.filter((ref) => (action === "share" ? !beforeMap[this.nodeKey(ref.session, ref.record)] : beforeMap[this.nodeKey(ref.session, ref.record)])),
+            };
+          })()
+        : undefined;
+      const revisionScope: RevisionScope | undefined = action === "revise" || action === "archive" || action === "restore"
+        ? {
+            session: String(target.session), record: String(target.record),
+            beforeStatus: records[0]?.status,
+            affectedSpaces: affectedSpaces.map((s: any) => s.id).sort(),
+            affectedSessions: [...affectedSessions].sort(),
+          }
+        : undefined;
+      const previewMembers = (action === "share" || action === "unshare") && space ? [...members].sort() : undefined;
+      const scope: PreviewScope = {
+        ...(membershipPlan ? { membershipPlan } : {}),
+        ...(refPlan ? { refPlan } : {}),
+        ...(revisionScope ? { revisionScope } : {}),
+        ...(previewMembers ? { previewMembers } : {}),
+      };
+      const preview: any = {
+        action,
+        target,
+        space: space ? { id: space.id, name: space.name } : null,
+        members,
+        records,
+        affectedSpaces: affectedSpaces.map((s: any) => ({ id: s.id, name: s.name })),
+        affectedSessions,
+        ...(target.sessionIds ? { sessionIds: target.sessionIds } : {}),
+        ...(target.text !== undefined ? { proposedText: target.text, oldText: currentText ?? (records[0] as any)?.text } : {}),
+        ...(conflict ? { conflict: true, baseText } : {}),
+        gainsAccess: action === "share" ? members : action === "join" ? (membershipPlan?.change || []) : [],
+        losesAccess: action === "unshare" ? members : action === "leave" ? (membershipPlan?.change || []) : [],
+        warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：本次确认已失效，草稿已保留；请点击「载入最新正文并重新编辑」，对照差异补回修改后再保存"
+          : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
+      };
+      return { versions: data.versions, baseText, scope, preview };
     });
-    if (action !== "join" && action !== "leave" && records.some((r) => r.status === "missing"))
-      throw Error("部分记录已不存在，请刷新后重新选择");
-    if (action === "revise") {
-      const current = found.get(this.nodeKey(String(target.session), String(target.record))) as any;
-      if (current?.kind === "cognition" && Array.from(String(target.text)).length > 80)
-        throw Error("认知记录正文最多80个字符");
-    }
-    // A revision draft is written against the body the user saw when they opened the
-    // editor. Include that baseline in the ticket so a change made *before* preview
-    // cannot silently overwrite another window's later edit.
-    const baseText = action === "revise" && typeof input?.baseText === "string" ? input.baseText : undefined;
-    const currentText = action === "revise"
-      ? String((found.get(this.nodeKey(String(target.session), String(target.record))) as any)?.text ?? "")
-      : undefined;
-    const conflict = baseText !== undefined && baseText !== currentText;
-    const affectedSpaces = action === "revise" || action === "archive" || action === "restore"
-      ? (await this.readSpacesData()).spaces.filter((s: any) => (s.refs || []).some((r: Ref) => r.session === target.session && r.record === target.record))
-      : space ? [space] : [];
-    const affectedSessions = action === "revise" || action === "archive" || action === "restore"
-      ? [...new Set((await Promise.all(affectedSpaces.map((s: any) => this.membersOfSpace(s.id)))).flat())]
-      : [];
-    // A stale member list may include sessions that already reached the target state.
-    // Bind the previewed eligibility baseline and exact change scope to the ticket so
-    // confirmation can neither exceed the preview nor undo another window's later choice.
-    const membershipTargets: string[] = action === "join" || action === "leave" ? (target.sessionIds || []) : [];
-    const hasAccess = await Promise.all(membershipTargets.map(async (sid: string) =>
-      ((await this.engine.state(sid)).memberships || []).includes(target.spaceId)));
-    const membershipPlan: MembershipPlan | undefined = membershipTargets.length
-      ? {
-          spaceId: String(target.spaceId),
-          before: Object.fromEntries(membershipTargets.map((sid, i) => [sid, hasAccess[i]])),
-          change: membershipTargets.filter((_, i) => (action === "join" ? !hasAccess[i] : hasAccess[i])),
-        }
-      : undefined;
-    // Bind the exact shared-reference changes previewed for share/unshare, so a stale
-    // repeat confirmation cannot reverse a later share or unshare by another window.
-    const refPlan: RefPlan | undefined = action === "share" || action === "unshare"
-      ? (() => {
-          const keys = new Set((space?.refs || []).map((r: Ref) => this.nodeKey(r.session, r.record)));
-          const before: Record<string, boolean> = {};
-          for (const ref of refs) before[this.nodeKey(ref.session, ref.record)] = keys.has(this.nodeKey(ref.session, ref.record));
-          return {
-            spaceId: String(target.spaceId), before,
-            change: refs.filter((ref) => (action === "share" ? !before[this.nodeKey(ref.session, ref.record)] : before[this.nodeKey(ref.session, ref.record)])),
-          };
-        })()
-      : undefined;
-    const revisionScope: RevisionScope | undefined = action === "revise" || action === "archive" || action === "restore"
-      ? {
-          session: String(target.session), record: String(target.record),
-          beforeStatus: records[0]?.status,
-          affectedSpaces: affectedSpaces.map((s: any) => s.id),
-          affectedSessions: [...affectedSessions],
-        }
-      : undefined;
-    const scope: PreviewScope = { ...(membershipPlan ? { membershipPlan } : {}), ...(refPlan ? { refPlan } : {}), ...(revisionScope ? { revisionScope } : {}) };
-    const preview: any = {
-      action,
-      target,
-      space: space ? { id: space.id, name: space.name } : null,
-      members,
-      records,
-      affectedSpaces: affectedSpaces.map((s: any) => ({ id: s.id, name: s.name })),
-      affectedSessions,
-      ...(target.sessionIds ? { sessionIds: target.sessionIds } : {}),
-      ...(target.text !== undefined ? { proposedText: target.text, oldText: currentText ?? (records[0] as any)?.text } : {}),
-      ...(conflict ? { conflict: true, baseText } : {}),
-      gainsAccess: action === "share" ? members : action === "join" ? (membershipPlan?.change || []) : [],
-      losesAccess: action === "unshare" ? members : action === "leave" ? (membershipPlan?.change || []) : [],
-      warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：本次确认已失效，草稿已保留；请点击「载入最新正文并重新编辑」，对照差异补回修改后再保存"
-        : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
-    };
-    const ticket = this.remember(tab, action, target, versions, baseText, scope);
-    return { ticket, ...preview };
+    const previewConsistent = this.versionDigest(before) === this.versionDigest(snap.versions);
+    const ticket = this.remember(tab, action, target, snap.versions, snap.baseText, snap.scope, previewConsistent);
+    return { ticket, ...snap.preview };
   }
 
   async cancelConfirm(input: any, tab: string) {
@@ -1067,17 +1129,43 @@ export class MemoryStarmap {
         }
         // Final scope check and write share the same queue with /api/memory/settings,
         // /api/memory/knowledge and native memory writes: no check/write gap for B to slip in.
-        const result: Record<string, any> = await this.memory.serial(async () => {
+        // Session edit guard is acquired OUTSIDE memory.serial (same order as engine.revise)
+        // so a busy chat never gets its in-flight record overwritten mid-round.
+        const writeInQueue = () => this.memory.serial(async () => {
           await this.guard();
-          const live = await this.versionsFor(target, input?.mapId, await this.rawSessionIds());
+          if (!ticket.previewConsistent) throw outdated();
+          const liveSnap = await this.snapshotInQueue(target, input?.mapId, await this.rawSessionIds());
+          const live = liveSnap.versions;
           if (!this.versionsMatch(ticket.versions, live, ticket.action, target)) throw outdated();
           if (ticket.baseText !== undefined) {
             const parsed = JSON.parse(await readFile(this.stateFile(String(target.session)), "utf8").catch(() => "{}"));
             const item = (parsed?.records || []).find((x: any) => x.id === String(target.record));
             if (!item || String(item.text ?? "") !== ticket.baseText) throw outdated();
           }
-          return await this.executeConfirmed(ticket.action, target, ticket.scope, sessionNames);
+          const scope = ticket.scope;
+          if ((ticket.action === "share" || ticket.action === "unshare") && scope?.previewMembers) {
+            const sp = liveSnap.spacesData.spaces.find((s: any) => s.id === target.spaceId);
+            const nowMembers = sp ? liveSnap.liveIds.filter((sid: string) => (liveSnap.memberships[sid] || []).includes(sp.id)).sort() : [];
+            if (this.versionDigest(nowMembers) !== this.versionDigest(scope.previewMembers)) throw outdated();
+          }
+          if (scope?.revisionScope) {
+            const rs = scope.revisionScope;
+            const affectedSpaceObjs = liveSnap.spacesData.spaces.filter((s: any) => (s.refs || []).some((r: Ref) => r.session === rs.session && r.record === rs.record));
+            const affectedSpaceIds = affectedSpaceObjs.map((s: any) => s.id).sort();
+            const affectedSessions = [...new Set(affectedSpaceObjs.flatMap((s: any) => liveSnap.liveIds.filter((sid: string) => (liveSnap.memberships[sid] || []).includes(s.id))))] as string[];
+            if (this.versionDigest(affectedSpaceIds) !== this.versionDigest(rs.affectedSpaces) ||
+                this.versionDigest(affectedSessions.sort()) !== this.versionDigest(rs.affectedSessions)) throw outdated();
+          }
+          return await this.executeConfirmed(ticket.action, target, scope, sessionNames);
         });
+        let result: Record<string, any>;
+        if (ticket.action === "revise") {
+          const release = this.engine.inputEditGuard(String(target.session));
+          try { result = await writeInQueue(); }
+          finally { release(); }
+        } else {
+          result = await writeInQueue();
+        }
         if ((ticket.action === "share" || ticket.action === "unshare") && target.spaceId) {
           result.visualSync = await this.syncBoundMapsAfterShare(target.spaceId, ticket.action, result.appliedRefs || target.refs);
         }
@@ -1102,6 +1190,7 @@ export class MemoryStarmap {
     const liveKeys = new Set((space.refs || []).map((r: Ref) => this.nodeKey(r.session, r.record)));
     if (refPlan && Object.entries(refPlan.before).some(([key, was]) => (liveKeys.has(key) !== was)))
       throw outdated();
+    const appliedList: Ref[] = [];
     if (action === "share") {
       for (const ref of refs) {
         const rows = await this.engine.recordsByIds(ref.session, [ref.record]).catch(() => []);
@@ -1112,18 +1201,26 @@ export class MemoryStarmap {
           throw Object.assign(Error(`会话 ${ref.session} 尚未加入空间，整批未生效`), { status: 409, retryable: true });
       }
       for (const ref of refs) {
-        if (!liveKeys.has(this.nodeKey(ref.session, ref.record)))
+        const key = this.nodeKey(ref.session, ref.record);
+        if (!liveKeys.has(key)) {
+          liveKeys.add(key);
           space.refs.push({ session: ref.session, record: ref.record });
+          appliedList.push({ session: ref.session, record: ref.record });
+        }
       }
     } else {
       const wanted = new Set(refs.map((ref) => this.nodeKey(ref.session, ref.record)));
-      space.refs = (space.refs || []).filter((r: Ref) => !wanted.has(this.nodeKey(r.session, r.record)));
+      space.refs = (space.refs || []).filter((r: Ref) => {
+        if (!wanted.has(this.nodeKey(r.session, r.record))) return true;
+        appliedList.push({ session: r.session, record: r.record });
+        return false;
+      });
     }
-    if (refs.length) await atomic(file, JSON.stringify(data, null, 2));
+    if (appliedList.length) await atomic(file, JSON.stringify(data, null, 2));
     return {
-      applied: refs.length,
-      sharedRefsAffected: refs.length,
-      appliedRefs: refs,
+      applied: appliedList.length,
+      sharedRefsAffected: appliedList.length,
+      appliedRefs: appliedList,
       failedRefs: [],
       ...(refs.length > 1 ? { atomic: true } : {}),
     };
@@ -1134,9 +1231,7 @@ export class MemoryStarmap {
     if (action === "share" || action === "unshare") {
       try {
         const res = await this.applyRefBatchInQueue(action, target.spaceId, scope?.refPlan?.change ?? target.refs, scope?.refPlan);
-        // Report the confirmed ref count even when a stale preview named refs already at target;
-        // only the previewed delta is written, so another window's state is never reversed.
-        return { ...res, applied: target.refs.length, sharedRefsAffected: target.refs.length, ...(target.refs.length > 1 ? { atomic: true } : {}) };
+        return { ...res, ...(target.refs.length > 1 ? { atomic: true } : {}) };
       } catch (e: any) {
         if (action === "unshare" && !(e?.status === 409 && /数据已被其他窗口修改/.test(String(e?.message))))
           throw Object.assign(Error(`撤回共享失败（${target.refs.map((r: Ref) => `${r.session}:${r.record}`).join("、")}）：${e?.message || e}。星图星点已保留，请重试`), { status: 409, retryable: true });

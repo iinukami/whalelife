@@ -552,7 +552,9 @@ test("concurrent leave+join merge safely, fresh empty session join and atomic ba
   const batchShare = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessB", record: rB.id }, { session: "sessA", record: rA2.id }] }, TAB_A);
   const shared = await starmaps.confirmAction({ tab: TAB_A, ticket: batchShare.ticket, action: batchShare.action, target: batchShare.target }, TAB_A);
   assert.equal(shared.atomic, true);
-  assert.equal(shared.applied, 2);
+  assert.equal(shared.applied, 0, "repeat share of already-shared refs reports zero actual changes");
+  assert.equal(shared.sharedRefsAffected, 0);
+  assert.deepEqual(shared.appliedRefs, []);
   const allRefs = await engineSpaceRefs(starmaps, space.id);
   assert.ok(allRefs.some((r: any) => r.record === rB.id) && allRefs.some((r: any) => r.record === rA2.id));
   assert.ok((await starmaps.getMap(created.id)).nodes.some((n: any) => n.refId === rB.id));
@@ -927,4 +929,128 @@ test("stale share/unshare and revise previews conflict when another window chang
   assert.equal(stored.text, "未共享的夜航船票", "revise did not leak a new body to the newly added readers");
   assert.equal((await engine.authorizedRecords("sessB", [{ session: "sessA", record: rA2.id }])).length, 1, "B's share stays effective");
   await assert.rejects(() => starmaps.confirmAction(payload(before, TAB_A), TAB_A), (e: any) => e.status === 409);
+});
+
+test("preview overlapping write binds one consistent snapshot and refuses first confirmation", async (t) => {
+  const { memory, starmaps, engine, space, rA, rA2 } = await fixture(t);
+  await memory.saveSessionMeta("sessD", { name: "Delta会话" });
+  await engine.settings("sessD", { enabled: true, half_life_days: 30, recall_tokens: 800 }, []);
+  const originalVersion = engine.spaceDataVersion.bind(engine);
+  const input = { action: "join", spaceId: space.id, sessionIds: ["sessD"] };
+
+  // Withdraw rA during join preview's baseline version read: dialog must list the post-change
+  // shared list from ONE snapshot (no rA), and first confirm must still 409 rather than partially apply.
+  let calls = 0;
+  engine.spaceDataVersion = async () => {
+    const v = await originalVersion();
+    if (++calls === 1) await engine.change("sessA", rA.id, "unshare", space.id);
+    return v;
+  };
+  let overlapPreview: any;
+  try {
+    overlapPreview = await starmaps.previewConfirm(input, TAB_A);
+  } finally { engine.spaceDataVersion = originalVersion; }
+  assert.ok(!overlapPreview.records.some((r: any) => r.record === rA.id), "dialog snapshot must not show pre-withdrawal shared ref");
+  assert.ok(overlapPreview.records.some((r: any) => r.record === rA2.id), "dialog snapshot still shows refs that stayed shared");
+  await assert.rejects(
+    () => starmaps.confirmAction({ tab: TAB_A, ticket: overlapPreview.ticket, action: overlapPreview.action, target: overlapPreview.target }, TAB_A),
+    (e: any) => e.status === 409,
+  );
+  assert.equal((await engine.state("sessD")).memberships.includes(space.id), false, "stale join ticket grants no membership");
+
+  // Roundtrip between baseline read and snapshot (unshare then reshare) also invalidates first confirm.
+  calls = 0;
+  engine.spaceDataVersion = async () => {
+    const v = await originalVersion();
+    if (++calls === 1) {
+      await engine.change("sessA", rA.id, "unshare", space.id);
+      await engine.change("sessA", rA.id, "share", space.id);
+    }
+    return v;
+  };
+  let roundtrip: any;
+  try {
+    roundtrip = await starmaps.previewConfirm(input, TAB_A);
+  } finally { engine.spaceDataVersion = originalVersion; }
+  assert.ok(roundtrip.records.some((r: any) => r.record === rA.id), "dialog shows the consistent post-roundtrip snapshot");
+  await assert.rejects(
+    () => starmaps.confirmAction({ tab: TAB_A, ticket: roundtrip.ticket, action: roundtrip.action, target: roundtrip.target }, TAB_A),
+    (e: any) => e.status === 409,
+  );
+  assert.equal((await engine.state("sessD")).memberships.includes(space.id), false);
+
+  // A normal stable preview still completes without holding memory.serial across user think time.
+  const stable = await starmaps.previewConfirm(input, TAB_A);
+  const done = await starmaps.confirmAction({ tab: TAB_A, ticket: stable.ticket, action: stable.action, target: stable.target }, TAB_A);
+  assert.equal(done.ok, true);
+  assert.ok((await engine.state("sessD")).memberships.includes(space.id));
+});
+
+test("revise confirmation acquires engine.inputEditGuard outside write queue and releases in finally", async (t) => {
+  const { memory, engine, starmaps, rA } = await fixture(t);
+  const originalSerial = memory.serial.bind(memory);
+  let inQueue = false;
+  memory.serial = async function <T>(fn: () => Promise<T>): Promise<T> {
+    const outer = inQueue;
+    inQueue = true;
+    try { return await originalSerial(fn); }
+    finally { inQueue = outer; }
+  } as typeof memory.serial;
+  const guardCalls: Array<{ id: string; inQueue: boolean }> = [];
+  const originalGuard = engine.inputEditGuard;
+  try {
+    engine.inputEditGuard = (id: string) => {
+      guardCalls.push({ id, inQueue });
+      if (guardCalls.length === 1) throw new Error("会话正在处理，请结束后排除历史输入");
+      let released = false;
+      return () => { released = true; };
+    };
+    const busyPreview = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rA.id, text: "会话忙时不应写入" }, TAB_A);
+    assert.equal(busyPreview.proposedText, "会话忙时不应写入", "preview is allowed while session is busy");
+    await assert.rejects(
+      () => starmaps.confirmAction({ tab: TAB_A, ticket: busyPreview.ticket, action: busyPreview.action, target: busyPreview.target }, TAB_A),
+      (e: any) => e.message === "会话正在处理，请结束后排除历史输入" && !e.status,
+    );
+    assert.deepEqual(guardCalls[0], { id: "sessA", inQueue: false }, "edit guard must be acquired before entering memory.serial");
+    const textAfterBusy = (await engine.state("sessA")).records.find((x: any) => x.id === rA.id).text;
+    assert.equal(textAfterBusy, "琥珀色星空投影仪放在书房第二层书架", "busy guard rejection leaves original body untouched");
+
+    // Same tab can re-preview immediately (confirm's busy flag was cleaned up), then a free session confirms and releases guard.
+    const retry = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rA.id, text: "会话空闲后重新提交正文" }, TAB_A);
+    const done = await starmaps.confirmAction({ tab: TAB_A, ticket: retry.ticket, action: retry.action, target: retry.target }, TAB_A);
+    assert.equal(done.ok, true);
+    assert.equal((await engine.state("sessA")).records.find((x: any) => x.id === rA.id).text, "会话空闲后重新提交正文");
+    assert.equal(guardCalls.length, 2);
+  } finally {
+    engine.inputEditGuard = originalGuard;
+    memory.serial = originalSerial;
+  }
+});
+
+test("duplicate refs are deduplicated in suggestions, confirm targets and shared space file", async (t) => {
+  const { starmaps, space, rC } = await fixture(t);
+  const ref = { session: "sessC", record: rC.id };
+  const sg = await starmaps.suggest("sessC", { kind: "share", spaceId: space.id, refs: [ref, ref], reason: "周末整理建议" });
+  assert.equal(sg.ok, true);
+  const listed = (await starmaps.listSuggestions()).find((s: any) => s.id === sg.id);
+  assert.deepEqual(listed!.refs, [ref], "suggestion stores each record reference only once");
+
+  const preview = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [ref, ref, ref] }, TAB_A);
+  assert.deepEqual(preview.target.refs, [ref], "preview target refs are deduplicated");
+  const shared = await starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target }, TAB_A);
+  assert.equal(shared.ok, true);
+  const afterShare = (await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.session === ref.session && r.record === rC.id);
+  assert.equal(afterShare.length, 1, "spaces.json holds one copy");
+  const overview = await starmaps.getSpaceOverview(space.id);
+  assert.equal(overview.entries.filter((e: any) => e.record === rC.id).length, 1, "overview lists one row");
+
+  const repeat = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [ref, ref] }, TAB_A);
+  const repeatDone = await starmaps.confirmAction({ tab: TAB_A, ticket: repeat.ticket, action: repeat.action, target: repeat.target }, TAB_A);
+  assert.equal(repeatDone.applied, 0, "repeat share of an already-shared ref reports zero actual changes");
+  assert.equal(repeatDone.sharedRefsAffected, 0);
+  assert.deepEqual(repeatDone.appliedRefs, []);
+
+  const unshare = await starmaps.previewConfirm({ action: "unshare", spaceId: space.id, refs: [ref] }, TAB_A);
+  await starmaps.confirmAction({ tab: TAB_A, ticket: unshare.ticket, action: unshare.action, target: unshare.target }, TAB_A);
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === rC.id).length, 0, "single unshare fully removes it");
 });
