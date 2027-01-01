@@ -242,16 +242,25 @@ test("two console windows conflict on tickets and map revisions", async (t) => {
 test("failed unshare keeps the star visible and retryable; successful retry revokes authorization", async (t) => {
   const { starmaps, engine, space, rA } = await fixture(t);
   const created = await starmaps.createMap({ spaceId: space.id, seed: "revoke", targetCount: 10 });
-  const originalChange = engine.change.bind(engine);
-  let failOnce = true;
-  engine.change = async (id: string, recordId: string, action: string, spaceId?: string) => {
-    if (action === "unshare" && failOnce) { failOnce = false; throw Error("模拟撤回写入中断"); }
-    return originalChange(id, recordId, action, spaceId);
-  };
   const input = { action: "unshare", spaceId: space.id, refs: [{ session: "sessA", record: rA.id }] };
   const preview = await starmaps.previewConfirm(input, TAB_A);
   const payload = { tab: TAB_A, ticket: preview.ticket, action: input.action, target: preview.target };
-  await assert.rejects(() => starmaps.confirmAction(payload, TAB_A), (e: any) => e.retryable === true);
+  const spacesFile = join(starmaps["memory"].root, "shared", "spaces.json");
+  const originalOpen = io.open;
+  let failOnce = true;
+  io.open = (async (file: any, flags: any, ...args: any[]) => {
+    if (failOnce && flags === "wx" && String(file).startsWith(spacesFile) && /spaces\.json\.[a-z0-9-]+\.tmp$/.test(String(file))) {
+      failOnce = false;
+      throw Object.assign(new Error("模拟撤回写入中断"), { code: "ENOSPC" });
+    }
+    return (originalOpen as any).call(io, file, flags, ...args);
+  }) as any;
+  syncBuiltinESMExports();
+  let error: any;
+  try { await starmaps.confirmAction(payload, TAB_A); }
+  catch (e: any) { error = e; }
+  finally { io.open = originalOpen; syncBuiltinESMExports(); }
+  assert.ok(error?.retryable === true, "failed unshare is retryable");
   assert.ok((await engineSpaceRefs(starmaps, space.id)).some((r: any) => r.record === rA.id), "authorization untouched when revoke fails");
   const afterFail = await starmaps.getMap(created.id);
   const nodeId = afterFail.nodes.find((n: any) => n.refId === rA.id)!.id;
@@ -881,3 +890,41 @@ test("confirmation re-checks the previewed membership scope inside the shared wr
   assert.equal((await engine.state("sessD")).memberships.includes(space.id), true);
 });
 
+
+test("stale share/unshare and revise previews conflict when another window changes the authorization scope", async (t) => {
+  const { starmaps, engine, space, rA } = await fixture(t);
+  const payload = (preview: any, tab: string) => ({ tab, ticket: preview.ticket, action: preview.action, target: preview.target });
+  const originalVersion = engine.spaceDataVersion.bind(engine);
+
+  // 1) A previews re-sharing an already-shared ref; B withdraws it during A's version check.
+  const share = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: rA.id }] }, TAB_A);
+  let calls = 0;
+  engine.spaceDataVersion = async () => {
+    const res = await originalVersion();
+    if (++calls === 1) await engine.change("sessA", rA.id, "unshare", space.id);
+    return res;
+  };
+  try {
+    await assert.rejects(() => starmaps.confirmAction(payload(share, TAB_A), TAB_A), (e: any) => e.status === 409);
+  } finally { engine.spaceDataVersion = originalVersion; }
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).some((r: any) => r.record === rA.id), false, "B's unshare stays effective");
+  await assert.rejects(() => starmaps.confirmAction(payload(share, TAB_A), TAB_A), (e: any) => e.status === 409, "old ticket cannot be replayed");
+
+  // 2) A previews revising an unshared record; B shares it during A's version check.
+  const rA2 = await engine.record("sessA", { kind: "episode", text: "未共享的夜航船票", source: "user" });
+  const before = await starmaps.previewConfirm({ action: "revise", session: "sessA", record: rA2.id, text: "修订后的夜航船票" }, TAB_A);
+  assert.deepEqual(before.affectedSpaces, []);
+  calls = 0;
+  engine.spaceDataVersion = async () => {
+    const res = await originalVersion();
+    if (++calls === 1) await engine.change("sessA", rA2.id, "share", space.id);
+    return res;
+  };
+  try {
+    await assert.rejects(() => starmaps.confirmAction(payload(before, TAB_A), TAB_A), (e: any) => e.status === 409);
+  } finally { engine.spaceDataVersion = originalVersion; }
+  const stored = (await engine.state("sessA")).records.find((x: any) => x.id === rA2.id);
+  assert.equal(stored.text, "未共享的夜航船票", "revise did not leak a new body to the newly added readers");
+  assert.equal((await engine.authorizedRecords("sessB", [{ session: "sessA", record: rA2.id }])).length, 1, "B's share stays effective");
+  await assert.rejects(() => starmaps.confirmAction(payload(before, TAB_A), TAB_A), (e: any) => e.status === 409);
+});

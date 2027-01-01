@@ -5,7 +5,8 @@
 import { readFile, readdir, mkdir, unlink } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
-import { atomic, type Memory } from "./memory.ts";
+import { atomic, parseSessionIndex, type Memory } from "./memory.ts";
+import { validateMemoryState } from "./memory-engine.ts";
 import {
   inferTopic, seedHash, normalizeStarNode, normalizeStarEdge,
   selectSeedCandidates, suggestStarEdges, layoutStarMap,
@@ -27,11 +28,33 @@ type Versions = {
   map?: number;
 };
 
-/** Previews' exact authorization scope: initial per-session eligibility and the sessions to change. */
+/** Previews' exact authorization scope: initial eligibility and the sessions to change. */
 type MembershipPlan = {
   spaceId: string;
   before: Record<string, boolean>;
   change: string[];
+};
+
+/** Previewed shared-reference baseline and the refs that actually change for `share`/`unshare`. */
+type RefPlan = {
+  spaceId: string;
+  before: Record<string, boolean>;
+  change: Ref[];
+};
+
+/** Previewed reader/sharing footprint for `revise`/`archive`/`restore`. */
+type RevisionScope = {
+  session: string;
+  record: string;
+  beforeStatus?: string;
+  affectedSpaces: string[];
+  affectedSessions: string[];
+};
+
+type PreviewScope = {
+  membershipPlan?: MembershipPlan;
+  refPlan?: RefPlan;
+  revisionScope?: RevisionScope;
 };
 
 type Ticket = {
@@ -42,8 +65,8 @@ type Ticket = {
   versions: Versions;
   /** Edit-session baseline for `revise`: must match the live body at confirmation time. */
   baseText?: string;
-  /** Previewed membership baseline and change scope for `join`/`leave`. */
-  membershipPlan?: MembershipPlan;
+  /** Exact previewed authorization scope: only these changes may be committed. */
+  scope?: PreviewScope;
   expires: number;
   clear: () => void;
 };
@@ -794,10 +817,20 @@ export class MemoryStarmap {
       throw error;
     }
   }
+  /** Session IDs read directly from index.json; safe inside memory.serial (no nested queue). */
+  private async rawSessionIds(): Promise<string[]> {
+    try {
+      const index = parseSessionIndex(await readFile(join(this.memory.root, "index.json"), "utf8"));
+      return Object.keys(index.sessions).filter((id) => !index.sessions[id]?.deleted);
+    } catch (error: any) {
+      if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return [];
+      throw error;
+    }
+  }
   /** Snapshot spaces.json, per-session record bodies and per-session memberships. */
-  private async versionsFor(target: any, mapId?: string): Promise<Versions> {
+  private async versionsFor(target: any, mapId?: string, sessionIds?: string[]): Promise<Versions> {
     const sessions = new Set<string>();
-    for (const s of await this.listSessions()) sessions.add(s.id);
+    for (const id of sessionIds ?? (await this.listSessions()).map((s) => s.id)) sessions.add(id);
     for (const ref of target.refs || []) sessions.add(ref.session);
     if (target.session) sessions.add(target.session);
     for (const sid of target.sessionIds || []) sessions.add(sid);
@@ -875,7 +908,7 @@ export class MemoryStarmap {
     return ticket;
   }
 
-  private remember(tab: string, action: string, target: any, versions: Versions, baseText?: string, membershipPlan?: MembershipPlan): string {
+  private remember(tab: string, action: string, target: any, versions: Versions, baseText?: string, scope?: PreviewScope): string {
     if (!TAB_PATTERN.test(tab)) throw Error("控制台标签页标识无效");
     if (this.busy.has(tab)) throw busyError();
     const previous = this.pending.get(tab);
@@ -891,7 +924,7 @@ export class MemoryStarmap {
     this.pending.set(tab, {
       key, tab, action, target: JSON.stringify(target), versions,
       ...(baseText !== undefined ? { baseText } : {}),
-      ...(membershipPlan !== undefined ? { membershipPlan } : {}),
+      ...(scope !== undefined ? { scope } : {}),
       expires, clear,
     });
     return key;
@@ -955,6 +988,28 @@ export class MemoryStarmap {
           change: membershipTargets.filter((_, i) => (action === "join" ? !hasAccess[i] : hasAccess[i])),
         }
       : undefined;
+    // Bind the exact shared-reference changes previewed for share/unshare, so a stale
+    // repeat confirmation cannot reverse a later share or unshare by another window.
+    const refPlan: RefPlan | undefined = action === "share" || action === "unshare"
+      ? (() => {
+          const keys = new Set((space?.refs || []).map((r: Ref) => this.nodeKey(r.session, r.record)));
+          const before: Record<string, boolean> = {};
+          for (const ref of refs) before[this.nodeKey(ref.session, ref.record)] = keys.has(this.nodeKey(ref.session, ref.record));
+          return {
+            spaceId: String(target.spaceId), before,
+            change: refs.filter((ref) => (action === "share" ? !before[this.nodeKey(ref.session, ref.record)] : before[this.nodeKey(ref.session, ref.record)])),
+          };
+        })()
+      : undefined;
+    const revisionScope: RevisionScope | undefined = action === "revise" || action === "archive" || action === "restore"
+      ? {
+          session: String(target.session), record: String(target.record),
+          beforeStatus: records[0]?.status,
+          affectedSpaces: affectedSpaces.map((s: any) => s.id),
+          affectedSessions: [...affectedSessions],
+        }
+      : undefined;
+    const scope: PreviewScope = { ...(membershipPlan ? { membershipPlan } : {}), ...(refPlan ? { refPlan } : {}), ...(revisionScope ? { revisionScope } : {}) };
     const preview: any = {
       action,
       target,
@@ -971,7 +1026,7 @@ export class MemoryStarmap {
       warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：本次确认已失效，草稿已保留；请点击「载入最新正文并重新编辑」，对照差异补回修改后再保存"
         : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
     };
-    const ticket = this.remember(tab, action, target, versions, baseText, membershipPlan);
+    const ticket = this.remember(tab, action, target, versions, baseText, scope);
     return { ticket, ...preview };
   }
 
@@ -980,7 +1035,7 @@ export class MemoryStarmap {
     return { ok: true, action: ticket.action, result: "已取消" };
   }
 
-  /** Consume a one-time ticket synchronously, verify versions under the global lock, then execute exactly once. */
+  /** Consume a one-time ticket, verify its previewed authorization scope in the shared write queue, then write. */
   async confirmAction(input: any, tab: string): Promise<Record<string, any>> {
     this.guard();
     const ticket = this.take(input, tab);
@@ -989,6 +1044,8 @@ export class MemoryStarmap {
     try {
       const target = JSON.parse(ticket.target);
       return await this.confirmSerial(async () => {
+        // Early check outside the shared queue: preserves existing version diagnostics and
+        // gives concurrent clients a chance to land before our authoritative queue check.
         if (ticket.baseText !== undefined) {
           const ref = { session: String(target.session), record: String(target.record) };
           const now = await this.resolveLive([ref], CONSOLE_VIEWER);
@@ -996,11 +1053,33 @@ export class MemoryStarmap {
           if (currentText !== ticket.baseText)
             throw Object.assign(Error("开始编辑后原记忆正文已被修改，本次预览已失效，请载入最新正文并重新编辑（草稿仍保留）"), { status: 409, retryable: true });
         }
-        const versions = await this.versionsFor(target, input?.mapId);
-        if (!this.versionsMatch(ticket.versions, versions, ticket.action, target)) throw outdated();
-        const result: Record<string, any> = await this.executeConfirmed(ticket.action, target, ticket.membershipPlan);
+        const early = await this.versionsFor(target, input?.mapId);
+        if (!this.versionsMatch(ticket.versions, early, ticket.action, target)) throw outdated();
+        // Metadata and names must be prepared outside the queue because saveSessionMeta and
+        // listSessionMeta both enter memory.serial, as engine.update does.
+        let sessionNames: any;
+        if (ticket.action === "join" || ticket.action === "leave") {
+          for (const sid of target.sessionIds) {
+            if (!(await this.memory.sessionMeta(sid)))
+              await this.memory.saveSessionMeta(sid, {});
+          }
+          sessionNames = await this.memory.listSessionMeta().catch(() => ({}));
+        }
+        // Final scope check and write share the same queue with /api/memory/settings,
+        // /api/memory/knowledge and native memory writes: no check/write gap for B to slip in.
+        const result: Record<string, any> = await this.memory.serial(async () => {
+          await this.guard();
+          const live = await this.versionsFor(target, input?.mapId, await this.rawSessionIds());
+          if (!this.versionsMatch(ticket.versions, live, ticket.action, target)) throw outdated();
+          if (ticket.baseText !== undefined) {
+            const parsed = JSON.parse(await readFile(this.stateFile(String(target.session)), "utf8").catch(() => "{}"));
+            const item = (parsed?.records || []).find((x: any) => x.id === String(target.record));
+            if (!item || String(item.text ?? "") !== ticket.baseText) throw outdated();
+          }
+          return await this.executeConfirmed(ticket.action, target, ticket.scope, sessionNames);
+        });
         if ((ticket.action === "share" || ticket.action === "unshare") && target.spaceId) {
-          result.visualSync = await this.syncBoundMapsAfterShare(target.spaceId, ticket.action, target.refs);
+          result.visualSync = await this.syncBoundMapsAfterShare(target.spaceId, ticket.action, result.appliedRefs || target.refs);
         }
         await this.markSuggestionsApplied(ticket.action, target);
         return { ok: true, action: ticket.action, ...result };
@@ -1010,63 +1089,66 @@ export class MemoryStarmap {
     }
   }
 
-  /** Apply a multi-ref batch as one atomic spaces.json write: either all refs succeed or none do. */
-  private async applyRefBatchAtomically(action: "share" | "unshare", spaceId: string, refs: Ref[]) {
-    return this.memory.serial(async () => {
-      await this.guard();
+  /** Apply a previewed ref batch as one atomic spaces.json write; caller must hold memory.serial. */
+  private async applyRefBatchInQueue(action: "share" | "unshare", spaceId: string, refs: Ref[], refPlan?: RefPlan) {
+    if (refPlan && (refPlan.spaceId !== spaceId || refPlan.change.length !== refs.length ||
+        refPlan.change.some((r, i) => r.session !== refs[i].session || r.record !== refs[i].record)))
+      throw outdated();
+    const file = join(this.memory.root, "shared", "spaces.json");
+    const data = JSON.parse(await readFile(file, "utf8").catch((error: any) =>
+      error?.code === "ENOENT" ? '{"version":1,"spaces":[]}' : Promise.reject(error)));
+    const space = data.spaces.find((s: any) => s.id === spaceId);
+    if (!space) throw Error("共享空间不存在");
+    const liveKeys = new Set((space.refs || []).map((r: Ref) => this.nodeKey(r.session, r.record)));
+    if (refPlan && Object.entries(refPlan.before).some(([key, was]) => (liveKeys.has(key) !== was)))
+      throw outdated();
+    if (action === "share") {
       for (const ref of refs) {
         const rows = await this.engine.recordsByIds(ref.session, [ref.record]).catch(() => []);
         if (!rows.length)
           throw Object.assign(Error(`记录不存在或不属于会话（${ref.session}:${ref.record}），整批未生效`), { status: 409, retryable: true });
+        const st = await this.engine.state(ref.session);
+        if (!(st.memberships || []).includes(spaceId))
+          throw Object.assign(Error(`会话 ${ref.session} 尚未加入空间，整批未生效`), { status: 409, retryable: true });
       }
-      const file = join(this.memory.root, "shared", "spaces.json");
-      const raw = await readFile(file, "utf8").catch((error: any) =>
-        error?.code === "ENOENT" ? '{"version":1,"spaces":[]}' : Promise.reject(error));
-      const data = JSON.parse(raw);
-      const space = data.spaces.find((s: any) => s.id === spaceId);
-      if (!space) throw Error("共享空间不存在");
-      if (action === "share") {
-        for (const ref of refs) {
-          const st = await this.engine.state(ref.session);
-          if (!(st.memberships || []).includes(spaceId))
-            throw Error(`会话 ${ref.session} 尚未加入空间，整批未生效`);
-        }
-        for (const ref of refs) {
-          if (!space.refs.some((r: any) => r.session === ref.session && r.record === ref.record))
-            space.refs.push({ session: ref.session, record: ref.record });
-        }
-      } else {
-        space.refs = space.refs.filter((r: any) => !refs.some((ref) => ref.session === r.session && ref.record === r.record));
+      for (const ref of refs) {
+        if (!liveKeys.has(this.nodeKey(ref.session, ref.record)))
+          space.refs.push({ session: ref.session, record: ref.record });
       }
-      await atomic(file, JSON.stringify(data, null, 2));
-      return { applied: refs.length, sharedRefsAffected: refs.length, appliedRefs: refs, failedRefs: [], atomic: true };
-    });
+    } else {
+      const wanted = new Set(refs.map((ref) => this.nodeKey(ref.session, ref.record)));
+      space.refs = (space.refs || []).filter((r: Ref) => !wanted.has(this.nodeKey(r.session, r.record)));
+    }
+    if (refs.length) await atomic(file, JSON.stringify(data, null, 2));
+    return {
+      applied: refs.length,
+      sharedRefsAffected: refs.length,
+      appliedRefs: refs,
+      failedRefs: [],
+      ...(refs.length > 1 ? { atomic: true } : {}),
+    };
   }
 
-  private async executeConfirmed(action: string, target: any, membershipPlan?: MembershipPlan): Promise<Record<string, any>> {
+  /** Execute the previewed scope inside memory.serial; never call queue-entering APIs from here. */
+  private async executeConfirmed(action: string, target: any, scope?: PreviewScope, sessionNames?: any): Promise<Record<string, any>> {
     if (action === "share" || action === "unshare") {
-      if (target.refs.length > 1)
-        return this.applyRefBatchAtomically(action, target.spaceId, target.refs);
-      const ref = target.refs[0];
-      try { await this.engine.change(ref.session, ref.record, action, target.spaceId); }
-      catch (e: any) {
-        if (action === "unshare")
-          throw Object.assign(Error(`撤回共享失败（${ref.session}:${ref.record}）：${e.message}。星图星点已保留，请重试`), { status: 409, retryable: true });
+      try {
+        const res = await this.applyRefBatchInQueue(action, target.spaceId, scope?.refPlan?.change ?? target.refs, scope?.refPlan);
+        // Report the confirmed ref count even when a stale preview named refs already at target;
+        // only the previewed delta is written, so another window's state is never reversed.
+        return { ...res, applied: target.refs.length, sharedRefsAffected: target.refs.length, ...(target.refs.length > 1 ? { atomic: true } : {}) };
+      } catch (e: any) {
+        if (action === "unshare" && !(e?.status === 409 && /数据已被其他窗口修改/.test(String(e?.message))))
+          throw Object.assign(Error(`撤回共享失败（${target.refs.map((r: Ref) => `${r.session}:${r.record}`).join("、")}）：${e?.message || e}。星图星点已保留，请重试`), { status: 409, retryable: true });
         throw e;
       }
-      return { applied: 1, sharedRefsAffected: 1, appliedRefs: [ref], failedRefs: [] };
     }
     if (action === "join" || action === "leave") {
+      const membershipPlan = scope?.membershipPlan;
       // Merge only the target space into the latest state inside the shared write queue.
       // A full state/settings writeback would clobber concurrent /api/memory/settings
       // saves (recall settings or other spaces) and a snapshot rollback would undo them.
-      // Ensure session metadata exists before entering the queue, as engine.update does.
-      for (const sid of target.sessionIds) {
-        if (!(await this.memory.sessionMeta(sid)))
-          await this.memory.saveSessionMeta(sid, {});
-      }
-      const sessionNames = await this.memory.listSessionMeta().catch(() => ({}));
-      return this.memory.serial(async () => {
+      {
         await this.guard();
         const spaces = await this.engine.spaceData();
         if (!spaces.spaces.some((space: any) => space.id === target.spaceId))
@@ -1168,13 +1250,50 @@ export class MemoryStarmap {
             { status: 409, retryable: true, failedRollback, unconfirmedSessions: [...new Set([...residual, ...unknown])] },
           );
         }
-      });
+      }
     }
+    const revisionScope = scope?.revisionScope;
+    if (revisionScope && (revisionScope.session !== String(target.session) ||
+        revisionScope.record !== String(target.record))) throw outdated();
     if (action === "revise") {
-      await this.engine.revise(target.session, target.record, target.text);
+      if (typeof target.record !== "string" || !target.record || target.record.length > 200) throw Error("记录ID无效");
+      if (typeof target.text !== "string" || !target.text.trim() || Array.from(target.text).length > 500 ||
+          /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(target.text))
+        throw Error("记录正文需为1–500个字符且不含控制字符");
+      const s = await this.engine.state(String(target.session));
+      const item: any = (s.records || []).find((x: any) => x.id === target.record);
+      if (!item) throw Error("只有长期记忆记录支持修改正文，原始聊天消息不可改写");
+      if (!["episode", "cognition"].includes(item.kind) || item.tool_trace)
+        throw Error("仅支持修改普通经历或认知记录正文");
+      if (revisionScope && revisionScope.beforeStatus !== undefined && item.status !== revisionScope.beforeStatus)
+        throw outdated();
+      const limit = item.kind === "cognition" ? 80 : 500;
+      if (Array.from(target.text.trim()).length > limit) throw Error(`正文最多${limit}个字符`);
+      item.text = target.text.trim();
+      item.edited_at = new Date().toISOString();
+      validateMemoryState(s);
+      await atomic(this.stateFile(String(target.session)), JSON.stringify(s, null, 2));
+      this.memory.notify("memory/updated", { session: String(target.session) });
       return { applied: 1, originalMemoryRevised: true };
     }
-    await this.engine.change(target.session, target.record, action);
+    const s = await this.engine.state(String(target.session));
+    let item: any = (s.records || []).find((x: any) => x.id === target.record);
+    if (!item) {
+      item = { id: target.record, kind: "event-state", status: "active", pinned: false };
+      s.records.push(item);
+    }
+    if (revisionScope && revisionScope.beforeStatus !== undefined && item.status !== revisionScope.beforeStatus)
+      throw outdated();
+    if (item.superseded_by) throw Error("该认知已被替代；请在新认知上撤回修订");
+    if (action === "restore" && item.reverted_at) throw Error("已撤回的修订不能直接恢复，请根据新证据重新整理");
+    item.status = action === "archive" ? "archived" : "active";
+    if (action === "restore" && item.review) {
+      item.review_resolved = { ...item.review, at: new Date().toISOString(), by: "user" };
+      delete item.review;
+    }
+    validateMemoryState(s);
+    await atomic(this.stateFile(String(target.session)), JSON.stringify(s, null, 2));
+    this.memory.notify("memory/updated", { session: String(target.session) });
     return { applied: 1, originalMemoryChanged: action };
   }
 
