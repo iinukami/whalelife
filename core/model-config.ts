@@ -15,7 +15,7 @@ import type { Logger } from "./logger.ts";
 import { proxyURL, timeoutSeconds, withModelResponse } from "./model-http.ts";
 import { normalizeProxyURL, proxyAddressError, redactProxyURL } from "./network-proxy.ts";
 import { defaultDownloadMode, normalizeDownloadSettings, type DownloadSettings } from "./download-sources.ts";
-import { defaultCallTimeoutMs, validCallTimeout, validCallTimeoutId } from "./plugin-process.ts";
+import { defaultCallTimeoutMs, defaultScanConcurrency, validCallTimeout, validCallTimeoutId, validScanConcurrency } from "./plugin-process.ts";
 import { normalizeHibernation, hibernationFromRuntime, hibernationToRuntime, type HibernationSettings } from "./plugin-hibernation.ts";
 import type { ModelChoice, ModelConnection } from "./model-connection.ts";
 import type { ModelPreset } from "./plugin-api.ts";
@@ -945,14 +945,17 @@ export class ModelConfig {
     return {
       revision,
       callTimeoutMs: validCallTimeout(runtime.callTimeoutMs) ? runtime.callTimeoutMs : defaultCallTimeoutMs,
+      scanConcurrency: validScanConcurrency(runtime.scanConcurrency) ? runtime.scanConcurrency : defaultScanConcurrency,
       callTimeouts,
     };
   }
-  setPluginRuntimeSettings(revision: string, input: { callTimeoutMs?: number; overrides?: Record<string, number | null> }) {
+  setPluginRuntimeSettings(revision: string, input: { callTimeoutMs?: number; scanConcurrency?: number; overrides?: Record<string, number | null> }) {
     return this.changeRuntimeSettings(revision, "插件调用时长设置已保存", (disk) => {
       const current = this.runtimeSettingsFrom(disk, revision);
       const callTimeoutMs = input.callTimeoutMs === undefined ? current.callTimeoutMs : input.callTimeoutMs;
       if (!validCallTimeout(callTimeoutMs)) throw new ModelConfigError("调用时长无效");
+      const scanConcurrency = input.scanConcurrency === undefined ? current.scanConcurrency : input.scanConcurrency;
+      if (!validScanConcurrency(scanConcurrency)) throw new ModelConfigError("加载并发无效");
       const callTimeouts = { ...current.callTimeouts };
       for (const [id, value] of Object.entries(input.overrides ?? {})) {
         if (value === null) { delete callTimeouts[id]; continue; }
@@ -964,8 +967,9 @@ export class ModelConfig {
         callTimeoutMs,
       };
       if (Object.keys(callTimeouts).length) stored.callTimeouts = callTimeouts; else delete stored.callTimeouts;
+      if (scanConcurrency !== defaultScanConcurrency) stored.scanConcurrency = scanConcurrency; else delete stored.scanConcurrency;
       // 全是默认值且没有别的插件运行字段时，不把这段写进配置。
-      if (callTimeoutMs === defaultCallTimeoutMs && !stored.callTimeouts && Object.keys(stored).length === 1) delete disk.plugin_runtime;
+      if (callTimeoutMs === defaultCallTimeoutMs && scanConcurrency === defaultScanConcurrency && !stored.callTimeouts && Object.keys(stored).length === 1) delete disk.plugin_runtime;
       else disk.plugin_runtime = stored;
     }).then(({ disk, revision }) => this.runtimeSettingsFrom(disk, revision));
   }

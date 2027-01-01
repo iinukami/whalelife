@@ -12,7 +12,7 @@ import type { ToolTurn } from "./tool-retention.ts";
 import { TurnInput } from "./turn-input.ts";
 import { outgoingMessage, routingReceipt, validConfirmedText } from "./channel-history.ts";
 import { channelInputFingerprint } from "./channel-receipts.ts";
-import type { ChannelAdapter as PublicChannelAdapter, ChannelImage, ChannelSendOptions, ChannelTurn, DeliveryDisplay, DeliveryReference, IncomingMessageData, OutgoingMessage, SenderProfile, TurnAppendResult } from "./plugin-api.ts";
+import type { ChannelAdapter as PublicChannelAdapter, ChannelImage, ChannelSendOptions, ChannelToolReply, ChannelTurn, DeliveryDisplay, DeliveryReference, IncomingMessageData, OutgoingMessage, SenderProfile, TurnAppendResult } from "./plugin-api.ts";
 import { channelImageFingerprint, containsAttachedImageBytes, snapshotChannelImages, withPrivateChannelImages } from "./channel-images.ts";
 import { normalizeSenderProfile } from "./sender-profile.ts";
 import { channelFailureReason } from "./channel-errors.ts";
@@ -37,6 +37,7 @@ export type ChannelRoute = {
   progress?: ChannelProgress;
   persona: string;
   permission: Permission;
+  allowedTools?: readonly string[];
   signal?: AbortSignal;
   origin?: Origin;
   /** Host arrival metadata, never supplied by an inbound payload. */
@@ -53,11 +54,13 @@ export type ChannelAdapter = {
   personaMode?: "active";
   receiveReplyReasoning?: boolean;
   permission?: Permission;
+  allowedTools?: readonly string[];
   describeImages?: PublicChannelAdapter["describeImages"];
   describeDeliveries?: PublicChannelAdapter["describeDeliveries"];
   send(message: OutgoingMessage, options: { signal: AbortSignal }): Promise<void>;
 };
 export type ChannelResult = {
+  toolDeliveryId?: string;
   sessionId: string;
   messageId: string;
   deliveryId: string;
@@ -78,9 +81,11 @@ export type RebindOptions = {
 export interface ChannelHandle {
   readonly supportsProgress?: true;
   readonly supportsProgressStatus?: true;
+  readonly supportsToolAllowlist?: true;
   readonly supportsSenderProfile?: true;
   readonly supportsImageInput?: true;
   readonly supportsConfirmedText?: true;
+  confirmToolReply?(receipt: ChannelToolReply): Promise<boolean>;
   currentPersona?(): string;
   receive(message: IncomingMessage, options?: ChannelInputOptions): Promise<ChannelResult>;
   openTurn?(message: IncomingMessage, options?: ChannelInputOptions): Promise<ChannelTurn>;
@@ -123,6 +128,8 @@ type Receipt = {
   confirmation_only?: true;
   /** Only on sent events in the originating session. */
   confirmed_text?: string;
+  /** Platform confirmation, distinct from the host's inbound idempotency key. */
+  tool_delivery_id?: string;
   error?: string;
   transient?: true;
   /** Preserve chat text without allowing adapter/storage errors to echo temporary tool material. */
@@ -155,6 +162,18 @@ function identifier(value: unknown, label: string) {
   if (typeof value !== "string" || !value.trim() || value.length > 200 || /[\u0000-\u001f]/.test(value))
     throw Error(label + " 无效（1–200 字，不能含控制字符）");
   return value;
+}
+/** Snapshot trusted adapter/options only. Missing names never fall back to all tools. */
+function channelTools(value: unknown, ceiling?: readonly string[]) {
+  if (value === undefined) return ceiling;
+  if (!Array.isArray(value) || value.length > 128) throw Error("渠道工具名单无效，最多 128 项");
+  const names = new Set<string>();
+  for (const name of value) {
+    if (typeof name !== "string" || !name || name.length > 128 || /[\s*\u0000-\u001f\u007f]/u.test(name))
+      throw Error("渠道工具名单无效，请填写完整工具名");
+    if (!ceiling || ceiling.includes(name)) names.add(name);
+  }
+  return Object.freeze([...names]);
 }
 function messageText(value: unknown, images?: ChannelImage[]) {
   if (typeof value !== "string" || (!value.trim() && !images?.length) || value.length > 16000)
@@ -253,7 +272,11 @@ export class Channels {
   }
   private policy(adapter: Pick<ChannelAdapter, "id" | "account" | "persona" | "personaMode" | "permission">) {
     const channel = this.config.channels?.[adapter.id];
-    const configured = channel?.accounts?.[adapter.account] ?? channel;
+    const account = channel?.accounts?.[adapter.account];
+    // Adding only a name filter must not replace the existing persona or fall back
+    // from a channel's "off" to a more permissive persona. Keep legacy account policy intact.
+    const listOnly = account?.allowedTools !== undefined && account.persona === undefined && account.permission === undefined;
+    const configured = listOnly ? channel : account ?? channel;
     const persona = adapter.personaMode === "active" ? this.config.channels?.web?.persona : (adapter.persona ?? configured?.persona);
     const item = this.config.personas?.[persona];
     if (typeof persona !== "string" || !Object.hasOwn(this.config.personas ?? {}, persona) || !item)
@@ -263,6 +286,15 @@ export class Channels {
     return { persona, permission: permission as Permission };
   }
   private route(reg: Registration, peer: string, message?: IncomingMessage, signal?: AbortSignal, options?: ChannelInputOptions): ChannelRoute {
+    // An incoming turn or a context estimate can only narrow each configured ceiling.
+    // Outgoing messages and delivery-only retries never generate or call tools.
+    let allowedTools;
+    if (options !== undefined) {
+      const channel = this.config.channels?.[reg.adapter.id];
+      const account = channel?.accounts?.[reg.adapter.account];
+      const configured = channelTools(account?.allowedTools, channelTools(channel?.allowedTools));
+      allowedTools = channelTools(options.allowedTools, channelTools(reg.adapter.allowedTools, configured));
+    }
     const describe = reg.adapter.describeImages;
     const include = message && reg.adapter.receiveReplyReasoning === true && this.config.channel_reasoning_visible === true;
     const visible = include && options?.includeReasoning === true ? () => this.config.channel_reasoning_visible === true : undefined;
@@ -270,6 +302,7 @@ export class Channels {
       ? new ChannelProgress(options, () => !reg.controller.signal.aborted, visible) : undefined;
     return {
       channel: reg.adapter.id, account: reg.adapter.account, peer,
+      ...(allowedTools !== undefined && { allowedTools }),
       sender: message?.sender, messageId: message?.messageId,
       ...(message?.senderProfile && { senderProfile: message.senderProfile }),
       ...(include && { includeFinalReasoning: true }),
@@ -394,6 +427,7 @@ export class Channels {
       sessionId: id, messageId: receipt.external_message_id, deliveryId: receipt.delivery_id,
       status: ["pending", "delivering"].includes(receipt.status) ? "uncertain" : receipt.status as ChannelResult["status"],
       ...(receipt.text === undefined ? {} : { text: receipt.text }),
+      ...(receipt.tool_delivery_id && { toolDeliveryId: receipt.tool_delivery_id }),
       ...(receipt.error ? { error: receipt.error } : {}),
       ...(receipt.transient ? { transient: true } : {}),
       ...(receipt.status === "pending" ? { error: "上次生成被中断，可能已执行工具；不会自动重放，请人工核对" } : {}),
@@ -596,6 +630,22 @@ export class Channels {
     return this.result(id, sent);
     });
   }
+  private async toolDelivered(id: string, route: ChannelRoute, receipt: Receipt, deliveryId: string, historyFailed = false) {
+    // The external action already happened. Never expose a generated/retryable text receipt.
+    const sent: Receipt = { ...receipt, status: "sent", sent_at: new Date().toISOString(), tool_delivery_id: deliveryId };
+    if (historyFailed) {
+      sent.error = "工具已确认送达，但本轮记录未正常完成，请核对，勿重复发送";
+      this.sessions.services.logger.warn(sent.error, { deliveryId: receipt.delivery_id });
+    }
+    try {
+      const existing = await this.save(id, route, sent);
+      if (existing) return this.duplicate(existing);
+    } catch {
+      sent.error = "工具已确认送达，但本地回执保存异常，请核对，勿重复发送";
+      this.sessions.services.logger.warn(sent.error, { deliveryId: receipt.delivery_id });
+    }
+    return this.result(id, sent);
+  }
   private incoming(reg: Registration, input: IncomingMessage | SendMessage, options: ChannelSendOptions & ChannelInputOptions, direction: "in" | "out") {
     this.alive(reg, options.signal);
     this.validateInput(input);
@@ -643,6 +693,7 @@ export class Channels {
         try {
           response = await generate!(text);
         } catch (error: any) {
+          if (turn?.toolDeliveryId) return this.toolDelivered(id, route, receipt, turn.toolDeliveryId, true);
           receipt = { ...receipt, status: "generation_failed", error: turn?.transient ? "临时资料处理失败，原始错误未保存"
             : route.progress && signal.aborted ? "本轮已取消" : images?.length ? channelFailureReason(error, this.sessions.services.logger?.secrets) : error.message,
             ...(turn?.transient ? { transient: true } : {}) };
@@ -650,6 +701,7 @@ export class Channels {
           return this.result(id, receipt);
         }
       }
+      if (turn?.toolDeliveryId) return this.toolDelivered(id, route, receipt, turn.toolDeliveryId);
       // A reply addressed to the user is conversation, even if temporary tools informed it.
       // A cancelled preview or a later delivery retry can echo the display in an error.
       receipt = { ...receipt, status: "generated", text: response, ...((turn?.transient || route.progress) && { private_errors: true }),
@@ -657,13 +709,13 @@ export class Channels {
       await this.save(id, route, receipt);
       return this.deliver(reg, id, route, receipt, signal, { turn, confirmedText, sanitizedErrors });
       };
-      return direction === "in" ? this.sessions.dispatchIncoming(id, route, run) : run();
+      return direction === "in" ? this.sessions.dispatchIncoming(id, route, run, undefined, reg.controller.signal) : run();
       });
     })));
   }
   private validateInput(input: unknown) {
     if (!input || typeof input !== "object") throw Error("消息无效");
-    for (const key of ["persona", "personaMode", "permission", "session", "sessionId", "owner", "channel", "account", "origin", "platform", "action"])
+    for (const key of ["persona", "personaMode", "permission", "allowedTools", "session", "sessionId", "owner", "channel", "account", "origin", "platform", "action"])
       if (Object.hasOwn(input, key)) throw Error("消息不能指定路由策略：" + key);
   }
   private turnMessage(input: IncomingMessage): IncomingMessage {
@@ -684,6 +736,7 @@ export class Channels {
     this.inputTurns.set(reg, groups);
     const existing = groups.get(groupKey);
     if (existing) {
+      channelTools(options.allowedTools); // Validate even duplicate requests; the leader keeps its own scope.
       if (existing.fingerprint !== fingerprint) throw Error("相同消息 ID 的内容不一致");
       return existing.promise.then(handle => ({ ...handle, duplicate: true,
         result: () => handle.result().then(result => ({ ...result, duplicate: true })) }));
@@ -752,12 +805,14 @@ export class Channels {
             toolTurn = turn;
             failureStage = "生成或会话记录阶段";
             const response = await generate(message.text);
+            if (turn.toolDeliveryId) return this.toolDelivered(id, route, receipt, turn.toolDeliveryId);
             receipt = { ...receipt, status: "generated", text: response, ...((turn.transient || route.progress) && { private_errors: true }) };
             failureStage = "回复回执保存阶段";
             await this.save(id, route, receipt);
             failureStage = "最终回复投递阶段";
             return this.deliver(reg, id, route, receipt, signal, { turn });
-          }, inbox).catch(async (error: unknown) => {
+          }, inbox, reg.controller.signal).catch(async (error: unknown) => {
+            if (toolTurn?.toolDeliveryId) return this.toolDelivered(id, route, receipt, toolTurn.toolDeliveryId, true);
             // Accepted raw inputs remain in pending receipts even if execution never got its slot.
             const privateErrors = toolTurn?.transient || receipt.private_errors || receipt.transient;
             const reason = privateErrors ? "临时资料处理失败，原始错误未保存"
@@ -860,13 +915,22 @@ export class Channels {
     if (this.removingPersonas.has(this.policy(adapter).persona)) throw Error("该人格正在删除，请稍后重试");
     const key = this.registrationKey(adapter.id, adapter.account);
     if (this.registrations.has(key)) throw Error("渠道账号已注册");
-    const reg = { adapter: { ...adapter }, owner, controller: new AbortController() } as Registration;
+    const reg = { adapter: { ...adapter, allowedTools: channelTools(adapter.allowedTools) }, owner, controller: new AbortController() } as Registration;
     const handle: ChannelHandle = {
       supportsProgress: true,
       supportsProgressStatus: true,
+      supportsToolAllowlist: true,
       supportsSenderProfile: true,
       supportsImageInput: true,
       supportsConfirmedText: true,
+      confirmToolReply: async receipt => {
+        this.alive(reg);
+        if (!receipt || receipt.status !== "sent" || receipt.confirmed !== true || receipt.duplicate !== false ||
+          typeof receipt.deliveryId !== "string" || !receipt.deliveryId.trim() || receipt.deliveryId.length > 200 ||
+          /[\u0000-\u001f\u007f]/u.test(receipt.deliveryId) ||
+          (receipt.historyText !== undefined && !validConfirmedText(receipt.historyText))) return false;
+        return this.sessions.confirmToolReply(reg.controller.signal, receipt);
+      },
       currentPersona: () => {
         this.alive(reg);
         return this.policy(reg.adapter).persona;
@@ -886,7 +950,7 @@ export class Channels {
       context: (peer) => this.operation(reg, undefined, () => this.lease(reg, peer, async () => {
         identifier(peer, "peer");
         const id = await this.resolve(reg, peer);
-        return this.tracked(id, () => this.sessions.contextStatus(id, this.route(reg, peer, undefined, reg.controller.signal)));
+        return this.tracked(id, () => this.sessions.contextStatus(id, this.route(reg, peer, undefined, reg.controller.signal, {})));
       })),
       retry: (peer, messageId, options = {}) => {
         this.alive(reg, options.signal);

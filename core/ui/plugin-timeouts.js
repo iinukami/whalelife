@@ -5,6 +5,26 @@
 import { api, escapeHTML as e, extensionPlugins } from "./api.js";
 import { icon } from "./icons.js";
 
+// These settings share a single dialog. Only the latest opening can replace it.
+const pendingOpens = new WeakMap();
+export function cancelPluginSettingsOpen(app) {
+  pendingOpens.delete(app);
+}
+
+async function readForOpen(app, button) {
+  const request = {};
+  pendingOpens.set(app, request);
+  const current = () => pendingOpens.get(app) === request && button.isConnected !== false;
+  try {
+    const data = await api("/api/plugin-runtime");
+    if (current()) return data;
+  } catch (error) {
+    if (current()) app.toast(error.message, true);
+  } finally {
+    if (pendingOpens.get(app) === request) pendingOpens.delete(app);
+  }
+}
+
 export function pluginTimeoutsButton() {
   return `<button type="button" class="btn small" id="plugin-timeouts-open" title="高级设置：插件调用时长（超时会切割该插件）">${icon("bolt")}调用超时（高级）</button>`;
 }
@@ -54,14 +74,9 @@ function dialogBody(data, plugins) {
   </div>`;
 }
 
-async function openDialog(app) {
-  let data;
-  try {
-    data = await api("/api/plugin-runtime");
-  } catch (error) {
-    app.toast(error.message, true);
-    return;
-  }
+async function openDialog(app, button) {
+  let data = await readForOpen(app, button);
+  if (!data) return;
   const plugins = extensionPlugins(app.state.status || { plugins: [] })
     .slice()
     .sort((a, b) => String(a.id).localeCompare(String(b.id)));
@@ -114,7 +129,7 @@ async function openDialog(app) {
       // 单插件保存时由服务端在同一次请求里完成重载：重载跟着这次保存的先后顺序走，
       // 迟到的成功回执不会再对更新的进程触发一次重载。
       const patch = plugin ? { overrides: { [plugin.id]: value }, reload: willReload(data, plugin) } : { callTimeoutMs: value };
-      const saved = await api("/api/plugin-runtime", { revision, ...patch });
+      const saved = await app.savePluginSettings("/api/plugin-runtime", { revision, ...patch });
       revision = saved.revision;
       persisted = true;
       input.defaultValue = input.value;
@@ -178,7 +193,7 @@ export function bindPluginTimeouts(app) {
   if (open) open.onclick = async () => {
     if (open.disabled) return;
     open.disabled = true;
-    try { await openDialog(app); } finally { open.disabled = false; }
+    try { await openDialog(app, open); } finally { open.disabled = false; }
   };
 }
 
@@ -301,4 +316,66 @@ function setupFloating(dlg) {
     grip.addEventListener("pointerup", up);
     grip.addEventListener("pointercancel", up);
   });
+}
+
+// 加载并发（高级）：启动时同时扫描/加载多少个顶层插件目录。默认 1（串行）。
+export function scanConcurrencyButton() {
+  return `<button type="button" class="btn small" id="plugin-scan-concurrency-open" title="高级设置：启动时加载插件的并发数（默认 1，串行）">${icon("grid")}加载并发（高级）</button>`;
+}
+
+async function openScanDialog(app, button) {
+  // Other dialogs, including marketplace permissions, share the same form.
+  const revisionAtClick = app.dialogRevision;
+  const data = await readForOpen(app, button);
+  if (!data || app.dialogRevision !== revisionAtClick) return;
+  const bounds = data.scanConcurrencyBounds ?? { min: 1, max: 16 };
+  const body = `<div class="plugin-scan-concurrency">
+    <p class="hint">启动时同时加载的插件目录数，默认 1（逐个加载）。可先试 2 或 4，再根据启动耗时、CPU 和内存占用调整。允许 ${e(bounds.min)}–${e(bounds.max)}。</p>
+    <label class="form-field"><span>加载并发</span>
+      <input id="plugin-scan-concurrency-value" type="number" min="${e(bounds.min)}" max="${e(bounds.max)}" step="1" value="${e(data.scanConcurrency ?? 1)}" title="启动时同时加载的插件目录数"></label>
+    <div class="plugin-timeout-row"><button type="button" class="btn small primary" id="plugin-scan-concurrency-save">保存</button>
+      <small class="hint">${data.activeScanConcurrency === undefined ? "运行中的并发未知（当前宿主尚未加载这一项，重启宿主后可见）" : `运行中的并发 ${e(data.activeScanConcurrency)}`}；保存后下次启动宿主（重新扫描插件目录）时生效。</small></div>
+    <p id="plugin-scan-concurrency-status" class="hint" role="status"></p>
+  </div>`;
+  app.dialog("插件加载并发（高级设置）", body, null);
+  const panel = document.getElementById("dialog");
+  const input = panel?.querySelector("#plugin-scan-concurrency-value");
+  const saveBtn = panel?.querySelector("#plugin-scan-concurrency-save");
+  const status = panel?.querySelector("#plugin-scan-concurrency-status");
+  if (!input || !saveBtn || !status) return;
+  const say = (text, error = false) => {
+    status.textContent = text;
+    status.classList.toggle("error", error);
+  };
+  let revision = data.revision;
+  saveBtn.onclick = async () => {
+    if (app.dialogBusy) return;
+    const value = input.valueAsNumber;
+    if (!Number.isSafeInteger(value) || value < bounds.min || value > bounds.max)
+      return say(`请填写 ${bounds.min}–${bounds.max} 之间的整数。`, true);
+    app.dialogBusy = true;
+    input.disabled = saveBtn.disabled = true;
+    say("正在保存…");
+    try {
+      const saved = await app.savePluginSettings("/api/plugin-runtime", { revision, scanConcurrency: value });
+      revision = saved.revision ?? revision;
+      input.value = input.defaultValue = String(saved.scanConcurrency ?? value);
+      say(`已保存：加载并发 ${saved.scanConcurrency ?? value}；下次启动宿主时生效。`);
+    } catch (error) {
+      if (error.status === 409) say("设置已变化，本次未保存。请关闭并重新打开窗口。", true);
+      else say(error.message, true);
+    } finally {
+      app.dialogBusy = false;
+      input.disabled = saveBtn.disabled = false;
+    }
+  };
+}
+
+export function bindScanConcurrency(app) {
+  const open = app.content?.querySelector?.("#plugin-scan-concurrency-open");
+  if (open) open.onclick = async () => {
+    if (open.disabled) return;
+    open.disabled = true;
+    try { await openScanDialog(app, open); } finally { open.disabled = false; }
+  };
 }

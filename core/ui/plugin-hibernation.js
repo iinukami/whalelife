@@ -4,6 +4,7 @@
  */
 import { api, escapeHTML as e, extensionPlugins } from "./api.js";
 import { icon } from "./icons.js";
+import { cancelPluginSettingsOpen } from "./plugin-timeouts.js";
 
 const endpoint = "/api/plugin-hibernation";
 const currentButton = app => app.content.querySelector?.("#plugin-hibernation-open");
@@ -201,6 +202,7 @@ function settingsBody(data, names) {
 }
 
 function openSettings(app, button, data) {
+  cancelPluginSettingsOpen(app);
   const names = new Map(extensionPlugins(app.state.status).map(p => [p.id, p.name]));
   const editable = new Set(data.plugins.filter(p => p.eligible).map(p => p.id));
   const optionsRoot = () => app.content.ownerDocument?.getElementById?.("plugin-hibernation-options");
@@ -257,7 +259,7 @@ function openSettings(app, button, data) {
         payload.idleSeconds = unit === "seconds" ? idleValue : null;
         payload.idleSecondsByPlugin = idleSecondsByPlugin;
       }
-      const saved = await api(endpoint, payload);
+      const saved = await app.savePluginSettings(endpoint, payload);
       if (currentButton(app) === button) showSnapshot(app, button, saved);
       else if (currentButton(app)) void bindPluginHibernation(app);
       app.toast("插件休眠设置已保存");

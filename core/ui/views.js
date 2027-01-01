@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { openHistory } from "./history.js";
 import { pluginCard, visiblePluginCards, bindPluginActions } from "./extensions.js";
 import {
   api,
@@ -22,7 +23,7 @@ import { bindConsoleAccess, consoleAccessContent, refreshConsoleAccess, setStart
 import { bindNetworkSettings, networkSettingsContent } from "./network-settings.js";
 import { bindPluginUpdateCheck, checkPluginsButton, checkPluginsStatus } from "./plugin-updates.js";
 import { bindMarketplace, marketplaceButton } from "./marketplace.js";
-import { bindPluginTimeouts, pluginTimeoutsButton } from "./plugin-timeouts.js";
+import { bindPluginTimeouts, bindScanConcurrency, pluginTimeoutsButton, scanConcurrencyButton } from "./plugin-timeouts.js";
 import { bindPluginHibernation, pluginHibernationButton } from "./plugin-hibernation.js";
 import { personaAvatarMarkup } from "./rich.js";
 
@@ -239,7 +240,7 @@ export function renderBindings(app) {
     </div>
   </div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
 }
-// 只有本窗口的绑定或渠道显示开关可以沿用原草稿。其他保存可能修改了编辑对象本身。
+// 只接续本窗口已确认的绑定、渠道显示或插件运行设置。其他保存可能修改了编辑对象本身。
 export function syncBindingEditors(app, before, savedRevision) {
   const { config, modelDraft, modelSaving, page } = app.state;
   const confirmed = config.revision === savedRevision;
@@ -413,7 +414,7 @@ export function renderPlugins(app) {
   const cards = visiblePluginCards(app.state.status);
   return `<header class="page-heading plugin-hub-heading">
     <div><h1>插件管理</h1><p>${plugins.length} 个扩展插件${cards.length !== plugins.length ? ` · ${cards.length} 个入口` : ""}</p></div>
-    <div class="plugin-heading-actions">${pluginHibernationButton()}${pluginTimeoutsButton()}${marketplaceButton()}${checkPluginsButton(app.state)}
+    <div class="plugin-heading-actions">${pluginHibernationButton()}${pluginTimeoutsButton()}${scanConcurrencyButton()}${marketplaceButton()}${checkPluginsButton(app.state)}
       <a class="btn primary store-launch" href="#market" aria-haspopup="dialog" aria-controls="store-drawer">${icon("cube")}插件商店</a></div>
   </header>
   <section id="marketplace-panel" class="panel" aria-label="AI 商店权限" hidden></section>
@@ -434,6 +435,7 @@ export function bindPlugins(app) {
   bindPluginActions(app);
   bindPluginUpdateCheck(app, app.content);
   bindPluginTimeouts(app);
+  bindScanConcurrency(app);
   bindPluginHibernation(app);
   bindManagementIcons(app);
 }
@@ -442,12 +444,14 @@ export function renderChat(app) {
   const model = activeChat(app);
   const personaName = app.state.status.personaName || "助手";
   const target = JSON.stringify([app.generation, app.state.session, app.state.status.persona, model?.id]);
-  return `<div class="page-heading"><div><div class="eyebrow">PLAYGROUND</div><h1>和${e(personaName)}聊聊</h1><p>测试当前人格的回复，也可以要求记下一条事实。</p></div><div class="heading-actions"><button type="button" class="btn small" id="rename-session" title="给这个会话改名">${icon("edit")}改名</button><a class="btn" href="#bindings">当前会话：${e(sessionName(app.state))} ${icon("sliders")}</a></div></div><section class="panel chat-panel"><div class="chat-header">${personaAvatarMarkup(app.state, { activeFallback: true, className: "avatar" })}<div><h3>${e(app.state.status.personaName || "鲸鲸")}</h3><small>${e(model?.name || "请先选择对话模型")} <span>·</span> ${e(app.state.status.persona)}</small></div><div class="spacer"></div><a href="#bindings" class="btn small link">更换模型 ${icon("sliders")}</a></div><div id="chat-context">${renderContextMeter(app.state.sessionContext, true)}</div><div class="chat-body"><div id="chat-rail" class="chat-rail" role="navigation" aria-label="会话导航" hidden></div><div id="messages" class="messages" aria-live="polite"></div></div><div id="nudge-unsent" class="nudge-unsent" hidden></div><form id="chat-form" class="composer" data-chat-target="${e(target)}"><textarea id="chat-input" aria-label="聊天消息" placeholder="和${e(personaName)}说点什么…" rows="2"></textarea><div id="composer-images" class="composer-images" hidden></div><div class="composer-footer"><small>Enter 发送 · Shift + Enter 换行</small><label class="btn small attach" title="添加图片（也可直接粘贴或拖进来）">图片<input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label><button id="send" class="btn primary small" type="submit" ${!app.chatConnected || !model ? "disabled" : ""}>${app.state.chatBusy ? "补充" : "发送"} ${icon("send")}</button></div></form></section>`;
+  return `<div class="page-heading"><div><div class="eyebrow">PLAYGROUND</div><h1>和${e(personaName)}聊聊</h1><p>测试当前人格的回复，也可以要求记下一条事实。</p></div><div class="heading-actions"><button type="button" class="btn small" id="chat-history">${icon("search")}查找记录</button><button type="button" class="btn small" id="rename-session" title="给这个会话改名">${icon("edit")}改名</button><a class="btn" href="#bindings">当前会话：${e(sessionName(app.state))} ${icon("sliders")}</a></div></div><section class="panel chat-panel"><div class="chat-header">${personaAvatarMarkup(app.state, { activeFallback: true, className: "avatar" })}<div><h3>${e(app.state.status.personaName || "鲸鲸")}</h3><small>${e(model?.name || "请先选择对话模型")} <span>·</span> ${e(app.state.status.persona)}</small></div><div class="spacer"></div><a href="#bindings" class="btn small link">更换模型 ${icon("sliders")}</a></div><div id="chat-context">${renderContextMeter(app.state.sessionContext, true)}</div><div class="chat-body"><div id="chat-rail" class="chat-rail" role="navigation" aria-label="会话导航" hidden></div><div id="messages" class="messages" aria-live="polite"></div></div><div id="nudge-unsent" class="nudge-unsent" hidden></div><form id="chat-form" class="composer" data-chat-target="${e(target)}"><textarea id="chat-input" aria-label="聊天消息" placeholder="和${e(personaName)}说点什么…" rows="2"></textarea><div id="composer-images" class="composer-images" hidden></div><div class="composer-footer"><small>Enter 发送 · Shift + Enter 换行</small><label class="btn small attach" title="添加图片（也可直接粘贴或拖进来）">图片<input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label><button id="send" class="btn primary small" type="submit" ${!app.chatConnected || !model ? "disabled" : ""}>${app.state.chatBusy ? "补充" : "发送"} ${icon("send")}</button></div></form></section>`;
 }
 
 function refreshChatMessages(app) {
   app.refreshSessionContext();
   app.renderMessages();
+  const historyBtn = document.querySelector("#chat-history");
+  if (historyBtn) historyBtn.onclick = () => openHistory(app);
   const renameBtn = document.querySelector("#rename-session");
   if (renameBtn) renameBtn.onclick = () => app.renameSession();
 }
@@ -493,7 +497,7 @@ export function bindChat(app) {
 }
 
 export function renderLogs(app) {
-  return `<div class="page-heading"><div><div class="eyebrow">OBSERVABILITY</div><h1>运行日志</h1><p>与启动窗口同源的实时日志，最近 1000 条。</p></div><div class="heading-actions"><span class="badge ${app.logConnected ? "green" : ""}"><i class="status-dot"></i>${app.logConnected ? "实时连接" : "等待连接"}</span></div></div><section class="panel panel-body"><div class="logs-toolbar"><div class="search-wrap">${icon("search")}<input type="search" id="log-search" aria-label="搜索日志" placeholder="搜索日志内容…" value="${e(app.state.logSearch || "")}"></div><select id="log-level" aria-label="日志级别">${[
+  return `<div class="page-heading"><div><div class="eyebrow">OBSERVABILITY</div><h1>运行日志</h1><p>与启动窗口同源的实时日志，最近 1000 条。</p></div><div class="heading-actions"><button type="button" class="btn small" id="log-tool-failures">${icon("info")}工具诊断</button><span class="badge ${app.logConnected ? "green" : ""}"><i class="status-dot"></i>${app.logConnected ? "实时连接" : "等待连接"}</span></div></div><section class="panel panel-body"><div class="logs-toolbar"><div class="search-wrap">${icon("search")}<input type="search" id="log-search" aria-label="搜索日志" placeholder="搜索日志内容…" value="${e(app.state.logSearch || "")}"></div><select id="log-level" aria-label="日志级别">${[
     ["all", "所有级别"],
     ["INFO", "INFO"],
     ["WARN", "WARN"],
@@ -509,6 +513,8 @@ export function renderLogs(app) {
     )}</select><div class="spacer"></div><label class="checkbox-label" style="margin:0"><input type="checkbox" id="log-follow" ${app.state.logFollow ? "checked" : ""}>跟随最新</label><button id="log-export" class="btn small">${icon("download")}导出当前日志</button></div><div id="log-output" class="log-output" role="log" aria-label="实时日志"></div><div id="log-meta" class="log-meta"></div></section>`;
 }
 export function bindLogs(app) {
+  const diagnostics = document.querySelector("#log-tool-failures");
+  if (diagnostics) diagnostics.onclick = () => openHistory(app, { diagnostics: true });
   const update = () => {
     app.state.logSearch = document.querySelector("#log-search").value;
     app.state.logLevel = document.querySelector("#log-level").value;

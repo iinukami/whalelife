@@ -57,7 +57,7 @@ export async function apply(ctx: Context) {
 }
 ```
 
-`register({id, name?, account, persona?, personaMode?, permission?, receiveReplyReasoning?, send, describeImages?, describeDeliveries?})` 返回：
+`register({id, name?, account, persona?, personaMode?, permission?, allowedTools?, receiveReplyReasoning?, send, describeImages?, describeDeliveries?})` 返回：
 
 | 方法 | 行为 |
 | --- | --- |
@@ -157,6 +157,42 @@ export async function receiveWithPreview(
 每项输入包含 `sessionId`、`peer`、`messageId` 和 `deliveryId`。主干只将当前页、本会话、同一插件和注册账号的投递交给该适配器。适配器按投递 ID 核对自己的台账，返回形如 `[{ deliveryId, action: "接话", sentParts: 2 }]` 的数组。`action` 为简短动作名，`sentParts` 为已确认完整发送的段数。两项均可省略，缺少可靠关联时跳过该投递。查询只读取已有记录，不发送消息、不补写历史，也不调用模型。
 
 插件停用、查询超时或缺少这个回调时，页面仍显示主干已保存的发送状态和指纹详情。其他会话分享的记录也只显示已有信息。
+
+## 渠道工具白名单
+
+希望群聊只开放搜索和阅读时，先检查宿主能力，再把完整工具名放在入站选项里。选项由插件根据已认证的路由和用户设置构造，不能取自消息正文或发送者自报的字段。
+
+```ts
+if (handle.supportsToolAllowlist !== true)
+  throw Error("此群聊需要支持渠道工具白名单的宿主");
+const result = await handle.receive(message, {
+  allowedTools: ['surf_search', 'surf_read'],
+});
+```
+
+- 宿主配置 `channels[id].allowedTools`、`channels[id].accounts[account].allowedTools`、`register({ allowedTools })` 和本次 `receive` 或 `openTurn` 的选项逐层取交集。未设的一层不加限制，全部省略时沿用原行为。账号只设置名单时仍沿用渠道的人格和权限。旧宿主可能忽略新字段，必须限制的场景应停止接收或使用禁用工具的独立适配器。
+- `[]` 或无匹配项表示本轮没有工具。最多 128 项，每项为 1 到 128 个字符，区分大小写，不接受空白、控制字符或 `*`。重复项合并，未知名称不生效。工具仍受原权限、单工具设置和生命周期约束，白名单不授予权限。
+- 主干同时限制模型能看到和实际能调用的工具，当前工具链内的委托调用也受限。追加、重复入站沿用首条请求的范围，工具被停用或重载后，旧轮不能调用替代实例。新一轮重新确定范围。该限制不改变网页聊天、独立后台任务、普通发信或投递重试，也不替代插件本身的权限控制。
+
+## 工具已送达本轮回复
+
+有些工具通过渠道自己的媒体接口直接把完整答复送给了提问者。若用户已选择只接收这类回复，渠道可在平台确认后、工具返回之前，使用接收本轮消息的同一个 handle 登记回执。普通工具、给其他人代发、发送进度提示和已通过 `handle.send` 记录的主动消息都不应走此接口。
+
+```ts
+// ack 来自渠道自己核实的平台投递结果，目标和会话来自实际发送路由。
+if (onlyMedia && ack.status === 'sent' && ack.confirmed === true && ack.duplicate === false) {
+  await handle.confirmToolReply?.({
+    sessionId, peer, toolName: 'speak', deliveryId: ack.deliveryId,
+    status: 'sent', confirmed: true, duplicate: false,
+  });
+}
+```
+
+渠道需要自行核实本次投递、目标和幂等性，不能依据模型参数、工具返回的成功字样或旧回执确认。`toolName` 填实际注册的顶层工具名，`deliveryId` 为非空投递标识，最长 200 个字符，不放正文、凭据或路径。只有正在执行的单个工具、同一渠道账号实例、会话和收件人可以确认。超时、状态不明、重复投递均不确认。旧宿主没有此方法时沿用文字回复流程。
+
+返回 `true` 表示主干已接收候选回执。工具须正常完成，且没有待处理的补充输入或需要模型继续读取的多模态结果，主干才结束本轮，省去下一次模型请求和文字投递。若用户追加了问题，主干会继续处理。不得因返回 `false`、异常或未采用回执而重发媒体。
+
+最终以 `receive` 或 `turn.result()` 为准。采用时返回 `status: 'sent'` 和 `toolDeliveryId`，不返回 `text`，原 `deliveryId` 仍用于入站去重。重复收件和手动重试不会重新执行工具。确认送达后，若会话记录或本地回执保存异常，本次结果仍为 `sent` 并带有 `error` 提示，须人工核对，勿重复发送。可选 `historyText` 只填实际送达且允许留存的公开文字（1 到 32000 个字符）。没有文字、涉及临时资料或图片时，主干只记工具送达标记，不从工具参数或结果猜测正文。
 
 ## 入站临时图片
 
@@ -295,7 +331,7 @@ Web 的 `/ws/chat` 通过同一可信生成入口进入 Sessions，保留显式 
 | generation_failed | 模型/工具阶段失败；重复收件不会重跑，retry 也拒绝生成 |
 | uncertain | 上次进程中断或回执存储失败；需人工核对，不自动重跑模型/工具 |
 
-生成前先写 pending 回执，发送前先写 delivering。重启遇到 pending/delivering 时返回 uncertain；即使模型可能只执行了一部分，也不会通过重复消息重放工具。完成生成后先保存最终文本再调用 transport。投递失败不会重新调用模型或工具；retry 沿用原 deliveryId。成功回执持久化后不会因为同 ID 重投而再次发送。
+生成前先写 pending 回执，常规文字发送前先写 delivering。重启遇到 pending/delivering 时返回 uncertain；即使模型可能只执行了一部分，也不会通过重复消息重放工具。完成生成后先保存最终文本再调用 transport。投递失败不会重新调用模型或工具；retry 沿用原 deliveryId。成功回执持久化后不会因为同 ID 重投而再次发送。
 
 本协议**不保证跨平台恰好一次投递**。平台已接收但调用超时、进程在发送后回执落盘前退出、恢复到较早备份，都可能让投递结果不确定。需要平台幂等键或人工核对；不要对失败结果盲目循环 retry。确认业务结果后如需重新生成，应由操作者明确发起新消息 ID，并承担已有动作可能已完成的事实。
 

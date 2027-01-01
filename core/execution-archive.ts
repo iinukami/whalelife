@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { safeId } from "./memory.ts";
 import type { Logger } from "./logger.ts";
 import { storageFailureDetails } from "./storage-errors.ts";
+import { readToolFailures, type FailureOptions } from "./tool-diagnostics.ts";
 
 const runPattern = /^\d{17}_[a-f0-9]{32}$/;
 const hidden = "[已隐藏]";
@@ -168,6 +169,9 @@ export class ExecutionArchive {
     } finally { lines.close(); stream.destroy(); }
     // Also redact with current credentials when reading an old archive.
     return { execution_id: id, entries: entries.map(x => ({ ...x, data: diagnosticSnapshot(x.data, this.logger.secrets) })), next_offset: next };
+  }
+  toolFailures(session: string, options: FailureOptions = {}, signal?: AbortSignal) {
+    return readToolFailures(() => this.directory(session), options, this.logger.secrets, signal);
   }
   async inspect(session: string, args: any = {}, signal?: AbortSignal) {
     signal?.throwIfAborted();

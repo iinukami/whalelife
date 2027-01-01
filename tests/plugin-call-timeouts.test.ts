@@ -288,7 +288,8 @@ test("迟到回执按复读的进程值展示，保留其他草稿，复读失�
     querySelectorAll: (s: string) => s === ".plugin-timeout-item" ? rows : rows.map(row => row.button),
   };
   const note = { textContent: "", closest: () => panel, classList: { toggle() {} } };
-  const app = { content: { querySelector: () => open }, dialog() {},
+  const { api } = await import(new URL("../core/ui/api.js", import.meta.url).href);
+  const app = { content: { querySelector: () => open }, dialog() {}, savePluginSettings: api,
     state: { status: { plugins: rows.map(row => ({ id: row.input.dataset.pluginTimeout, status: "active" })) } } };
   const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
   t.after(() => {

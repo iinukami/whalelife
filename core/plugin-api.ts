@@ -101,7 +101,7 @@ export interface ToolSession {
   readonly transientContext?: boolean;
   /** isolated excludes session memory; task retains it. Both enforce this invocation's tool scope. */
   readonly contextScope?: "isolated" | "task";
-  /** Opaque, task-lifetime host handle. Forward the original ToolSession when delegating. */
+  /** Opaque host handle for a scoped task or a channel turn. Forward the original ToolSession when delegating. */
   readonly contextScopeId?: string;
   /** Preserve these names and the original scope handle when delegating to another tool. */
   readonly allowedTools?: readonly string[];
@@ -410,6 +410,8 @@ export type DeliveryReference = { sessionId: string; peer: string; messageId: st
 export type DeliveryDisplay = { action?: string; sentParts?: number };
 export type ChannelAdapter = {
   id: string; name?: string; account: string; persona?: string; permission?: Permission;
+  /** Optional ceiling for this account's incoming turns. [] disables all tools. Requires supportsToolAllowlist. */
+  allowedTools?: readonly string[];
   /** Follow the active host persona for each new turn. Mutually exclusive with persona. */
   personaMode?: "active";
   /** Opt in to a separate reasoning field on replies when the user enables channel display in the host. */
@@ -420,7 +422,16 @@ export type ChannelAdapter = {
   describeDeliveries?(entries: DeliveryReference[], context: { signal: AbortSignal }): Promise<({ deliveryId: string } & DeliveryDisplay)[]>;
   send(message: OutgoingMessage, options: { signal: AbortSignal }): Promise<void>;
 };
+/** A fresh, complete external delivery to this inbound peer. Only the owning channel can attest it. */
+export interface ChannelToolReply {
+  sessionId: string; peer: string; toolName: string; deliveryId: string;
+  status: "sent"; confirmed: true; duplicate: false;
+  /** Optional public transcript. Do not include tool arguments, receipts or paths. */
+  historyText?: string;
+}
 export type ChannelResult = {
+  /** Present when a tool already delivered this reply and send() was not needed. */
+  toolDeliveryId?: string;
   sessionId: string; messageId: string; deliveryId: string;
   status: "sent" | "generated" | "generation_failed" | "delivery_failed" | "uncertain";
   text?: string; error?: string; duplicate?: boolean; transient?: true;
@@ -440,6 +451,8 @@ export type ChannelProgressUpdate =
   | (Extract<ChannelProgressEvent, { type: "tool" }> & { durationMs?: number })
   | { type: "preview"; mode: "final_only"; round: number };
 export type ChannelInputOptions = ReceiveOptions & {
+  /** Intersect with the adapter's tool names for this turn, including appended input. Never grants permission. */
+  allowedTools?: readonly string[];
   /** Ordered, coalesced previews for this one inbound request. Never replayed on retry. */
   onProgress?: (events: ChannelProgressEvent[]) => void | Promise<void>;
   /** Replaces onProgress when supported. No private reason or tool data is included. */
@@ -471,11 +484,15 @@ export interface ChannelHandle {
   /** Feature-detect before passing progress options to receive or openTurn. */
   readonly supportsProgress?: true;
   readonly supportsProgressStatus?: true;
+  /** Check before receiving restricted messages. Older hosts may silently ignore allowedTools. */
+  readonly supportsToolAllowlist?: true;
   readonly supportsSenderProfile?: true;
   /** Check before supplying images to receive, openTurn or append. */
   readonly supportsImageInput?: true;
   /** Check before passing confirmedText to send on a host that supports it. */
   readonly supportsConfirmedText?: true;
+  /** Opt in after a tool delivered the complete reply. True only acknowledges the candidate, not turn completion. */
+  confirmToolReply?(receipt: ChannelToolReply): Promise<boolean>;
   /** Read the effective persona ID without creating a session or binding a peer. */
   currentPersona?(): string;
   receive(message: IncomingMessageData, options?: ChannelInputOptions): Promise<ChannelResult>;

@@ -12,8 +12,8 @@
 
 | 插件 | 版本 | 程序文件数 | 此版验证的必需插件 |
 | --- | --- | ---: | --- |
-| QQ | 0.33.0 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
-| QQ 空间 | 0.5.3 | Windows x64 为 136，Linux x64 和 ARM64 各 150 | QQ 0.33.0（最低 0.22.0，Linux 外接包从 0.29.0 起提供） |
+| QQ | 0.34.0 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
+| QQ 空间 | 0.5.3 | Windows x64 为 136，Linux x64 和 ARM64 各 150 | QQ 0.34.0（最低 0.22.0，Linux 外接包从 0.29.0 起提供） |
 | 自主性 | 0.7.0 | 17 | — |
 | 图库 | 0.1.6 | Windows x64 为 382，macOS ARM64 为 385，Linux x64 和 ARM64 各 396 | — |
 | 网上冲浪 | 0.1.2 | 1239 | — |
@@ -102,9 +102,11 @@ Linux 外接模式需要用户自行提供 OneBot v11 正向 WebSocket 服务，
 
 新版本先在隔离清单中按平台验证空缓存安装、停启和重启识别，已有同平台版本还需验原地升级和子插件配置。保留旧版识别清单。发行附件上传、回读并核验通过后再更新正式目录与宿主随附清单。
 
+[QQ 0.34.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.34.0)（[源码](https://github.com/iinukami/whalelife-plugin-qq/tree/51a97e9b8e0fba7a3df064e58a865b4fd4d623c6)）新增私聊「纯语音回复」开关，默认关闭。使用支持送达确认的宿主和社区语音工具 `qq_say` 时，本轮只有该工具向当前好友成功发送语音、且宿主确认可以结束回复，才省略收尾文字。消息末尾加 `+文字` 可在本轮保留文字。旧宿主沿用原回复流程。最低实测宿主仍为 0.1.3。
+
 ### QQ 桌面组件
 
-QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1 和 0.33.0 桌面版使用相同的 NapCat 4.18.41 Shell、Framework 和 Frida 17.24.0 原生绑定。维护者可以使用插件作者 v0.19.3 Release 已提供的同版本原包，两项资产的 GitHub 摘要与当前 `engine.lock.json`、`desktop-engine.lock.json` 一致。第三方使用和再分发条件见插件的 `THIRD_PARTY_NOTICES.md` 与 NapCat 原许可证。[Shell 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Shell.Windows.Node.zip) · [Framework 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Framework.zip)
+QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1、0.33.0 和 0.34.0 桌面版使用相同的 NapCat 4.18.41 Shell、Framework 和 Frida 17.24.0 原生绑定。维护者可以使用插件作者 v0.19.3 Release 已提供的同版本原包，两项资产的 GitHub 摘要与当前 `engine.lock.json`、`desktop-engine.lock.json` 一致。第三方使用和再分发条件见插件的 `THIRD_PARTY_NOTICES.md` 与 NapCat 原许可证。[Shell 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Shell.Windows.Node.zip) · [Framework 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Framework.zip)
 
 0.23.0 保留了本次桌面构建中的文件换行。QQ 主程序和随包的图库入口均已从对应提交独立编译并逐字节比对。需要相同缓存字节时可直接使用本版商店附件。[QQ v0.23.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.23.0)
 

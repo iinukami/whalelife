@@ -7,6 +7,8 @@ import { runInNewContext } from "node:vm";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { WebSocket } from "ws";
 import { boot } from "../core/index.ts";
+import type { MemoryAdmin } from "../core/memory-admin.ts";
+import { TRANSIENT_REPLY } from "../core/tool-retention.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 
 async function fixture(t: TestContext) {
@@ -22,6 +24,10 @@ async function fixture(t: TestContext) {
       current: () => ctx.sessions.current(),
       create: (name) => ctx.sessions.create(name),
       run: (input) => ctx.sessions.run(input),
+      enqueue: (input) => ctx.sessions.enqueue(input),
+      runTransient: (input) => ctx.sessions.runTransient(input),
+      enqueueTransient: (input) => ctx.sessions.enqueueTransient(input),
+      exclude: (id, ids) => ctx.memory.excludeInputs(id, ids),
       openChannelProbe: (account, options) => {
         if (ctx.channels.supportsActivePersona !== true) throw Error('active persona unavailable');
         const handle = ctx.channels.register({ id: 'probe', account, ...options, send: async () => {} });
@@ -177,6 +183,58 @@ test("Web and isolated plugin default calls share history, facts, persona and us
   assert.equal(await f.plugin().current(), id);
   assert.ok(!f.requests.at(-1).messages.some((m: any) => m.content.includes("网页的上一句")));
   await assert.rejects(f.plugin().run({ sessionId: "missing", text: "不能复活" }), /创建或选择/);
+});
+
+test("chat search finds ordinary isolated plugin turns and keeps technical tasks and excluded inputs private", async t => {
+  const f = await fixture(t), probe = f.plugin(), admin: MemoryAdmin = f.app.memoryAdmin;
+  const id = await probe.current();
+  const replies = ["普通直接回复", "内部临时回复", "内部隔离回复", "内部任务回复", "普通排队回复"];
+  f.app.llm.chat = async () => ({ text: replies.shift(), toolCalls: [], usage: { prompt_tokens: 20, completion_tokens: 4 } });
+  assert.equal(await probe.run({ text: "普通直接输入", origin: { platform: "内部来源" } }), "普通直接回复");
+  assert.equal(await probe.runTransient({ text: "内部临时指令" }), "内部临时回复");
+  assert.equal(await probe.enqueueTransient({ text: "内部隔离指令", context: { mode: "isolated" } }), "内部隔离回复");
+  assert.equal(await probe.enqueueTransient({ text: "内部任务指令", task: { data: "内部资料" } }), "内部任务回复");
+  assert.equal(await probe.enqueue({ sessionId: id, text: "普通排队输入" }), "普通排队回复");
+
+  const rows = await f.app.memory.readSession(id);
+  assert.doesNotMatch(JSON.stringify(rows), /内部(临时指令|隔离指令|任务指令|资料|任务回复)/);
+  assert.deepEqual(rows.filter((row: any) => Object.hasOwn(row, "plugin_input_id")).map((row: any) => [row.text, row.plugin_input_id]), [
+    ["普通直接回复", rows.find((row: any) => row.text === "普通直接输入").id],
+    ["普通排队回复", rows.find((row: any) => row.text === "普通排队输入").id],
+  ]);
+  assert.equal(rows.find((row: any) => row.text === "内部临时回复")?.context_sample_excluded, true);
+  assert.equal(rows.find((row: any) => row.text === "内部隔离回复")?.context_scope, "isolated");
+  assert.equal(rows.find((row: any) => row.text === TRANSIENT_REPLY)?.context_scope, "task");
+
+  const visible = ["普通直接输入", "普通直接回复", "普通排队输入", "普通排队回复"];
+  const ui = await f.browser();
+  for (const text of visible) assert.ok(ui.state.messages.some((row: any) => row.text === text), text);
+  for (const query of ["内部", TRANSIENT_REPLY]) assert.equal((await admin.searchMessages({ query })).total, 0);
+  const found = await admin.searchMessages({ query: "普通" });
+  assert.equal(found.total, visible.length);
+  assert.doesNotMatch(JSON.stringify(found), /内部/);
+  const hit = (text: string) => {
+    const item = found.items.find(row => row.text === text);
+    assert.ok(item, text);
+    return item;
+  };
+  for (const text of visible) {
+    const item = hit(text);
+    assert.equal(item.session, id);
+    assert.equal(item.sender, text.endsWith("输入") ? "插件 current-probe" : "A");
+    const context = await admin.messageContext({ id, anchor: item.anchor });
+    assert.deepEqual(context.items.map(row => row.text), visible);
+    assert.deepEqual(context.items.find(row => row.anchor === item.anchor), item);
+    assert.doesNotMatch(JSON.stringify(context), /内部/);
+  }
+
+  const input = rows.find((row: any) => row.text === "普通直接输入");
+  assert.deepEqual(await probe.exclude(id, [input.id]), { excluded: 1 });
+  assert.equal((await admin.searchMessages({ id, query: input.text })).total, 0);
+  await assert.rejects(admin.messageContext({ id, anchor: hit(input.text).anchor }), { status: 409 });
+  const remaining = await admin.messageContext({ id, anchor: hit("普通直接回复").anchor });
+  assert.deepEqual(remaining.items.map(row => row.text), visible.slice(1));
+  assert.deepEqual(await f.app.memory.readSession(id), rows);
 });
 
 test("legacy browser migration is one-time; new and selected Web sessions are visible to plugins and other tabs", async (t) => {

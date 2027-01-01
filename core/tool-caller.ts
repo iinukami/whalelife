@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import type { ChannelToolReply } from "./plugin-api.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
@@ -33,12 +34,14 @@ export function runToolHandler<T>(invoke: () => T): T {
 
 type Sender = { persona_id: string; persona_name: string; persona_revision: string; timezone: string };
 
+type ConfirmReply = (adapter: AbortSignal, receipt: ChannelToolReply) => boolean;
+
 /** One registry per host. Detached tasks cannot reuse an earlier tool's sender. */
 export class ToolCallers {
-  private active = new Map<string, { sessionId: string; sender: Sender }>();
-  async run<T>(sessionId: string, sender: Sender, invoke: () => T) {
+  private active = new Map<string, { sessionId: string; sender: Sender; confirmReply?: ConfirmReply }>();
+  async run<T>(sessionId: string, sender: Sender, invoke: () => T, confirmReply?: ConfirmReply) {
     const id = randomUUID();
-    this.active.set(id, { sessionId, sender });
+    this.active.set(id, { sessionId, sender, confirmReply });
     const root: Scope = { id, end: () => {
       this.active.delete(id);
       root.id = undefined;

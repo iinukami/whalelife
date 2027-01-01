@@ -9,6 +9,9 @@ export type ToolTurn = {
   round?: number;
   /** For the first channel delivery only. Kept apart from the durable reply and receipt. */
   finalReasoning?: string;
+  /** Registration identity for a real inbound turn. These fields never enter ToolSession. */
+  replyAdapter?: AbortSignal;
+  toolDeliveryId?: string;
 };
 export const TRANSIENT_REPLY = "本轮使用了临时资料，完整回复不保存；实际动作及结果以已保存的工具回执为准。";
 

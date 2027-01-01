@@ -33,6 +33,7 @@ import { normalizeSenderProfile } from "./sender-profile.ts";
 import { SessionQueue, type QueuePolicy } from "./session-queue.ts";
 import { TRANSIENT_REPLY, type ToolTurn } from "./tool-retention.ts";
 import { ToolCallers } from "./tool-caller.ts";
+import type { ChannelToolReply } from "./plugin-api.ts";
 import type { TurnInput, TurnMessage } from "./turn-input.ts";
 import { resolveModelContext } from "./model-context.ts";
 import { diaryContext, waitingForDiaryHistory, type DiaryContext } from "./memory-diary.ts";
@@ -136,7 +137,7 @@ export class Sessions {
     this.services = services;
     this.contextProviders = new SessionContextProviders(config.plugin_runtime?.callTimeoutMs);
     this.diaries = new DiaryRunner(services, async (id, job, signal) => {
-      const view = await this.measureContext(id, signal, { persona: job.persona, timezone: job.timezone,
+      const view = await this.measureContext(id, signal, { persona: job.persona, timezone: job.timezone, allowedTools: job.allowedTools,
         ...(job.includeTools === undefined ? {} : { permission: job.includeTools ? "ask" : "off" }) }, job.tail);
       return { ...view, total: view.status.context_estimate.total_tokens };
     }, id => this.memoryMaintenance || this.blockedSessions.has(id));
@@ -257,8 +258,10 @@ export class Sessions {
     const selected = policy.history_enabled ? (diaryApplied ? diary.remaining : short.remaining) : [];
     const source = route?.origin ?? { channel: route?.channel ?? "web" };
     const zone = route?.timezone ?? timezone(this.config.timezone);
-    const toolList = (route?.permission ?? this.config.channels.web.permission ?? p.permission) === "off"
+    const available = (route?.permission ?? this.config.channels.web.permission ?? p.permission) === "off"
       ? [] : this.services.tools?.list?.() ?? [];
+    const names = route?.allowedTools;
+    const toolList = names ? available.filter((tool: any) => names.includes(tool.function.name)) : available;
     const reference = this.historyFormat(p, toolList, legacy, selected);
     const entries = historyEntries(selected, reference);
     const facts = policy.include_facts ? [...new Set<string>(await this.services.memory.readFacts())].slice(-(this.config.memory.facts_max_lines ?? 100)) : [];
@@ -463,7 +466,7 @@ export class Sessions {
     };
   }
   captureRoute(id: string, route?: ChannelRoute): ChannelRoute {
-    const initial = route ?? { ...this.config.channels.web, channel: "web", account: "local", peer: id };
+    const initial = route ?? { ...this.config.channels.web, allowedTools: undefined, channel: "web", account: "local", peer: id };
     return { ...initial, origin: initial.origin ? { ...initial.origin } : undefined,
       senderProfile: initial.sender ? normalizeSenderProfile(initial.senderProfile) : undefined,
       receivedAt: initial.receivedAt ?? new Date().toISOString(), timezone: initial.timezone ?? timezone(this.config.timezone),
@@ -474,11 +477,15 @@ export class Sessions {
     if (this.memoryMaintenance || this.blockedSessions.has(id)) return Promise.reject(Error("会话或记忆正在维护，请稍后重试"));
     return this.operation(signal, actual => this.queue.submit(id, actual, run, policy));
   }
+  /** Only an active tool invocation may carry its channel's acknowledgement across RPC. */
+  confirmToolReply(adapter: AbortSignal, receipt: ChannelToolReply) {
+    return this.toolCallers.current()?.confirmReply?.(adapter, receipt) ?? false;
+  }
   /** Internal channel entry: reserve one slot through generation and delivery.
    * Direct sends use the transport queue, so a tool can await its own receipt. */
-  dispatchIncoming<T>(id: string, route: ChannelRoute, run: (generate: (text: string) => Promise<string>, turn: ToolTurn) => Promise<T>, input?: TurnInput): Promise<T> {
+  dispatchIncoming<T>(id: string, route: ChannelRoute, run: (generate: (text: string) => Promise<string>, turn: ToolTurn) => Promise<T>, input?: TurnInput, replyAdapter?: AbortSignal): Promise<T> {
     const captured = this.captureRoute(id, route);
-    const turn: ToolTurn = { transient: false };
+    const turn: ToolTurn = { transient: false, replyAdapter };
     const generate = (text: string, signal = captured.signal!) =>
       this.runChat(id, text, () => {}, signal, undefined, captured.persona, captured, false, turn, input);
     const progress = captured.progress;
@@ -726,7 +733,9 @@ export class Sessions {
       const budget = cfg.budget_tokens ?? 6000;
       // Pin registrations for this execution; reload must never substitute another handler.
       const toolScope = isolated ? tools.openIsolatedContext(id, isolated.tools!.filter(name => !task?.excludeTools.includes(name)))
-        : task ? tools.openTaskContext(id, task.excludeTools) : undefined;
+        : task ? tools.openTaskContext(id, task.excludeTools)
+        : route?.allowedTools !== undefined ? tools.openChannelContext(id, session.permission === "off" ? [] : route.allowedTools, session.permission)
+        : undefined;
       if (toolScope) {
         session.contextScopeId = toolScopeId = toolScope.id;
         session.allowedTools = Object.freeze([...toolScope.entries.keys()]);
@@ -829,7 +838,8 @@ export class Sessions {
           } else if (!transient && typeof tailId === "string" && (inputTokens > requestBudget ||
               !waitingForDiaryHistory(shortRows, diary.lastHistoryId, limit.tokens))) {
             const start = () => this.diaries.start(id, { scope, persona: p.id, connection: diaryConnection(p.provider),
-              tail: tailId, phase: "ready", includeTools: session.permission !== "off", timezone: zone });
+              tail: tailId, phase: "ready", includeTools: session.permission !== "off", timezone: zone,
+              ...(route?.allowedTools !== undefined && { allowedTools: session.allowedTools }) });
             // Only an already-full request needs space before it can obtain a measurement.
             // Otherwise wait for the ordinary first model call before incurring a diary charge.
             if (inputTokens > requestBudget) start();
@@ -1001,9 +1011,9 @@ export class Sessions {
         diagnostics?.event("context.change", { operation: "refresh", source: "clock", after: requestTime, round: turn.round });
         const showReasoning = !transient && !turn.transient && !isolated && !channelPictures.length;
         // Only count references surviving the budget checks. Later requests can still
-        // depend on them, even after eviction. Protect send() without a preview too.
+        // depend on them, even after eviction. Protect both final reasoning and tool transcripts.
         const progress = route?.progress;
-        if (!finalOnly && (progress || route?.includeFinalReasoning) && (reference || !showReasoning)) {
+        if (!finalOnly && (progress || route?.includeFinalReasoning || turn.replyAdapter) && (reference || !showReasoning)) {
           finalOnly = true;
           if (progress?.withStatus) progress.push({ type: "preview", mode: "final_only", round: round + 1 });
         }
@@ -1150,6 +1160,13 @@ export class Sessions {
         // Protect the entire batch before any call can log parameters or fail.
         if (reply.toolCalls.some((call: any) => (!allowed || offeredNames.has(call.name)) &&
             (registrations?.get(call.name)?.transientResult || (!allowed && tools.entries?.get(call.name)?.transientResult)))) turn.transient = true;
+        const delivery: { id?: string; text?: string } = {};
+        // Admission stays open through the tool and its audit write, even when the write fails.
+        const adoptDelivery = () => {
+          if (!delivery.id || signal.aborted || turn.replyAdapter?.aborted || (input && !input.tryFinish())) return false;
+          turn.toolDeliveryId = delivery.id;
+          return true;
+        };
         const attachments = [];
         let superseded = false;
         for (const [index, call] of reply.toolCalls.entries()) {
@@ -1160,7 +1177,7 @@ export class Sessions {
           const known = progress && offeredNames.has(call.name);
           const step = progress && { type: "tool" as const, round: round + 1, stepId: `${round + 1}-${index + 1}`,
             name: known ? call.name : "[未注册工具]", ...(known && toolOrigin?.action && { label: toolOrigin.action }) };
-          let result;
+          let result, rejection: string | undefined;
           superseded ||= input?.hasPending() ?? false;
           const factWrite = FACT_WRITE_TOOLS.has(call.name);
           // Also guard calls already in this batch or returned despite the narrower tool list.
@@ -1178,12 +1195,20 @@ export class Sessions {
             await execution?.write("tool_skipped", { round: turn.round, ...(!turn.transient && { tool_call_id: call.id }),
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, reason: result.reason });
           } else try {
-            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || changedTool(call.name)))
-              throw Error("工具不在本次隔离任务允许的范围内，或已被停用/重载");
+            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || changedTool(call.name))) {
+              rejection = session.permission === "off" ? "permission_deny"
+                : route?.allowedTools !== undefined && !route.allowedTools.includes(call.name) ? "channel_scope"
+                : allowed.has(call.name) && changedTool(call.name) ? "tool_changed"
+                : route?.allowedTools !== undefined ? "tool_unavailable" : "task_scope";
+              throw Error(route?.allowedTools !== undefined ? "工具不在本次渠道允许的范围内，或已被停用/重载"
+                : "工具不在本次隔离任务允许的范围内，或已被停用/重载");
+            }
             // A removed tool still follows the ordinary "missing tool" path,
             // including its failed tool/called event. Never hand off to a replacement.
-            if (changedTool(call.name) && tools.entries.has(call.name))
+            if (changedTool(call.name) && tools.entries.has(call.name)) {
+              rejection = "tool_changed";
               throw Error("工具注册已变更，本次未执行。请勿在本轮重试此工具。");
+            }
             if (route?.describeImages) executedToolIds.add(call.id);
             const toolSession = factWrite || call.name === "recall_memory"
               ? { ...session, [memoryTurn]: memorySnapshot } : session;
@@ -1193,7 +1218,16 @@ export class Sessions {
               mediaSignals.length ? { ...toolSession, signal: toolSignal } : toolSession,
               call.id,
               turn,
-            ));
+            ), !turn.replyAdapter || reply.toolCalls.length !== 1 ? undefined : (adapter, receipt) => {
+              // A registration's lifetime signal is unique, even across reloading the same account.
+              // Never accept model output, an unrelated send, or a delayed callback as confirmation.
+              if (adapter !== turn.replyAdapter || adapter.aborted || toolSignal.aborted || input?.hasPending() ||
+                  receipt.sessionId !== id || receipt.peer !== source.peer || receipt.toolName !== call.name || delivery.id)
+                return false;
+              delivery.id = receipt.deliveryId;
+              delivery.text = receipt.historyText;
+              return true;
+            });
             result = await (channelPictures.length ? withPrivateChannelImages(runTool, channelPictures.flatMap(row => row.images)) : runTool());
           } catch (error: any) {
             if (channelPictures.length && echoesPictures(String(error?.message ?? error)))
@@ -1201,7 +1235,8 @@ export class Sessions {
             result = { ok: false, result: turn.transient ? "临时调用参数或执行失败；原始错误不保存" : error.message };
             diagnostics?.event("tool.end", { tool_call_id: call.id, name: call.name, arguments: call.arguments,
               status: "rejected", error });
-            await execution?.write("tool_rejected", { round: turn.round,
+            await execution?.write("tool_rejected", { round: turn.round, failure: rejection ?? "tool_rejected",
+              plugin: toolOrigin?.plugin ?? (!turn.transient ? tools.entries?.get(call.name)?.origin?.plugin : undefined),
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, error: result.result,
               ...(turn.transient ? {} : { arguments: call.arguments }) });
           }
@@ -1216,20 +1251,27 @@ export class Sessions {
             stripClaudeThinkingBlocks(messages);
           }
           const media = tools.multimodal?.(result);
+          if (!result.ok || media) delivery.id = undefined;
           const storedResult = tools.stored?.(result) ?? (turn.transient ? { ok: result.ok, result: null, transient: true } : result);
           if (channelPictures.length && (echoesPictures(JSON.stringify(storedResult)) ||
             (!media && storedResult !== result && echoesPictures(JSON.stringify(result)))))
             throw Error("工具返回了原始图片数据，已停止本轮");
-          await memory.appendEvent({
-            type: "tool",
-            ...source,
-            origin: toolOrigin ?? { action: "工具调用" },
-            session: id,
-            name: turn.transient && !toolOrigin ? "[未注册工具]" : call.name,
-            ...(turn.transient ? {} : { args: call.arguments }),
-            ...storedResult,
-            ...context,
-          });
+          try {
+            await memory.appendEvent({
+              type: "tool",
+              ...source,
+              origin: toolOrigin ?? { action: "工具调用" },
+              session: id,
+              name: turn.transient && !toolOrigin ? "[未注册工具]" : call.name,
+              ...(turn.transient ? {} : { args: call.arguments }),
+              ...storedResult,
+              ...context,
+            });
+          } catch (error) {
+            // Preserve an eligible platform acknowledgement for the channel's sent-with-warning path.
+            adoptDelivery();
+            throw error;
+          }
           if (media) {
             mediaSignals.push(media.signal);
             // Preserve actual receipts above, but never continue with stopped/expired media.
@@ -1247,6 +1289,12 @@ export class Sessions {
             content: JSON.stringify(media ? { ok: true, result: "临时内容块见本批工具结果后的附件；仅供当前轮读取" } : result),
           });
           diagnostics?.event("context.change", { operation: "append", source: "tool_result", after: messages.at(-1) });
+        }
+        if (adoptDelivery()) {
+          final = !turn.transient && !finalOnly && delivery.text
+            ? delivery.text : "[已通过渠道工具回复]";
+          await execution?.write("tool_reply_delivered", { round: turn.round });
+          break;
         }
         messages.push(...attachments);
         if (attachments.length && diagnostics?.enabled) {
@@ -1267,10 +1315,12 @@ export class Sessions {
       await memory.appendEvent({
         type: "message",
         ...source,
-        origin: { ...source.origin, action: "生成回复" },
+        origin: { ...source.origin, action: turn.toolDeliveryId ? "工具已送达回复" : "生成回复" },
         session: id,
         id: assistantId,
         role: "assistant",
+        // Link only a persisted plugin conversation. Transient calls have no stored input.
+        ...(channelId === "plugin" && !transient ? { plugin_input_id: userEventId } : {}),
         // User-facing conversation is primary history. Technical plugin runs retain their opt-in privacy.
         text: transient && turn.transient ? TRANSIENT_REPLY : final,
         ...(originalProtocolReply === undefined ? {} : { tool_protocol_original: originalProtocolReply }),

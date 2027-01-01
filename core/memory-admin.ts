@@ -46,6 +46,7 @@ import { legacyToolPreviews, MemoryEngine, validateMemoryState } from "./memory-
 import { diaryContext, type DiaryContext, type DiaryEntry } from "./memory-diary.ts";
 import { contextPolicy, matchingHistory, memoryWindow } from "./session-context.ts";
 import { persona } from "./persona.ts";
+import { messageSearch } from "./memory-message-search.ts";
 
 type SessionState = {
   root: string;
@@ -684,6 +685,68 @@ export class MemoryAdmin {
       return this.readFacts();
     });
   }
+  searchMessages(input: unknown, signal?: AbortSignal) {
+    return this.scanMessages(input, false, signal);
+  }
+  messageContext(input: unknown, signal?: AbortSignal) {
+    return this.scanMessages(input, true, signal);
+  }
+  private async scanMessages(input: any, context: boolean, signal?: AbortSignal) {
+    const reader = messageSearch(input, context, signal);
+    const requested = !context && (input.id === undefined || input.id === "") ? undefined : identifier(input.id);
+    const busy = () => new MemoryAdminError("会话或记忆已变化，请重新搜索", 409);
+    const check = (id?: string) => {
+      signal?.throwIfAborted();
+      if (this.sessions.memoryMaintenance || (id && this.sessions.blockedSessions?.has(id))) throw busy();
+    };
+    // Snapshot boundaries share the write queue, not the potentially long archive scan.
+    const snapshot = () => this.memory.serial(async () => {
+      check(requested);
+      await this.ensureRoots();
+      const { index } = await this.sessionIndex();
+      return { index, identity: await directoryIdentity(this.root) };
+    });
+    const start = await snapshot();
+    const dir = join(this.root, "sessions");
+    await directoryChain(dir);
+    const ids = new Set<string>();
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const id = entry.isDirectory() ? entry.name : entry.name.match(/^([a-zA-Z0-9_-]{1,100})\.jsonl$/)?.[1];
+      if (!id || !/^[a-zA-Z0-9_-]{1,100}$/.test(id) || (requested && requested !== id)) continue;
+      if (!indexSessionMeta(start.index, id)?.deleted) ids.add(id);
+    }
+    if (requested && !ids.has(requested))
+      throw new MemoryAdminError("会话不存在或已删除", 404);
+    for (const id of [...ids].sort()) {
+      check(id);
+      const paths = await this.memory.episodePaths(id);
+      if (!paths.length) continue;
+      const files = [];
+      for (const path of paths) files.push(await this.file(relative(this.root, path).split(sep).join("/")));
+      const events = new Map<string, any>();
+      try {
+        const file = await this.file("sessions/" + id + "/knowledge/state.json");
+        const state = JSON.parse((await boundedRead(file, MAX_STATE_BYTES)).toString("utf8"));
+        validateMemoryState(state);
+        for (const event of state.records)
+          if (event.kind === "event-state" && (event.context_excluded || event.tool_protocol_projection))
+            events.set(event.id, event);
+      } catch (error: any) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      const name = indexSessionMeta(start.index, id)?.name;
+      await reader.scan(id, typeof name === "string" ? name.slice(0, 200) : null, files, events);
+    }
+    const end = await snapshot();
+    check(requested);
+    if (end.identity !== start.identity) throw busy();
+    for (const id of ids) {
+      check(id);
+      if (indexSessionMeta(end.index, id)?.deleted) throw busy();
+    }
+    return reader.result();
+  }
+
   private archiveCache: ArchiveCache = new Map();
   private async sessionRows(id: string, offset = 0, limit = 0, query = "") {
     identifier(id);

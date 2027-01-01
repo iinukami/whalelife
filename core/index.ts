@@ -14,6 +14,7 @@ import { Tools } from "./tools.ts";
 import { RegisteredToolOrder } from "./tool-order.ts";
 import { approval } from "./permission.ts";
 import { Runtime } from "./runtime.ts";
+import { defaultScanConcurrency, validScanConcurrency } from "./plugin-process.ts";
 import { recoverPendingPluginReplacements } from "./official-package-files.ts";
 import { recoverPluginRemovals } from "./plugin-removal-files.ts";
 import { recoverUpdateDependencies } from "./package-update-journal.ts";
@@ -151,7 +152,12 @@ async function initialize(
   tools.diagnostics = diagnostics;
   const toolOrder = await RegisteredToolOrder.open(resolve(root, "config/tool-order.json"), logger);
   const RuntimeClass = trial ? TrialRuntime : Runtime;
-  const runtime = new RuntimeClass(root, logger, config.plugin_runtime);
+  let runtimeOptions = config.plugin_runtime;
+  if (runtimeOptions?.scanConcurrency !== undefined && !validScanConcurrency(runtimeOptions.scanConcurrency)) {
+    logger.warn("plugin_runtime.scanConcurrency 无效，本次按 1 串行加载，请在插件管理中修正");
+    runtimeOptions = { ...runtimeOptions, scanConcurrency: defaultScanConcurrency };
+  }
+  const runtime = new RuntimeClass(root, logger, runtimeOptions);
   // Recovery consumes plugin journals outside the host snapshot. Only the active host may do it.
   if (!trial) {
     const recovered = await recoverPendingPluginReplacements(root).catch(error => {

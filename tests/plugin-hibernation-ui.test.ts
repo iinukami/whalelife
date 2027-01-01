@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 const { renderPlugins } = await import(new URL("../core/ui/views.js", import.meta.url).href);
+const { api } = await import(new URL("../core/ui/api.js", import.meta.url).href);
 const { bindPluginHibernation } = await import(new URL("../core/ui/plugin-hibernation.js", import.meta.url).href);
 
 function fixture() {
@@ -31,6 +32,7 @@ function fixture() {
   const options = { disabled: false };
   const dialog = { body: "", submit: async (_form: FormData) => {} };
   const app = {
+    savePluginSettings: api,
     state: { status },
     content: {
       button,

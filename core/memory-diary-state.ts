@@ -19,6 +19,8 @@ export type DiaryJob = {
   waitDay?: string;
   maxInputTokens?: number;
   includeTools?: boolean;
+  /** Reproduce the triggering turn's tool definitions when measuring context after a yield. */
+  allowedTools?: readonly string[];
   timezone?: string;
 };
 export type DiaryEntry = {
@@ -93,6 +95,8 @@ export function validateDiaryState(state: any) {
         typeof job.connection !== "string" || !/^[a-f0-9]{64}$/.test(job.connection) ||
         !safe(job.tail) || !["ready", "sending", "budget"].includes(job.phase) ||
         (job.includeTools !== undefined && typeof job.includeTools !== "boolean") ||
+        (job.allowedTools !== undefined && (!Array.isArray(job.allowedTools) || job.allowedTools.length > 128 ||
+          job.allowedTools.some((name: unknown) => typeof name !== "string" || !name || name.length > 128))) ||
         (job.timezone !== undefined && (typeof job.timezone !== "string" || job.timezone.length > 100)) ||
         (job.phase === "budget" && (typeof job.waitDay !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(job.waitDay))) ||
         (job.maxInputTokens !== undefined && (!Number.isSafeInteger(job.maxInputTokens) || job.maxInputTokens <= 0)))

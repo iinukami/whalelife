@@ -3,12 +3,12 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import type { Diagnostics } from "./diagnostics.ts";
-import { decision } from "./permission.ts";
+import { decision, type Permission } from "./permission.ts";
 import type { Logger } from "./logger.ts";
 import { randomUUID, createHash } from "node:crypto";
 import { pluginOrigin } from "./provenance.ts";
 import { receiptSnapshot, type ToolTurn } from "./tool-retention.ts";
-import { runToolHandler } from "./tool-caller.ts";
+import { currentToolCall, runToolHandler } from "./tool-caller.ts";
 import { toolContentSnapshot, ToolContentError } from "./tool-content.ts";
 import type { ToolContentPart } from "./plugin-api.ts";
 import type { ExecutionArchive } from "./execution-archive.ts";
@@ -23,7 +23,8 @@ export class Tools {
   diagnostics?: Diagnostics;
   private persisted = new WeakMap<object, { ok: boolean; result: unknown; transient: true }>();
   private media = new WeakMap<object, { content: ToolContentPart[]; signal: AbortSignal }>();
-  private isolatedContexts = new Map<string, { sessionId: string; entries: Map<string, any> }>();
+  private isolatedContexts = new Map<string, { sessionId: string; entries: Map<string, any>; channelPermission?: Permission }>();
+  private channelCalls = new Map<string, string>();
   constructor(logger: Logger, overrides: any = {}) {
     this.logger = logger;
     this.overrides = { remember_fact: "full", ...overrides };
@@ -90,8 +91,16 @@ export class Tools {
     this.isolatedContexts.set(id, { sessionId, entries });
     return { id, entries };
   }
+  openChannelContext(sessionId: string, names: readonly string[], channelPermission: Permission) {
+    const allowed = new Set(names);
+    const entries = new Map([...this.entries].filter(([name]) => allowed.has(name)));
+    const id = randomUUID();
+    this.isolatedContexts.set(id, { sessionId, entries, channelPermission });
+    return { id, entries };
+  }
   private withinContext(session: any, tool: any) {
-    if (session.contextScope !== "isolated" && session.contextScope !== "task") return true;
+    if (session.contextScopeId === undefined && session.allowedTools === undefined &&
+        session.contextScope !== "isolated" && session.contextScope !== "task") return true;
     const scope = this.isolatedContexts.get(session.contextScopeId);
     return !!tool && !!scope && scope.sessionId === session.id && scope.entries.get(tool.name) === tool;
   }
@@ -120,6 +129,16 @@ export class Tools {
     });
   }
   private async invoke(name: string, args: any, session: any, callId: string, turn: ToolTurn) {
+    // The host's current invocation crosses RPC. A delegate that rebuilds ToolSession
+    // must not drop the channel ceiling or substitute a more permissive handle.
+    const caller = currentToolCall();
+    const inherited = caller && this.channelCalls.get(caller);
+    if (inherited) session = { ...session, contextScopeId: inherited };
+    const channel = this.isolatedContexts.get(session.contextScopeId);
+    if (channel?.channelPermission) {
+      const permission = session.permission === "full" ? channel.channelPermission : session.permission;
+      session = { ...session, permission, allowedTools: Object.freeze([...channel.entries.keys()]) };
+    }
     const tool = this.entries.get(name);
     const withinScope = this.withinContext(session, tool);
     if ((withinScope && tool?.transientResult) || session.transientContext) turn.transient = true;
@@ -129,7 +148,7 @@ export class Tools {
       kind: "direct_tool", tool: storedName, origin: tool?.origin,
     }) : undefined);
     const call = createHash("sha256").update(String(callId)).digest("hex").slice(0, 24);
-    let verdict: string | undefined;
+    let verdict: string | undefined, diagnosis: string | undefined;
     let argumentsDigest: string | undefined;
     try { argumentsDigest = createHash("sha256").update(JSON.stringify(args) ?? "undefined").digest("hex"); } catch { /* Diagnostic hashing must not change tool semantics. */ }
     await execution?.write("tool_start", { round: turn.round, call, tool: storedName, origin: tool?.origin,
@@ -146,8 +165,8 @@ export class Tools {
         elapsed_ms: Date.now() - started, transient: turn.transient, permission: verdict,
         // Archive reads never copy another archive into this one. Transient contracts still exclude raw content.
         result: tool?.archiveRead ? "按需读取，内容不重复存档" : stored.result,
-        ...(!ok ? { error: result, failure: session.signal?.aborted || tool?.signal.aborted ? "cancelled"
-          : !tool ? "tool_unavailable" : verdict && verdict !== "allow" ? "permission_" + verdict : "tool_failed" } : {}),
+        ...(!ok ? { plugin: tool?.origin?.plugin, diagnosis, failure: session.signal?.aborted || tool?.signal.aborted ? "cancelled"
+          : !tool ? "tool_unavailable" : verdict && verdict !== "allow" ? "permission_" + verdict : "tool_failed", error: result } : {}),
         note: "ok仅表示工具执行状态，业务是否成功以实际回执为准",
       });
       if (!turn.execution) await execution?.end(ok ? "completed" : session.signal?.aborted || tool?.signal.aborted ? "cancelled" : "failed");
@@ -168,8 +187,10 @@ export class Tools {
       return returned;
     };
     try {
-      if (!withinScope)
-        throw Error("工具不在本次隔离任务允许的范围内");
+      if (!withinScope) {
+        diagnosis = channel?.channelPermission ? "channel_scope" : "task_scope";
+        throw Error(channel?.channelPermission ? "工具不在本次渠道允许的范围内" : "工具不在本次隔离任务允许的范围内");
+      }
       if (!tool) throw Error("工具不存在");
       const signal = AbortSignal.any([tool.signal, ...(session.signal ? [session.signal] : [])]);
       signal.throwIfAborted();
@@ -192,8 +213,15 @@ export class Tools {
       signal.throwIfAborted();
       // Archival writes above can yield while the task completes. Do not start a late delegate.
       if (!this.withinContext(session, tool)) throw Error("隔离任务已结束或工具范围已失效");
-      const result = await runToolHandler(() =>
-        tool.run(args, { ...session, signal, ...(turn.transient ? { transientContext: true } : {}) }));
+      const track = caller && !inherited && channel?.channelPermission;
+      if (track) this.channelCalls.set(caller, session.contextScopeId);
+      let result;
+      try {
+        result = await runToolHandler(() =>
+          tool.run(args, { ...session, signal, ...(turn.transient ? { transientContext: true } : {}) }));
+      } finally {
+        if (track) this.channelCalls.delete(caller);
+      }
       // Cancellation cannot undo a completed external operation or replace its true result.
       if (tool.transientResult) {
         if (!result || typeof result !== "object" || !Object.hasOwn(result, "content") || !Object.hasOwn(result, "receipt"))
@@ -211,6 +239,15 @@ export class Tools {
     } catch (error: any) {
       if (echoesPrivateChannelImage(error?.message ?? error)) error = Error("工具处理渠道图片失败，原始错误不保存");
       this.diagnostics?.event("tool.error", { tool_call_id: callId, name, error });
+      // Keep transient messages private. Only the category reaches the archive.
+      if (!diagnosis && tool) {
+        try {
+          if (error instanceof Error && (error.name === "TimeoutError" || (error as NodeJS.ErrnoException).code === "ETIMEDOUT" ||
+              error.message === "插件调用超时，已切割该插件" || error.message === "插件接口等待超时"))
+            diagnosis = "timeout";
+          else if (tool.signal.aborted && !session.signal?.aborted) diagnosis = "tool_stopped";
+        } catch { /* A plugin error may have throwing accessors. Diagnostics must not affect the result. */ }
+      }
       const message = error instanceof ToolContentError ? error.message : turn.transient ? "临时工具调用失败，未保存原始错误；外部动作结果请通过插件回执核对，不要自动重试。" : error?.message ?? String(error);
       this.logger.error("工具调用失败", { name: storedName, error: turn.transient ? message : error });
       return report(false, message);

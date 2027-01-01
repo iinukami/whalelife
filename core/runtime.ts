@@ -83,6 +83,8 @@ export class Runtime {
   readonly packageRecoveryBlocks = new Map<string, string>();
   events: PluginEvents;
   private actions: Promise<unknown> = Promise.resolve();
+  // Parallel apply() may finish out of order. Order global registrations by top-level directory.
+  private scanTurns?: Map<string, Promise<void>>;
   private readonly loadingPaths = new Map<string, Promise<any>>();
   private readonly configWrites = new Map<string, ConfigWrites>();
   private closing = false;
@@ -216,6 +218,11 @@ export class Runtime {
   setPluginCallTimeouts(callTimeouts: Record<string, number>) {
     this.processOptions = pluginRuntimeOptions({ ...this.processOptions, callTimeouts: { ...callTimeouts } });
   }
+  /** 顶层插件的加载并发（下一次 scan 起生效；默认 1）。 */
+  setScanConcurrency(concurrency: number) {
+    this.processOptions = pluginRuntimeOptions({ ...this.processOptions, scanConcurrency: concurrency });
+  }
+  get scanConcurrency() { return this.processOptions.scanConcurrency ?? 1; }
   /** 各插件进程当前实际使用的调用时长（毫秒）：只在活动中的扩展插件上存在。 */
   activeCallTimeouts(): Record<string, number> {
     const result: Record<string, number> = {};
@@ -259,10 +266,40 @@ export class Runtime {
     return this.serial(async () => {
       const root = join(this.root, "plugins");
       await mkdir(root, { recursive: true });
-      for (const dir of await readdir(root, { withFileTypes: true })) {
-        if (dir.isDirectory()) await this.scanDirectory(dir.name, join(root, dir.name));
+      const dirs = (await readdir(root, { withFileTypes: true })).filter((dir) => dir.isDirectory());
+      // Independent plugins still run in parallel. A failed directory must
+      // release its turn without retrying anyone's initialization.
+      const scanConcurrency = Math.max(1, Math.min(this.processOptions.scanConcurrency ?? 1, dirs.length || 1));
+      if (scanConcurrency <= 1) {
+        for (const dir of dirs) await this.scanDirectory(dir.name, join(root, dir.name));
+      } else {
+        let next = 0;
+        let failure: { error: unknown } | undefined;
+        const turns = this.scanTurns = new Map<string, Promise<void>>();
+        let preceding = Promise.resolve();
+        await Promise.all(Array.from({ length: scanConcurrency }, async () => {
+          try {
+            while (!failure && next < dirs.length) {
+              const dir = dirs[next++];
+              let release!: () => void;
+              const done = new Promise<void>(resolve => { release = resolve; });
+              turns.set(dir.name, preceding);
+              void preceding.then(() => { turns.delete(dir.name); });
+              preceding = Promise.all([preceding, done]).then(() => {});
+              try {
+                await this.scanDirectory(dir.name, join(root, dir.name));
+              } finally {
+                release();
+              }
+            }
+          } catch (error) {
+            // 停止取件，等其他在途目录退出后再让 serial 释放管理队列。
+            failure ??= { error };
+          }
+        })).finally(() => { this.scanTurns = undefined; });
+        if (failure) throw failure.error;
       }
-      await this.resumeBlocked();
+      await this.resumeBlocked(scanConcurrency > 1 ? new Map(dirs.map((dir, i) => [dir.name, i])) : undefined);
     });
   }
   private serial<T>(task: () => Promise<T>, preparing = false): Promise<T> {
@@ -365,7 +402,11 @@ export class Runtime {
       if (at.local?.has(name)) return at.local.get(name);
       at = at.parent;
     }
-    return this.services.get(name)?.value;
+    // 同一插件树仍可读取自己和父级的服务。跨树依赖要等提供者完成启动，
+    // 否则 apply 在 provide 之后失败会留下已启动的消费者。
+    const service = this.services.get(name);
+    if (this.scanTurns && service && this.loadingPaths.has(service.owner)) return undefined;
+    return service?.value;
   }
   private async children(record: any) {
     let dirs;
@@ -377,11 +418,14 @@ export class Runtime {
       if (this.records.get(id)?.parent !== record) await this.scanDirectory(id, join(record.dir, "sub", child.name));
     }
   }
-  async resumeBlocked() {
+  async resumeBlocked(scanOrder?: ReadonlyMap<string, number>) {
+    const rank = (id: string) => scanOrder?.get(id.split("/")[0]) ?? -1;
     let progress = true;
     while (progress) {
       progress = false;
-      for (const record of [...this.records.values()]) {
+      const records = [...this.records.values()];
+      if (scanOrder) records.sort((a, b) => rank(a.id) - rank(b.id));
+      for (const record of records) {
         if (record.status !== "blocked" || !record.dir || !this.pluginState.enabled(record.id)) continue;
         const parent = record.parent ? this.records.get(record.parent.id) : undefined;
         if (parent && parent.status !== "active") continue;
@@ -428,6 +472,10 @@ export class Runtime {
       manifest = parse(await readFile(join(dir, "plugin.yaml"), "utf8"));
       this.validateManifest(manifest, dir, id);
       const enabled = this.pluginState.enabled(id);
+      // ctx.plugin() exposes the child's initial status to its parent. Wait for
+      // earlier trees only, never the parent itself or a later provider.
+      if (enabled && this.scanTurns && manifest.depends?.some((name: string) =>
+        this.lookup({ parent }, name) === undefined)) await this.scanTurns.get(parts[0]);
       const missing = (manifest.depends ?? []).filter((name: string) => this.lookup({ parent }, name) === undefined);
       const blocked = parts.length > 1 && (parent?.controller?.signal.aborted || !["active", "loading"].includes(parent?.status))
         ? "父插件未启用：" + parts.slice(0, -1).join("/")
@@ -470,6 +518,7 @@ export class Runtime {
   ) {
     if (this.closing) throw Error("核心正在关闭");
     if (this.records.get(id)?.status === "active") return this.records.get(id);
+    const tree = id.split("/")[0];
     const { callTimeouts, ...options } = this.processOptions;
     const callTimeoutMs = Object.hasOwn(callTimeouts, id) ? callTimeouts[id] : options.callTimeoutMs;
     const record: any = {
@@ -486,14 +535,6 @@ export class Runtime {
       pending: [],
     };
     this.records.set(id, record);
-    const lookup = (name: string) => {
-      let at = record;
-      while (at) {
-        if (at.local.has(name)) return at.local.get(name);
-        at = at.parent;
-      }
-      return this.services.get(name)?.value;
-    };
     const fail = (error: any) => {
       record.status = record.missingDependencies.size ? "blocked" : "failed";
       record.error = error?.message ?? String(error);
@@ -508,6 +549,13 @@ export class Runtime {
       record.controller = controller;
       controller.signal.addEventListener("abort", () => this.optionalServices.refresh(), { once: true });
       const alive = () => controller.signal.throwIfAborted();
+      // Keep the worker's synchronous API: conflicts must throw at the call
+      // site, before the plugin acts on success or chooses a fallback. Only
+      // this worker waits, until earlier trees have finished or cleaned up.
+      const registerInOrder = (install: () => unknown, local = false) => {
+        const turn = isolated && !local && this.scanTurns?.get(tree);
+        return turn ? record.execution.afterScanTurn(turn, controller.signal, install) : install();
+      };
       const log = Object.freeze(Object.fromEntries(["log", "debug", "info", "warn", "error"].map((name) => [name, (...args: any[]) => (this.logger as any)[name](...args)])));
       native.effect(() => () => controller.abort(Error("插件已停用")));
       let pluginMemory: any;
@@ -522,7 +570,7 @@ export class Runtime {
         // 同一个服务既能查列表、也能注册长期回调（上下文提供器、人格转换器、渠道账号、游戏大厅），
         // 睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开、不按方法名推断。
         if (!["web", "tools", "logger"].includes(name) && !hibernationQueries[name]) pin("使用其他服务或依赖");
-        const value = lookup(name);
+        const value = this.lookup(record, name);
         if (value === undefined && strict) {
           record.missingDependencies.add(name);
           throw Error("依赖缺失：" + name);
@@ -571,14 +619,14 @@ export class Runtime {
               return sleep ? sleep.api(path, handler, install) : install(handler);
             },
           };
-          const register = (mode: string) => (tool: any) => {
+          const register = (mode: string) => (tool: any) => registerInOrder(() => {
             alive();
             const install = (input: any) => {
               const dispose = value[mode]({ ...input, owner: id, hostBuiltin: false }, controller.signal);
               return native.effect(() => dispose);
             };
             return sleep ? sleep.tool(mode, tool, install) : install(tool);
-          };
+          });
           if (name === "tools") facade = {
             register: register("register"),
             registerTransient: register("registerTransient"),
@@ -757,7 +805,7 @@ export class Runtime {
         apiVersion: PLUGIN_API_VERSION,
         signal: controller.signal,
         config,
-        provide: (name: string, value: any) => {
+        provide: (name: string, value: any) => registerInOrder(() => {
           alive();
           pin("提供服务");
           if (record.local.has(name) || (!parent && this.services.has(name)))
@@ -772,7 +820,7 @@ export class Runtime {
             this.optionalServices.refresh();
           });
           this.optionalServices.refresh();
-        },
+        }, !!parent),
         effect: (fn: any) => { alive(); return native.effect(fn); },
         on: (event: string, fn: any) => {
           alive();
@@ -832,7 +880,8 @@ export class Runtime {
           // keep the original rejection for the caller and the startup wait.
           void task.catch(() => {});
           if (record.status === "loading") record.pending.push(task);
-          return task;
+          // A child may be waiting for a dependency in an earlier tree.
+          return registerInOrder(() => task);
         },
       };
       const market = this.marketplace;

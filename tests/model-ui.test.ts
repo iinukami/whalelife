@@ -777,17 +777,160 @@ test("the repair dialog escapes legacy names and backend diagnostic text", () =>
 
 async function settingsController(app: any, api: (path: string, next?: any) => Promise<unknown>) {
   const { renderOverviewSummary, syncBindingEditors } = await import(new URL("../core/ui/views.js", import.meta.url).href);
+  const { bindPluginHibernation } = await import(new URL("../core/ui/plugin-hibernation.js", import.meta.url).href);
   const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
   const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
   const notices: string[] = [];
   const prototype = runInNewContext(controller + "\nConsoleApp.prototype", {
-    api, renderOverviewSummary, syncBindingEditors, $: () => ({ open: false }), refreshBindingSession: (ui: any) => ui.refreshSessionList(),
+    api, renderOverviewSummary, syncBindingEditors, bindPluginHibernation,
+    $: () => ({ open: false }), refreshBindingSession: (ui: any) => ui.refreshSessionList(),
   });
   Object.setPrototypeOf(app, prototype);
   app.authenticated = true;
   app.toast = (message: string) => notices.push(message);
   return notices;
 }
+
+const pluginSettings: [string, object][] = [
+  ["/api/plugin-runtime", { scanConcurrency: 3 }],
+  ["/api/plugin-runtime", { callTimeoutMs: 410000 }],
+  ["/api/plugin-runtime", { overrides: { sample: 4300 }, reload: true }],
+  ["/api/plugin-hibernation", { enabled: true, idleMinutes: 5 }],
+];
+for (const [path, patch] of pluginSettings) test(`本窗口保存插件设置 ${Object.keys(patch)[0]} 后首次保存模型沿用新版本，保留草稿`, async () => {
+  const app = appFor(fixture(), "chat"), before = app.state.config;
+  const posts: any[] = [];
+  await settingsController(app, async (url, input) => {
+    if (url === "/api/status") return {};
+    posts.push([url, input]);
+    if (url === path) return { ...patch, revision: "plugin-saved" };
+    return { ...input, revision: "model-saved" };
+  });
+  await withFormData(async () => {
+    const { form, draft } = formHarness(app);
+    form.values.set("providerName", "海鸥");
+    form.values.set("api_key", "synthetic-key");
+    form.oninput();
+    app.state.page = "plugins";
+    const persona = { configRevision: before.revision, revision: "prompt-v1", prompt: "未保存正文" };
+    app.state.personaDrafts = { bird: persona, new: { configRevision: "stale" } };
+    app.state.personaLoading = { id: "fox", configRevision: before.revision };
+    const input = { revision: before.revision, ...patch };
+    await app.savePluginSettings(path, input);
+    assert.deepEqual(posts.slice(), [[path, input]]);
+    assert.equal(before.revision, "revision-one");
+    assert.equal(app.state.config.revision, "plugin-saved");
+    assert.deepEqual(persona, { configRevision: "plugin-saved", revision: "prompt-v1", prompt: "未保存正文" });
+    assert.equal(app.state.personaLoading.configRevision, "plugin-saved");
+    assert.equal(app.state.personaDrafts.new.configRevision, "stale");
+    app.state.page = "models";
+    const reopened = formHarness(app);
+    assert.equal(reopened.draft, draft);
+    assert.equal(draft.dirty, true);
+    await reopened.form.onsubmit({ preventDefault() {} });
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1][0], "/api/model-config");
+    assert.equal(posts[1][1].revision, "plugin-saved");
+    assert.equal(posts[1][1].providers[0].name, "海鸥");
+    assert.equal(posts[1][1].providers[0].api_key, "synthetic-key");
+    assert.equal(app.state.modelDraft, null);
+  });
+});
+
+test("保存并发设置后同页打开休眠，使用新快照且只提交一次", async t => {
+  const app = appFor();
+  const button: any = {}, posts: string[] = [];
+  app.state.page = "plugins";
+  app.state.status = { plugins: [] };
+  app.content = {
+    querySelector: (key: string) => key === "#plugin-hibernation-open" ? button : null,
+    querySelectorAll: () => [], ownerDocument: { getElementById: () => ({}) },
+  };
+  app.dialog = (_title: string, _body: string, submit: Function) => { app.submit = submit; };
+  let revision = app.state.config.revision;
+  const snapshot = () => ({ revision, plugins: [], alwaysOn: [], idleMinutes: 5 });
+  const reads: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    reads.push(url);
+    return Response.json(snapshot());
+  });
+  await settingsController(app, async (url, input) => {
+    posts.push(input.revision);
+    revision = url === "/api/plugin-runtime" ? "after-scan" : "after-sleep";
+    return snapshot();
+  });
+  const { bindPluginHibernation } = await import(new URL("../core/ui/plugin-hibernation.js", import.meta.url).href);
+  await bindPluginHibernation(app);
+  await app.savePluginSettings("/api/plugin-runtime", { revision, scanConcurrency: 3 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button.disabled, false);
+  button.onclick();
+  const form = new FormData();
+  form.set("idleMinutes", "12");
+  await app.submit(form);
+  assert.deepEqual(posts, ["revision-one", "after-scan"]);
+  assert.deepEqual(reads, ["/api/plugin-hibernation", "/api/plugin-hibernation"]);
+  assert.equal(app.state.config.revision, "after-sleep");
+});
+
+test("插件弹窗已读到外部修改，只更新完整配置，旧模型和人格草稿不能绕过冲突", async () => {
+  const app = appFor(fixture(), "chat");
+  const latest = { ...fixture(), revision: "plugin-saved" };
+  latest.providers[0].name = "另一窗口";
+  const calls: string[] = [];
+  await settingsController(app, async (path, input) => {
+    calls.push(path);
+    if (path === "/api/plugin-runtime") return { revision: latest.revision };
+    if (!input) return latest;
+    calls.push(input.revision);
+    throw Error("配置已被其他窗口修改");
+  });
+  await withFormData(async () => {
+    const { form } = formHarness(app);
+    form.values.set("providerName", "我的草稿");
+    form.oninput();
+    app.state.page = "plugins";
+    app.state.personaDrafts = { bird: { configRevision: "revision-one" } };
+    await app.savePluginSettings("/api/plugin-runtime", { revision: "other-window", scanConcurrency: 3 });
+    assert.equal(app.state.config.providers[0].name, "另一窗口");
+    assert.equal(app.state.personaDrafts.bird.configRevision, "revision-one");
+    app.state.page = "models";
+    assert.match(renderModels(app), /data-model-revision-warning/);
+    const editor = formHarness(app);
+    await editor.form.onsubmit({ preventDefault() {} });
+    assert.deepEqual(calls, ["/api/plugin-runtime", "/api/model-config", "/api/model-config", "revision-one"]);
+    assert.match(editor.node("#connection-error").textContent, /其他窗口/);
+    assert.equal(app.state.modelDraft.providerName, "我的草稿");
+  });
+});
+
+test("插件设置回执和配置读取乱序，迟到的读取不能回退版本，补读失败也不重发", async () => {
+  const app = appFor(), before = app.state.config;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const calls: string[] = [];
+  const notices = await settingsController(app, async (path, input) => {
+    if (path === "/api/status") return {};
+    calls.push(path);
+    if (input) return { revision: "saved" };
+    if (calls.length > 1) throw Error("模拟读取失败");
+    await pending;
+    return before;
+  });
+  app.syncSession = async () => {};
+  const reading = app.load();
+  await app.savePluginSettings("/api/plugin-runtime", { revision: before.revision, scanConcurrency: 3 });
+  release();
+  await reading;
+  assert.equal(app.state.config.revision, "saved");
+  const saving = app.savePluginSettings("/api/plugin-runtime", { revision: "saved", scanConcurrency: 3 });
+  const newer = { ...before, revision: "another-window" };
+  app.state.config = newer;
+  await saving;
+  assert.equal(app.state.config, newer);
+  assert.deepEqual(calls, ["/api/model-config", "/api/plugin-runtime", "/api/plugin-runtime", "/api/model-config"]);
+  assert.match(notices[0], /已保存.*同步失败/);
+});
 
 test("模型保存成功后仅状态刷新失败，清理草稿并用新版本再次编辑", async () => {
   const app = appFor();

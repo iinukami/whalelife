@@ -41,6 +41,7 @@ import {
 import { navigate, navigateHash } from '@/lib/router'
 import { pageHash, primaryPluginPage, type PluginPageEntry } from '@/lib/plugin-pages'
 import PluginTimeoutsDialog from '@/components/PluginTimeoutsDialog.vue'
+import PluginScanConcurrencyDialog from '@/components/PluginScanConcurrencyDialog.vue'
 import PluginHibernationDialog from '@/components/PluginHibernationDialog.vue'
 import PackageProgressBar from '@/components/PackageProgressBar.vue'
 import { hibernationMemoryLabel, hibernationStateLabel } from '@/lib/plugin-hibernation'
@@ -538,6 +539,7 @@ function pluginMemoryText(id: string) {
         <span class="tabular-nums">{{ plugins.length }}</span> 个插件
       </Badge>
       <PluginHibernationDialog :status="status" @saved="emit('refresh'); void refreshHibernationState()" />
+      <PluginScanConcurrencyDialog />
       <Button
         id="plugin-timeouts-open"
         variant="outline"

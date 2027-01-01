@@ -7,10 +7,10 @@ window.WHALELIFE_CATALOG = {
   "official": [
     {
       "id": "qq",
-      "version": "0.33.0",
+      "version": "0.34.0",
       "name": "QQ",
       "author": "iinukami 和贡献者",
-      "description": "与白名单好友收发 QQ 私聊，支持视听理解的视频采样，可向好友或授权群发送文件及指定目录中的 WAV 语音条。Windows x64 支持桌面接入，Linux x64 和 ARM64 需自备 OneBot v11 正向 WebSocket 服务。",
+      "description": "与白名单好友收发 QQ 私聊，支持视听理解的视频采样，可向好友或授权群发送文件及指定目录中的 WAV 语音条。私聊可选纯语音回复，默认关闭。Windows x64 支持桌面接入，Linux x64 和 ARM64 需自备 OneBot v11 正向 WebSocket 服务。",
       "repository": "https://github.com/iinukami/whalelife-plugin-qq",
       "installation": "https://github.com/iinukami/whalelife-plugin-qq/blob/main/README.md",
       "feedback": "https://github.com/iinukami/whalelife-plugin-qq/issues",

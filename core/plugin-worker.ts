@@ -49,11 +49,11 @@ function guardProgress(handle: any) {
     if (typeof invoke !== "function") continue;
     handle[method] = (message: unknown, options?: ChannelInputOptions) => {
       if (!options) return invoke(message, options);
-      const { signal, includeReasoning, onProgressWithStatus, onProgress } = options;
+      const { signal, includeReasoning, allowedTools, onProgressWithStatus, onProgress } = options;
       if (typeof onProgressWithStatus === "function")
-        return invoke(message, { signal, includeReasoning, onProgressWithStatus: guardDisplay(onProgressWithStatus) });
+        return invoke(message, { signal, includeReasoning, allowedTools, onProgressWithStatus: guardDisplay(onProgressWithStatus) });
       if (typeof onProgress === "function")
-        return invoke(message, { signal, includeReasoning, onProgress: guardDisplay(onProgress) });
+        return invoke(message, { signal, includeReasoning, allowedTools, onProgress: guardDisplay(onProgress) });
       return invoke(message, options);
     };
   }
@@ -90,6 +90,7 @@ peer.bind("entry", {
         return guardProgress(service.register({
           ...adapter, id: adapter.id, name: adapter.name, account: adapter.account,
           persona: adapter.persona, personaMode: adapter.personaMode, permission: adapter.permission,
+          allowedTools: adapter.allowedTools,
           receiveReplyReasoning: adapter.receiveReplyReasoning,
           send: adapter.send.bind(adapter),
           ...(describeImages && { describeImages: (...args: any[]) => imageCallback.run(true, () => describeImages(...args)) }),

@@ -13,6 +13,8 @@ import { WebSocketServer, WebSocket } from "ws";
 import { Channels, type ChannelDeliveryRef } from "./channels.ts";
 import { TurnInput } from "./turn-input.ts";
 import { conversationRows } from "./channel-history.ts";
+import { safeId } from "./memory.ts";
+import { MemoryAdminError } from "./memory-admin-rows.ts";
 import { toolContentSnapshot } from "./tool-content.ts";
 import { PluginWebRegistry } from "./plugin-web.ts";
 import { PersonaTransfers, TransferError } from "./persona-transfer.ts";
@@ -31,7 +33,7 @@ import { CacheDiagnostics } from "./cache-diagnostics.ts";
 import { ConsoleAccess } from "./console-access.ts";
 import { configureNetworkProxy, networkFetch, networkProxyNeedsApply, normalizeProxyURL, proxyAddressError, setRunningDirectFallback, summary as networkProxySummary, testProxyConnection, validateNetworkProxy } from "./network-proxy.ts";
 import { configureDownloadSources, normalizeDownloadSettings } from "./download-sources.ts";
-import { callTimeoutBounds, defaultCallTimeoutMs, validCallTimeout, validCallTimeoutId } from "./plugin-process.ts";
+import { callTimeoutBounds, defaultCallTimeoutMs, scanConcurrencyBounds, validCallTimeout, validCallTimeoutId, validScanConcurrency } from "./plugin-process.ts";
 import { marketAsset, marketMetadata } from "./market-download.ts";
 
 const marketFiles = new Map([
@@ -206,6 +208,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
     "memory.js",
     "starmap.js",
     "starmap.css",
+    "history.js",
     "context.js",
     "extensions.js",
     "avatar-image.js",
@@ -537,11 +540,12 @@ export async function startWeb(config: any, services: any, runtime: any) {
         return await write;
       }
       if (pathname === "/api/plugin-runtime" && (req.method === "GET" || req.method === "POST")) {
-        const current = services.modelConfig.pluginRuntimeSettings();
-        const view = (value: typeof current) => ({ ...value, defaultCallTimeoutMs, bounds: callTimeoutBounds,
-          activeGlobalMs: runtime.globalCallTimeoutMs ?? current.callTimeoutMs,
+        const view = (value = services.modelConfig.pluginRuntimeSettings()) => ({ ...value, defaultCallTimeoutMs, bounds: callTimeoutBounds, scanConcurrencyBounds,
+          activeGlobalMs: runtime.globalCallTimeoutMs ?? value.callTimeoutMs,
+          activeScanConcurrency: runtime?.scanConcurrency ?? value.scanConcurrency,
           activeCallTimeouts: runtime?.activeCallTimeouts?.() ?? {} });
-        if (req.method === "GET") return send(200, await pluginView(async () => view(current)));
+        if (req.method === "GET") return send(200, await pluginView(async () => view()));
+        const current = services.modelConfig.pluginRuntimeSettings();
         if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
           return send(415, { error: "请使用 JSON 提交插件运行设置。" });
         const input = await body(req, 8192);
@@ -550,11 +554,16 @@ export async function startWeb(config: any, services: any, runtime: any) {
         if (input.revision !== current.revision) return send(409, { error: "插件运行设置已变化，请刷新后重新编辑。" });
         if (input.reload !== undefined && typeof input.reload !== "boolean")
           return send(400, { error: "reload 只能是布尔值。" });
-        const patch: { callTimeoutMs?: number; overrides?: Record<string, number | null> } = {};
+        const patch: { callTimeoutMs?: number; scanConcurrency?: number; overrides?: Record<string, number | null> } = {};
         if (input.callTimeoutMs !== undefined) {
           if (!validCallTimeout(input.callTimeoutMs))
             return send(400, { error: `调用时长须在 ${callTimeoutBounds.min}–${callTimeoutBounds.max} 毫秒之间。` });
           patch.callTimeoutMs = input.callTimeoutMs;
+        }
+        if (input.scanConcurrency !== undefined) {
+          if (!validScanConcurrency(input.scanConcurrency))
+            return send(400, { error: `加载并发须在 ${scanConcurrencyBounds.min}–${scanConcurrencyBounds.max} 之间。` });
+          patch.scanConcurrency = input.scanConcurrency;
         }
         if (input.overrides !== undefined) {
           if (!input.overrides || typeof input.overrides !== "object" || Array.isArray(input.overrides))
@@ -572,12 +581,13 @@ export async function startWeb(config: any, services: any, runtime: any) {
           }
           if (Object.keys(overrides).length) patch.overrides = overrides;
         }
-        if (patch.callTimeoutMs === undefined && patch.overrides === undefined)
+        if (patch.callTimeoutMs === undefined && patch.scanConcurrency === undefined && patch.overrides === undefined)
           return send(400, { error: "没有要保存的插件运行设置。" });
         const write = runtimeWrites.then(async () => {
           const saved = await services.modelConfig.setPluginRuntimeSettings(current.revision, patch);
           // 单插件覆盖马上交给运行时（对该插件 reload 后生效）；全局值要重启宿主才生效，这里不动。
           if (patch.overrides !== undefined) runtime?.setPluginCallTimeouts?.(saved.callTimeouts);
+          if (patch.scanConcurrency !== undefined) runtime?.setScanConcurrency?.(saved.scanConcurrency);
           let reloaded: { id: string; ok: boolean; status?: string; error?: string }[] | undefined;
           if (input.reload === true && patch.overrides !== undefined && typeof runtime?.action === "function") {
             const statuses = new Map(runtime.list().map((p: { id: string; status?: string }) => [p.id, p.status]));
@@ -724,6 +734,56 @@ export async function startWeb(config: any, services: any, runtime: any) {
         finally { lastOfficial = undefined; }
       }
       const memoryUrl = new URL(req.url!, access.localUrl);
+      // Keep private search terms out of URLs and error logs. Reads are tied to this
+      // HTTP request only, never to the user's active turn or chat input.
+      if (req.method === "POST" && ["/api/memory/messages/search", "/api/memory/messages/context",
+        "/api/session/tool-failures"].includes(memoryUrl.pathname)) {
+        if (sessions.memoryMaintenance) return send(409, { error: "正在恢复记忆，请稍后再查看" });
+        const failures = memoryUrl.pathname === "/api/session/tool-failures";
+        const stop = new AbortController();
+        const abort = () => stop.abort();
+        const signal = AbortSignal.any([lifetime.signal, stop.signal]);
+        res.once("close", abort);
+        try {
+          const input = await body(req, 8192);
+          if (!input || Array.isArray(input) || typeof input !== "object")
+            return send(400, { error: "查询条件无效" });
+          let result;
+          if (failures) {
+            if (Object.keys(input).some(key => !["id", "before", "limit"].includes(key)))
+              return send(400, { error: "工具诊断查询条件无效" });
+            let id: string;
+            try { id = safeId(input.id); }
+            catch { return send(400, { error: "请选择有效的会话" }); }
+            const exists = async () => {
+              const meta = await memory.sessionMeta(id);
+              return meta && !meta.deleted;
+            };
+            if (!await exists()) return send(404, { error: "会话不存在或已删除" });
+            if (!services.executionArchive?.toolFailures)
+              return send(503, { error: "当前无法读取执行档案" });
+            result = await services.executionArchive.toolFailures(id, { before: input.before, limit: input.limit }, signal);
+            if (!await exists()) return send(404, { error: "会话不存在或已删除" });
+          } else {
+            result = memoryUrl.pathname.endsWith("/context")
+              ? await services.memoryAdmin.messageContext(input, signal)
+              : await services.memoryAdmin.searchMessages(input, signal);
+          }
+          if (signal.aborted || res.destroyed) return;
+          if (!authorized(req) || !access.allows(req)) return send(401, { error: "请重新登录" });
+          if (sessions.memoryMaintenance) return send(409, { error: "正在恢复记忆，请稍后再查看" });
+          return send(200, result);
+        } catch (error: any) {
+          if (signal.aborted || res.destroyed) return;
+          if (!failures && error instanceof MemoryAdminError && [400, 404, 409, 410, 413].includes(error.status))
+            return send(error.status, { error: error.message });
+          if (error?.status === 400 || error?.message === "请求过大" || error?.message === "请求 JSON 格式无效")
+            return send(400, { error: "查询条件无效，请检查后重试" });
+          return send(500, { error: failures ? "无法读取工具执行记录" : "无法读取会话消息" });
+        } finally {
+          res.off("close", abort);
+        }
+      }
       if (memoryUrl.pathname === "/api/session/list" && req.method === "GET") {
         const entries = await memory.listSessionMeta();
         return send(200, { items: Object.entries<any>(entries).filter(([, meta]) => !meta.deleted)

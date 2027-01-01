@@ -4,6 +4,7 @@
  */
 import { api, escapeHTML as e, viewedSession, sessionName } from "./api.js";
 import { icon } from "./icons.js";
+import { openHistory } from "./history.js";
 import { invalidateRestoredPersonas } from "./personas.js";
 import { renderContextPanel, bindContextSettings, DEFAULT_DIARY_LIMIT } from "./context.js";
 import { mountStarmap } from "./starmap.js";
@@ -208,7 +209,7 @@ function renderTab(app, tab) {
     return `<div class="panel-header"><div><h2>共享事实</h2><p>每行一条事实，保存后用于下一轮对话。与所有人格共享；仅你可以编辑，AI 只读。</p></div><button class="btn small" data-facts-dedupe>去除重复行</button></div><textarea id="memory-facts" aria-label="共享事实内容" rows="14" spellcheck="false">${e(s.memoryFactsDraft)}</textarea><div class="row memory-actions"><small id="facts-state">${s.memoryFactsDraft !== data.text ? "有未保存的修改" : "编辑后点击保存；不会自动改写。"}</small><div class="spacer"></div><button class="btn" data-facts-reload>重新读取</button><button class="btn primary" data-facts-save>保存事实</button></div>`;
   if (tab === "sessions") {
     const list = s.memoryCatalog.sessions;
-    return `<form id="memory-search-form" class="row"><input name="search" type="search" aria-label="搜索会话" placeholder="搜索名称、会话 ID 或内容" value="${e(s.memorySearch || "")}"><button class="btn" type="submit">搜索</button></form><div class="memory-table">${list.items.map((item) => `<div class="memory-item"><div><strong>${e(item.name || item.id)} ${item.id === s.session ? '<span class="badge green">当前会话</span>' : ""}</strong><small>${item.name ? e(item.id) + " · " : ""}${time(item.updated_at)} · ${bytes(item.bytes)}</small><small title="${e(item.last_persona?.id || "")}">最后使用人格：${e(item.last_persona?.name || "未记录")}</small></div><div class="row session-actions"><button class="btn small" data-session="${e(item.id)}">查看</button><button class="btn small tonal" data-memory-session="${e(item.id)}">查看记忆</button><button class="btn small" data-session-rename="${e(item.id)}">改名</button><button class="btn small danger" data-session-delete="${e(item.id)}">删除</button></div></div>`).join("") || '<p class="empty">暂无匹配的会话。</p>'}</div><div class="row memory-actions"><small>共 ${list.total} 个匹配会话</small><div class="spacer"></div><button class="btn small" data-memory-prev ${list.offset === 0 ? "disabled" : ""}>上一页</button><button class="btn small" data-memory-next ${list.offset + list.limit >= list.total ? "disabled" : ""}>下一页</button></div>`;
+    return `<form id="memory-search-form" class="row"><input name="search" type="search" aria-label="搜索会话" placeholder="搜索名称、会话 ID 或内容" value="${e(s.memorySearchDraft ?? s.memorySearch ?? "")}"><button class="btn" type="submit">搜索会话</button><button type="button" class="btn tonal" data-find-history>${icon("search")}搜索消息</button></form><div class="memory-table">${list.items.map((item) => `<div class="memory-item"><div><strong>${e(item.name || item.id)} ${item.id === s.session ? '<span class="badge green">当前会话</span>' : ""}</strong><small>${item.name ? e(item.id) + " · " : ""}${time(item.updated_at)} · ${bytes(item.bytes)}</small><small title="${e(item.last_persona?.id || "")}">最后使用人格：${e(item.last_persona?.name || "未记录")}</small></div><div class="row session-actions"><button class="btn small" data-session="${e(item.id)}">查看</button><button class="btn small tonal" data-memory-session="${e(item.id)}">查看记忆</button><button class="btn small" data-session-rename="${e(item.id)}">改名</button><button class="btn small danger" data-session-delete="${e(item.id)}">删除</button></div></div>`).join("") || '<p class="empty">暂无匹配的会话。</p>'}</div><div class="row memory-actions"><small>共 ${list.total} 个匹配会话</small><div class="spacer"></div><button class="btn small" data-memory-prev ${list.offset === 0 ? "disabled" : ""}>上一页</button><button class="btn small" data-memory-next ${list.offset + list.limit >= list.total ? "disabled" : ""}>下一页</button></div>`;
   }
   if (tab === "summaries")
     return `<h2>日记与摘要</h2><p class="muted">日记按篇追加，保留来源条数与原始记录时间。关闭自动整理只停止新生成，已有有效日记仍用于上下文。历史摘要保留供核对；来源失效的内容不会带入。</p><div class="memory-table">${data.items.map((item) => `<div class="memory-item"><div><strong>${summaryTitle(item)}${item.session_name ? ` · ${e(item.session_name)}` : ""}</strong><small>${e(summaryStatus[item.status] || "旧版摘要")} · ${time(item.updated_at)} · ${bytes(item.bytes)}</small>${summaryNote(item)}<small>${e(item.id)}</small></div><button class="btn small" data-summary="${e(item.id)}">${item.bytes ? "查看内容" : "查看状态"}</button></div>`).join("") || '<p class="empty">尚未保存日记或摘要。开启自动整理为日记后，达到触发比例才会生成。</p>'}</div>`;
@@ -737,10 +738,15 @@ export function bindMemory(app) {
     };
   }
   const search = root.querySelector("#memory-search-form");
+  root.querySelector("[data-find-history]")?.addEventListener("click", () =>
+    openHistory(app, { id: "", query: search?.elements.namedItem("search")?.value || "" }));
+  // A late page refresh must not clear a keyword typed before opening message search.
+  if (search) search.oninput = event => { s.memorySearchDraft = event.target.value; };
   if (search)
     search.onsubmit = (event) => {
       event.preventDefault();
       s.memorySearch = new FormData(search).get("search");
+      delete s.memorySearchDraft;
       s.memoryOffset = 0;
       loadMemory(app);
     };

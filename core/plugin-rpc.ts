@@ -12,7 +12,7 @@ type Encoding = "external" | "reply" | "mirror" | "refresh" | "passive";
 type Outcome = { id: string; value: object; ok: boolean };
 type Settlement = { id: string; fields?: Map<Promise<unknown>, "inline" | "pending"> };
 type Transport = { send(message: Packet): void };
-type Pending = { resolve(value: any): void; reject(reason: any): void; timer?: NodeJS.Timeout; boxed?: boolean };
+type Pending = { resolve(value: any): void; reject(reason: any): void; timer: CallTimer; boxed?: boolean };
 const reference = Symbol("plugin-rpc-reference");
 const forwarded = new WeakMap<Function, { peer: PluginRPC; id: string }>();
 const mirroredSources = new WeakMap<object, { peer: PluginRPC; id: string }>();
@@ -22,11 +22,39 @@ const keyWire = (key: PropertyKey) => typeof key === "symbol" ? { symbol: [...sy
 const keyValue = (key: any): PropertyKey => typeof key === "object" ? symbols.get(key.symbol) ?? Symbol.for(key.symbol) : key;
 const messageOf = (error: any) => error?.message ?? String(error);
 
+// A scan may suspend a single startup deadline. Resume with its unspent
+// budget, never a fresh timeout. Closing while queued must not rearm it.
+export class CallTimer {
+  private timer?: NodeJS.Timeout;
+  private expires = 0;
+  private expire: () => void;
+  constructor(ms: number, expire: () => void) {
+    this.expire = expire;
+    this.arm(ms);
+  }
+  private arm(ms: number) {
+    this.expires = performance.now() + ms;
+    this.timer = setTimeout(this.expire, Math.ceil(ms)).unref();
+  }
+  pause() {
+    const remaining = this.expires - performance.now();
+    if (!this.timer || remaining <= 0) return;
+    clearTimeout(this.timer);
+    const paused = this.timer;
+    return () => { if (this.timer === paused) this.arm(remaining); };
+  }
+  close() { clearTimeout(this.timer); this.timer = undefined; }
+}
+
 // The worker keeps waiting for the ordinary synchronous reply while the host
 // can finish asynchronous work. Ordinary Promise results still cross as promises.
 export class DeferredSyncReply {
   readonly reply: Promise<{ value: unknown }>;
-  constructor(pending: Promise<unknown>) { this.reply = pending.then(value => ({ value })); }
+  readonly scanWaitMs?: number;
+  constructor(pending: Promise<unknown>, scanWaitMs?: number, install?: () => unknown) {
+    this.scanWaitMs = scanWaitMs;
+    this.reply = pending.then(value => ({ value: install ? install() : value }));
+  }
 }
 
 /** Internal transport only. Core APIs remain ordinary typed values and methods. */
@@ -37,6 +65,7 @@ export class PluginRPC {
   private remotes = new Map<string, Remote>();
   private remoteIds = new WeakMap<object, Packet>();
   private pending = new Map<string, Pending>();
+  private scanDeadlines = new Map<string, number>();
   private syncResults = new Map<string, { ok: boolean; value: any }>();
   private signals = new Map<string, WeakRef<AbortSignal>>();
   private signalControllers = new WeakMap<AbortSignal, AbortController>();
@@ -305,7 +334,7 @@ export class PluginRPC {
       // A malformed packet must not leave newly registered promises timing out
       // later and faulting an unrelated call. Existing shared waits stay intact.
       for (const [id, pending] of created) if (this.pending.get(id) === pending) {
-        clearTimeout(pending.timer); this.pending.delete(id); this.forgetRemote(id); pending.reject(error);
+        pending.timer.close(); this.pending.delete(id); this.forgetRemote(id); pending.reject(error);
       }
       throw error;
     }
@@ -408,8 +437,8 @@ export class PluginRPC {
   }
   private waiting(id: string, boxed = false) {
     const promise = new Promise<any>((resolve, reject) => {
-      const timer = setTimeout(() => { const error = Error("插件调用超时，已切割该插件"); this.pending.delete(id); reject(error); this.onFault(error); }, this.timeout);
-      timer.unref(); this.pending.set(id, { resolve, reject, timer, boxed });
+      const timer = new CallTimer(this.timeout, () => { const error = Error("插件调用超时，已切割该插件"); this.pending.delete(id); reject(error); this.onFault(error); });
+      this.pending.set(id, { resolve, reject, timer, boxed });
     });
     // Callback producers may ignore returned promises, e.g. onChunk. Keep failures owned.
     void promise.catch(() => {}); return promise;
@@ -423,19 +452,31 @@ export class PluginRPC {
     const id = `${this.side}:call:${++this.sequence}`, promise = this.waiting(id, true);
     try { this.send({ type: "request", id, operation, target, ...fields }); }
     catch (error) {
-      const pending = this.pending.get(id); clearTimeout(pending?.timer); this.pending.delete(id); pending?.reject(error);
+      const pending = this.pending.get(id); pending?.timer.close(); this.pending.delete(id); pending?.reject(error);
     }
     return promise;
   }
   call(target: string, method: string, args: any[] = []) { return this.request("method", target, { key: method, args: this.encode(args) }); }
+  // The initial reply contains a remote promise. Only that promise belongs
+  // to entry.start; unrelated requests in this peer keep their deadlines.
+  async startPlugin(args: any[], track: (timer?: CallTimer) => void) {
+    const { value } = await this.initial("method", "entry", { key: "start", args: this.encode(args) });
+    track(this.pending.get(this.remoteIds.get(value)?.id)?.timer);
+    return value;
+  }
   private sync(operation: string, target: string, fields: Packet) {
     if (this.ended) throw this.ended;
     const id = `${this.side}:sync:${++this.sequence}`, until = performance.now() + this.timeout;
     this.send({ type: "request", id, sync: true, operation, target, ...fields });
     while (!this.syncResults.has(id)) {
       if (this.ended) throw this.ended;
-      const remaining = until - performance.now();
-      if (remaining <= 0) { const error = Error("插件接口等待超时"); this.onFault(error); throw error; }
+      const remaining = (this.scanDeadlines.get(id) ?? until) - performance.now();
+      if (remaining <= 0) {
+        this.scanDeadlines.delete(id);
+        const error = Error("插件接口等待超时");
+        this.onFault(error);
+        throw error;
+      }
       // The relay posts before incrementing. A reply arriving between the port
       // read and wait changes this value, so Atomics.wait returns immediately.
       const count = Atomics.load(this.wake!, 0);
@@ -444,11 +485,18 @@ export class PluginRPC {
       if (item) { this.dispatchIncoming(item.message); continue; }
       Atomics.wait(this.wake!, 0, count, Math.min(nextPulse, remaining));
     }
+    this.scanDeadlines.delete(id);
     const reply = this.syncResults.get(id)!; this.syncResults.delete(id);
     if (!reply.ok) throw reply.value; return reply.value;
   }
   receive(message: Packet) {
     if (this.ended) return;
+    if (message.type === "scan-wait" && this.side === "plugin") {
+      // Only the host can grant this wait, for this synchronous request.
+      // Nested calls still pump the port and send heartbeats as usual.
+      this.scanDeadlines.set(message.id, performance.now() + message.ms + this.timeout);
+      return;
+    }
     if (message.type === "mirrors") { for (const value of message.values) this.decode(value); return; }
     if (message.type === "release") {
       if (this.generations.get(message.id) === message.generation) this.release(message.id);
@@ -475,7 +523,7 @@ export class PluginRPC {
       const pending = this.pending.get(message.id);
       try {
         if (pending) {
-          clearTimeout(pending.timer); this.pending.delete(message.id);
+          pending.timer.close(); this.pending.delete(message.id);
           const value = this.decode(message.value);
           message.ok ? pending.resolve(pending.boxed ? { value } : value) : pending.reject(value);
         }
@@ -530,6 +578,7 @@ export class PluginRPC {
       }
       else throw Error("未知插件接口操作");
       if (result instanceof DeferredSyncReply) {
+        if (result.scanWaitMs && message.sync) this.send({ type: "scan-wait", id: message.id, ms: result.scanWaitMs });
         this.forward(message, result.reply);
         return result.reply;
       }
@@ -559,13 +608,13 @@ export class PluginRPC {
   close(error = Error("插件已停用")) {
     if (this.ended) return;
     this.ended = error;
-    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
+    for (const pending of this.pending.values()) { pending.timer.close(); pending.reject(error); }
     this.pending.clear();
     for (const signal of this.signals.values()) { const value = signal.deref(); if (value) this.signalControllers.get(value)?.abort(error); }
     for (const cleanup of this.signalCleanup.values()) cleanup();
     for (const remote of this.remotes.values()) this.finalizer.unregister(remote);
     this.objects.clear(); this.remotes.clear(); this.signals.clear(); this.published.clear(); this.snapshots.clear();
     this.signalCleanup.clear(); this.generations.clear(); this.promises.clear(); this.subscriptions.clear();
-    this.syncResults.clear(); this.callInputs.clear();
+    this.syncResults.clear(); this.scanDeadlines.clear(); this.callInputs.clear();
   }
 }
