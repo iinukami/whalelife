@@ -1054,3 +1054,30 @@ test("duplicate refs are deduplicated in suggestions, confirm targets and shared
   await starmaps.confirmAction({ tab: TAB_A, ticket: unshare.ticket, action: unshare.action, target: unshare.target }, TAB_A);
   assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === rC.id).length, 0, "single unshare fully removes it");
 });
+
+test("share preview resolves record bodies via recordsByIds outside memory.serial", async (t) => {
+  const { memory, engine, starmaps, space, rA2 } = await fixture(t);
+  const originalSerial = memory.serial.bind(memory);
+  let inQueue = false;
+  memory.serial = async function <T>(fn: () => Promise<T>): Promise<T> {
+    const outer = inQueue;
+    inQueue = true;
+    try { return await originalSerial(fn); }
+    finally { inQueue = outer; }
+  } as typeof memory.serial;
+  const originalRecordsByIds = engine.recordsByIds.bind(engine);
+  const calls: boolean[] = [];
+  engine.recordsByIds = async (id: string, ids: string[]) => {
+    calls.push(inQueue);
+    return originalRecordsByIds(id, ids);
+  };
+  try {
+    const preview = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: rA2.id }] }, TAB_A);
+    assert.ok(calls.length > 0, "share preview still resolves bodies via recordsByIds");
+    assert.ok(calls.every((inside) => inside === false), "recordsByIds is never called inside memory.serial during preview");
+    assert.equal(preview.records[0]?.text, rA2.text);
+  } finally {
+    engine.recordsByIds = originalRecordsByIds;
+    memory.serial = originalSerial;
+  }
+});

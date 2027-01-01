@@ -959,6 +959,7 @@ export class MemoryStarmap {
     for (const sid of target.sessionIds || []) sessions.add(sid);
     const bodies: Record<string, string> = {};
     const memberships: Record<string, string[]> = {};
+    const rawItems = new Map<string, any>();
     for (const sid of [...sessions].sort()) {
       const raw = await readFile(this.stateFile(sid), "utf8").catch((error: any) => {
         if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return undefined;
@@ -973,6 +974,9 @@ export class MemoryStarmap {
       const { memberships: m, ...rest } = parsed;
       bodies[sid] = createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 32);
       memberships[sid] = [...(m || [])].sort();
+      for (const item of Array.isArray(parsed.records) ? parsed.records : []) {
+        if (item && item.id) rawItems.set(this.nodeKey(sid, String(item.id)), item);
+      }
     }
     const spaceRaw = await readFile(join(this.memory.root, "shared", "spaces.json"), "utf8").catch((error: any) => {
       if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return undefined;
@@ -983,7 +987,7 @@ export class MemoryStarmap {
     const map = mapId && MAP_ID.test(mapId) ? (await this.readDoc(mapId)).revision : undefined;
     const versions: Versions = { space, bodies, memberships, ...(map !== undefined ? { map } : {}) };
     const liveIds = await this.rawSessionIds();
-    return { versions, spacesData, memberships, liveIds };
+    return { versions, spacesData, memberships, liveIds, rawItems };
   }
 
   /** Preview an authorization/memory-changing action and bind a one-time ticket to exact target + versions. */
@@ -999,6 +1003,15 @@ export class MemoryStarmap {
     // from the consistent snapshot below and marks the ticket as overlapped. Also keeps
     // spaceDataVersion hooks (which may themselves await writes) from deadlocking the queue.
     const before = await this.versionsFor(target, input?.mapId, baseIds);
+    // Body resolution (engine.recordsByIds) must stay OUTSIDE memory.serial: hooks or slow
+    // readers here must never hold the shared write queue. The in-queue rawItems cross-check
+    // below proves the resolved bodies equal the exact state.json snapshot we hashed.
+    const preSpaceRaw = spaceId ? await readFile(join(this.memory.root, "shared", "spaces.json"), "utf8").catch(() => undefined) : undefined;
+    const preSpace = preSpaceRaw ? (JSON.parse(preSpaceRaw).spaces || []).find((s: any) => s.id === spaceId) : undefined;
+    const preRefs: Ref[] = action === "share" || action === "unshare" ? (target.refs as Ref[])
+      : action === "join" || action === "leave" ? ((preSpace?.refs || []) as Ref[])
+      : [{ session: String(target.session), record: String(target.record) }];
+    const found = await this.resolveLive(preRefs, CONSOLE_VIEWER);
     const snap = await this.memory.serial(async () => {
       await this.guard();
       const data = await this.snapshotInQueue(target, input?.mapId, baseIds);
@@ -1010,7 +1023,15 @@ export class MemoryStarmap {
         : [{ session: String(target.session), record: String(target.record) }];
       if (action === "share" && refs.some((ref) => !members.includes(ref.session)))
         throw Error("部分来源会话尚未加入该共享空间，请先确认加入空间");
-      const found = await this.resolveLive(refs, CONSOLE_VIEWER);
+      const preKeys = preRefs.map((r) => this.nodeKey(r.session, r.record)).sort();
+      const curKeys = refs.map((r) => this.nodeKey(r.session, r.record)).sort();
+      const recordsConsistent = preKeys.join("\u0000") === curKeys.join("\u0000") && refs.every((ref) => {
+        const key = this.nodeKey(ref.session, ref.record);
+        const item = found.get(key);
+        const rawItem = data.rawItems.get(key);
+        if (!rawItem) return !item;
+        return Boolean(item) && String(item.text) === String(rawItem.text) && String(item.status ?? "") === String(rawItem.status ?? "");
+      });
       const records = refs.map((ref) => {
         const item = found.get(this.nodeKey(ref.session, ref.record));
         return { session: ref.session, record: ref.record, ...(item ? { text: String(item.text).slice(0, 500), status: item.status } : { status: "missing" }) };
@@ -1085,9 +1106,9 @@ export class MemoryStarmap {
         warning: conflict ? "开始编辑后原记忆正文已被其他窗口修改：本次确认已失效，草稿已保留；请点击「载入最新正文并重新编辑」，对照差异补回修改后再保存"
           : action === "revise" ? "修改原记忆正文可能使引用它的日记按来源版本规则失效" : action === "archive" ? "归档原记忆会使其退出原生召回，可恢复" : "",
       };
-      return { versions: data.versions, baseText, scope, preview };
+      return { versions: data.versions, baseText, scope, preview, recordsConsistent };
     });
-    const previewConsistent = this.versionDigest(before) === this.versionDigest(snap.versions);
+    const previewConsistent = this.versionDigest(before) === this.versionDigest(snap.versions) && snap.recordsConsistent;
     const ticket = this.remember(tab, action, target, snap.versions, snap.baseText, snap.scope, previewConsistent);
     return { ticket, ...snap.preview };
   }
