@@ -325,21 +325,29 @@ function bindReloadLatest(ctrl, input, draft) {
   };
 }
 
-/** Recover from a 409 on the same action; only revise reloads body text, other actions re-preview. */
-function ensureConflictRecovery(ctrl, input, draft, title, label, danger) {
+/** Recover from a 409 on the same action; only revise reloads body text, other actions re-preview.
+ * A busy session (400) keeps the draft as well and offers the same re-read entry. */
+function ensureConflictRecovery(ctrl, input, draft, title, label, danger, reason = "conflict") {
   if (document.getElementById("starmap-reload-latest") || document.getElementById("starmap-repreview")) return;
   const host = document.querySelector(".starmap-preview");
   if (!host) return;
   const wrap = document.createElement("div");
   wrap.className = "starmap-conflict";
+  const busy = reason === "busy";
   if (input.action === "revise") {
-    wrap.innerHTML = `<p class="starmap-badge warn">当前预览已失效：草稿仍保留在下方，请载入最新正文并重新编辑后再保存。</p>
+    wrap.innerHTML = busy
+      ? `<p class="starmap-badge warn">会话正在处理，草稿已保留，请结束后重新读取最新正文并重新编辑。</p>
+      <button type="button" id="starmap-reload-latest" class="btn small">载入最新正文并重新编辑</button>`
+      : `<p class="starmap-badge warn">当前预览已失效：草稿仍保留在下方，请载入最新正文并重新编辑后再保存。</p>
       <button type="button" id="starmap-reload-latest" class="btn small">载入最新正文并重新编辑</button>`;
     host.prepend(wrap);
     bindReloadLatest(ctrl, input, draft);
     return;
   }
-  wrap.innerHTML = `<p class="starmap-badge warn">共享范围已变化，当前预览已失效。请按最新共享范围重新预览确认，不会进入正文修订。</p>
+  wrap.innerHTML = busy
+    ? `<p class="starmap-badge warn">会话正在处理，草稿已保留，请结束后重新预览当前操作。</p>
+    <button type="button" id="starmap-repreview" class="btn small">重新预览当前操作</button>`
+    : `<p class="starmap-badge warn">共享范围已变化，当前预览已失效。请按最新共享范围重新预览确认，不会进入正文修订。</p>
     <button type="button" id="starmap-repreview" class="btn small">重新预览当前操作</button>`;
   host.prepend(wrap);
   document.getElementById("starmap-repreview").onclick = async () => {
@@ -395,12 +403,13 @@ async function confirmWithTicket(ctrl, title, input, label = "确认执行", dan
         return res;
       } catch (err) {
         ctrl.app.toast(err.message, true);
-        if (err?.status === 409) {
-          // The one-time ticket is already consumed: keep the dialog and draft,
-          // disable the invalid submit button after app.dialog's catch re-enables it.
+        // The one-time ticket is already consumed: keep the dialog and draft,
+        // disable the invalid submit button after app.dialog's catch re-enables it.
+        const busy = err?.status === 400 && /会话正在处理/.test(String(err?.message || ""));
+        if (err?.status === 409 || busy) {
           setTimeout(() => {
             disableConfirmSubmit();
-            ensureConflictRecovery(ctrl, input, draft, title, label, danger);
+            ensureConflictRecovery(ctrl, input, draft, title, label, danger, busy ? "busy" : "conflict");
           }, 0);
         }
         reject(err);

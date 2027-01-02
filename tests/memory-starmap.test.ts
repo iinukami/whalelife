@@ -55,6 +55,14 @@ async function engineSpaceRefs(starmaps: MemoryStarmap, spaceId: string) {
   return raw.spaces.find((s: any) => s.id === spaceId).refs;
 }
 
+/** Write plain conversation rows: an ordinary chat message has no entry in the knowledge state file. */
+async function writeChatRows(memory: Memory, session: string, rows: any[]) {
+  const dir = join(memory.root, "sessions", session, "episodes");
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, new Date().toISOString().slice(0, 7) + ".jsonl");
+  await writeFile(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
+}
+
 test("seed selection and 3D layout are deterministic for identical inputs and distinct across seeds/queries", () => {
   const nouns = ["蓝鲸", "珊瑚", "灯塔", "松果", "琥珀", "银杏", "白鹭", "陨石", "竹筏", "铜铃", "苔藓", "萤火", "冰川", "瀑布", "沙滩", "火山", "麦田", "竹林", "雪原", "海岛"];
   const verbs = ["漂浮在", "收藏于", "生长在", "闪烁于", "埋藏在", "回响于", "出现在", "停驻在", "映照着", "伴随着"];
@@ -1080,4 +1088,50 @@ test("share preview resolves record bodies via recordsByIds outside memory.seria
     engine.recordsByIds = originalRecordsByIds;
     memory.serial = originalSerial;
   }
+});
+
+test("chat originals resolve from the conversation history: share, leave and withdraw succeed without concurrency", async (t) => {
+  const { memory, engine, starmaps, space } = await fixture(t);
+  const text = "原始聊天消息：周六去北山赏梅";
+  await writeChatRows(memory, "sessA", [{ id: "chat_msg_1", type: "message", role: "user", text, ts: "2026-01-01T10:00:00.000Z", session: "sessA" }]);
+  const ref = { session: "sessA", record: "chat_msg_1" };
+
+  const sharePreview = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [ref] }, TAB_A);
+  assert.equal(sharePreview.records[0]?.text, text, "a plain chat message is listed with its body instead of a missing record");
+  assert.equal(sharePreview.records[0]?.status, "active");
+  const shared = await starmaps.confirmAction({ tab: TAB_A, ticket: sharePreview.ticket, action: sharePreview.action, target: sharePreview.target }, TAB_A);
+  assert.equal(shared.ok, true);
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === "chat_msg_1").length, 1);
+
+  const leavePreview = await starmaps.previewConfirm({ action: "leave", spaceId: space.id, sessionIds: ["sessB"] }, TAB_A);
+  assert.ok(leavePreview.records.some((r: any) => r.record === "chat_msg_1" && r.text === text), "the shared chat original is listed for the leave preview");
+  const left = await starmaps.confirmAction({ tab: TAB_A, ticket: leavePreview.ticket, action: leavePreview.action, target: leavePreview.target }, TAB_A);
+  assert.equal(left.ok, true);
+  assert.equal((await engine.state("sessB")).memberships.includes(space.id), false);
+
+  const unsharePreview = await starmaps.previewConfirm({ action: "unshare", spaceId: space.id, refs: [ref] }, TAB_A);
+  const withdrawn = await starmaps.confirmAction({ tab: TAB_A, ticket: unsharePreview.ticket, action: unsharePreview.action, target: unsharePreview.target }, TAB_A);
+  assert.equal(withdrawn.ok, true);
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === "chat_msg_1").length, 0, "the chat original is withdrawn");
+});
+
+test("a chat original edited after the preview invalidates the confirmation before any write", async (t) => {
+  const { memory, starmaps, space } = await fixture(t);
+  const text = "原始聊天消息：周六去北山赏梅";
+  const row = { id: "chat_msg_2", type: "message", role: "user", text, ts: "2026-01-01T10:00:00.000Z", session: "sessA" };
+  await writeChatRows(memory, "sessA", [row]);
+  const preview = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: "chat_msg_2" }] }, TAB_A);
+  assert.equal(preview.records[0]?.text, text);
+  await writeChatRows(memory, "sessA", [{ ...row, text: text + "（已被其他窗口改写）" }]);
+  await assert.rejects(
+    () => starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target }, TAB_A),
+    (e: any) => e.status === 409,
+  );
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === "chat_msg_2").length, 0, "the stale confirmation writes nothing");
+
+  const fresh = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: "chat_msg_2" }] }, TAB_A);
+  assert.equal(fresh.records[0]?.text, text + "（已被其他窗口改写）", "a fresh preview shows the current body");
+  const accepted = await starmaps.confirmAction({ tab: TAB_A, ticket: fresh.ticket, action: fresh.action, target: fresh.target }, TAB_A);
+  assert.equal(accepted.ok, true, "the rejection above came from the stale body, not from a permanently broken record");
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === "chat_msg_2").length, 1);
 });

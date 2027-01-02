@@ -57,6 +57,8 @@ type PreviewScope = {
   revisionScope?: RevisionScope;
   /** Space members shown in the preview dialog for share/unshare; confirm rejects if it changed. */
   previewMembers?: string[];
+  /** Revision of every record shown in the preview dialog, resolved from its real source. */
+  recordRevisions?: Record<string, string>;
 };
 
 type Ticket = {
@@ -948,18 +950,55 @@ export class MemoryStarmap {
   }
 
   /**
+   * Resolve one session's records from their real source: knowledge state file records plus
+   * records projected from the conversation history. Plain chat messages have no state file
+   * entry (only their status lives in event-state records), so a state-file-only lookup would
+   * mistake an ordinary message for a missing record. Pure file reads, safe inside memory.serial.
+   */
+  private async sourceRecords(sid: string, stateRecords: any[]): Promise<Map<string, any>> {
+    const out = new Map<string, any>();
+    const events = new Map(stateRecords.filter((x: any) => x?.kind === "event-state").map((x: any) => [String(x.id), x]));
+    for (const item of stateRecords) {
+      if (!item?.id || item.kind === "event-state" || item.context_excluded || item.tool_trace) continue;
+      out.set(String(item.id), item);
+    }
+    let rows: any[] = [];
+    try { rows = await this.engine.contextRows(sid); } catch { /* Missing session: no conversation rows. */ }
+    for (const row of rows) {
+      if (row?.type !== "message" || !row.text) continue;
+      const rid = String(row.id || createHash("sha256").update(JSON.stringify(row)).digest("hex").slice(0, 32));
+      const muted = events.get(rid);
+      out.set(rid, { id: rid, kind: "episode", text: String(row.text), ts: row.ts, status: muted?.status || "active", pinned: !!muted?.pinned });
+    }
+    return out;
+  }
+
+  /** Revision of a record as the user sees it: body, status and kind from its real source. */
+  private recordRevision(item: any): string {
+    return createHash("sha256")
+      .update(JSON.stringify([String(item?.id ?? ""), String(item?.kind ?? ""), item?.ts ?? "", String(item?.text ?? ""), String(item?.status ?? "")]))
+      .digest("hex").slice(0, 32);
+  }
+
+  /**
    * Read spaces.json, each session state file and index.json inside memory.serial so versions,
    * members, record bodies and plans all describe ONE consistent snapshot. Pure file reads only:
    * never call engine.spaceDataVersion/listSessions/state here (hooks may enter memory.serial).
    */
   private async snapshotInQueue(target: any, mapId: string | undefined, baseIds: string[]) {
+    const spaceRaw = await readFile(join(this.memory.root, "shared", "spaces.json"), "utf8").catch((error: any) => {
+      if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return undefined;
+      throw error;
+    });
+    const space = spaceRaw === undefined ? "__empty__" : createHash("sha256").update(spaceRaw).digest("hex").slice(0, 32);
+    const spacesData = spaceRaw === undefined ? { version: 1, spaces: [] } : JSON.parse(spaceRaw);
     const sessions = new Set<string>(baseIds);
     for (const ref of target.refs || []) sessions.add(ref.session);
     if (target.session) sessions.add(target.session);
     for (const sid of target.sessionIds || []) sessions.add(sid);
     const bodies: Record<string, string> = {};
     const memberships: Record<string, string[]> = {};
-    const rawItems = new Map<string, any>();
+    const stateRecords = new Map<string, any[]>();
     for (const sid of [...sessions].sort()) {
       const raw = await readFile(this.stateFile(sid), "utf8").catch((error: any) => {
         if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return undefined;
@@ -968,26 +1007,41 @@ export class MemoryStarmap {
       if (raw === undefined) {
         bodies[sid] = "__missing__";
         memberships[sid] = [];
+        stateRecords.set(sid, []);
         continue;
       }
       const parsed = JSON.parse(raw);
       const { memberships: m, ...rest } = parsed;
       bodies[sid] = createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 32);
       memberships[sid] = [...(m || [])].sort();
-      for (const item of Array.isArray(parsed.records) ? parsed.records : []) {
-        if (item && item.id) rawItems.set(this.nodeKey(sid, String(item.id)), item);
+      stateRecords.set(sid, Array.isArray(parsed.records) ? parsed.records : []);
+    }
+    // Records shown in the dialog are resolved from their real source, so a plain chat message
+    // is never read as a missing record and a changed body is still detected.
+    const sourceItems = new Map<string, any>();
+    for (const [sid, records] of stateRecords) {
+      for (const item of records) {
+        if (!item?.id || item.kind === "event-state" || item.context_excluded || item.tool_trace) continue;
+        sourceItems.set(this.nodeKey(sid, String(item.id)), item);
       }
     }
-    const spaceRaw = await readFile(join(this.memory.root, "shared", "spaces.json"), "utf8").catch((error: any) => {
-      if (error?.code === "ENOENT" || /ENOENT|no such file/i.test(String(error?.message))) return undefined;
-      throw error;
-    });
-    const space = spaceRaw === undefined ? "__empty__" : createHash("sha256").update(spaceRaw).digest("hex").slice(0, 32);
-    const spacesData = spaceRaw === undefined ? { version: 1, spaces: [] } : JSON.parse(spaceRaw);
+    const targetSpace = spacesData.spaces.find((s: any) => s.id === target.spaceId);
+    const displayedRefs: Ref[] = target.refs?.length ? (target.refs as Ref[])
+      : targetSpace ? ((targetSpace.refs || []) as Ref[])
+      : (target.session ? [{ session: String(target.session), record: String(target.record) }] : []);
+    const chatSessions = new Set<string>();
+    for (const ref of displayedRefs) {
+      if (!sourceItems.has(this.nodeKey(ref.session, ref.record))) chatSessions.add(ref.session);
+    }
+    for (const sid of [...chatSessions].sort()) {
+      for (const [rid, item] of await this.sourceRecords(sid, stateRecords.get(sid) || [])) {
+        sourceItems.set(this.nodeKey(sid, rid), item);
+      }
+    }
     const map = mapId && MAP_ID.test(mapId) ? (await this.readDoc(mapId)).revision : undefined;
     const versions: Versions = { space, bodies, memberships, ...(map !== undefined ? { map } : {}) };
     const liveIds = await this.rawSessionIds();
-    return { versions, spacesData, memberships, liveIds, rawItems };
+    return { versions, spacesData, memberships, liveIds, sourceItems };
   }
 
   /** Preview an authorization/memory-changing action and bind a one-time ticket to exact target + versions. */
@@ -1028,7 +1082,7 @@ export class MemoryStarmap {
       const recordsConsistent = preKeys.join("\u0000") === curKeys.join("\u0000") && refs.every((ref) => {
         const key = this.nodeKey(ref.session, ref.record);
         const item = found.get(key);
-        const rawItem = data.rawItems.get(key);
+        const rawItem = data.sourceItems.get(key);
         if (!rawItem) return !item;
         return Boolean(item) && String(item.text) === String(rawItem.text) && String(item.status ?? "") === String(rawItem.status ?? "");
       });
@@ -1084,11 +1138,21 @@ export class MemoryStarmap {
           }
         : undefined;
       const previewMembers = (action === "share" || action === "unshare") && space ? [...members].sort() : undefined;
+      // Bind the records the dialog lists to the body and status they were resolved from, so a
+      // confirmation applies to exactly those records even when they come from chat history.
+      const recordRevisions: Record<string, string> = {};
+      for (const ref of refs) {
+        const key = this.nodeKey(ref.session, ref.record);
+        const item = data.sourceItems.get(key);
+        if (!item) continue;
+        recordRevisions[key] = this.recordRevision(item);
+      }
       const scope: PreviewScope = {
         ...(membershipPlan ? { membershipPlan } : {}),
         ...(refPlan ? { refPlan } : {}),
         ...(revisionScope ? { revisionScope } : {}),
         ...(previewMembers ? { previewMembers } : {}),
+        ...(Object.keys(recordRevisions).length ? { recordRevisions } : {}),
       };
       const preview: any = {
         action,
@@ -1164,6 +1228,15 @@ export class MemoryStarmap {
             if (!item || String(item.text ?? "") !== ticket.baseText) throw outdated();
           }
           const scope = ticket.scope;
+          if (scope?.recordRevisions) {
+            // The dialog listed these records with the body and status resolved from their real
+            // source. A record changed since the preview (chat original edited, status moved)
+            // invalidates the confirmation, so the batch is rejected before any write.
+            for (const [key, revision] of Object.entries(scope.recordRevisions)) {
+              const item = liveSnap.sourceItems.get(key);
+              if (!item || this.recordRevision(item) !== revision) throw outdated();
+            }
+          }
           if ((ticket.action === "share" || ticket.action === "unshare") && scope?.previewMembers) {
             const sp = liveSnap.spacesData.spaces.find((s: any) => s.id === target.spaceId);
             const nowMembers = sp ? liveSnap.liveIds.filter((sid: string) => (liveSnap.memberships[sid] || []).includes(sp.id)).sort() : [];
