@@ -20,6 +20,7 @@ export async function api(path, data, signal) {
     error.status = response.status;
     if (typeof value.code === "string") error.code = value.code;
     if (Array.isArray(value.rolledBack)) error.rolledBack = value.rolledBack;
+    if (value.retryable === true) error.retryable = true;
     throw error;
   }
   return value;

@@ -1414,11 +1414,17 @@ class ConsoleApp {
       $("dialog-error").textContent = "";
       try {
         await submit(data);
-        if (backgroundError && (!form.isConnected || !$("dialog").open)) return;
+        // A superseded dialog's submit must never close or alter a newer dialog.
+        if (!form.isConnected) return;
+        if (backgroundError && !$("dialog").open) return;
         this.dialogBusy = false;
         this.closeDialog();
       } catch (error) {
+        // Report background failures whenever the progress form was dismissed or the
+        // dialog is closed. backgroundError picks a toast (not a dialog) when another
+        // dialog is open, so a newer dialog and its draft stay untouched.
         if (backgroundError && (!form.isConnected || !$("dialog").open)) return backgroundError(error);
+        if (!form.isConnected) return;
         if (backgroundError) {
           button.hidden = false;
           $("dialog-cancel").textContent = "取消";
