@@ -1135,3 +1135,17 @@ test("a chat original edited after the preview invalidates the confirmation befo
   assert.equal(accepted.ok, true, "the rejection above came from the stale body, not from a permanently broken record");
   assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === "chat_msg_2").length, 1);
 });
+
+test("a chat original deleted after the preview invalidates the confirmation instead of being skipped", async (t) => {
+  const { memory, starmaps, space } = await fixture(t);
+  const row = { id: "chat_msg_3", type: "message", role: "user", text: "原始聊天消息：周六去北山赏梅", ts: "2026-01-01T10:00:00.000Z", session: "sessA" };
+  await writeChatRows(memory, "sessA", [row]);
+  const preview = await starmaps.previewConfirm({ action: "share", spaceId: space.id, refs: [{ session: "sessA", record: "chat_msg_3" }] }, TAB_A);
+  assert.equal(preview.records[0]?.text, row.text);
+  await writeChatRows(memory, "sessA", [{ ...row, id: "chat_msg_other" }]);
+  await assert.rejects(
+    () => starmaps.confirmAction({ tab: TAB_A, ticket: preview.ticket, action: preview.action, target: preview.target }, TAB_A),
+    (e: any) => e.status === 409,
+  );
+  assert.equal((await engineSpaceRefs(starmaps, space.id)).filter((r: any) => r.record === "chat_msg_3").length, 0, "a vanished chat original is not shared");
+});
